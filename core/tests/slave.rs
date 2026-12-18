@@ -16,11 +16,12 @@ use arborsync_core::slave::{
     decide_master_won_delete,
 };
 use arborsync_core::storage::CheckoutId;
+use arborsync_core::cdc::FastCdc;
 use arborsync_core::test_support::{
     MASTER_PIN as MASTER, MTIME, MemoryContent, SyncSandbox, alice_slave, announce, backup_slave,
-    cas_accept, cas_reject, delete_msg, dir_child_dir, dir_file, dir_meta, dir_meta_at, fake_file,
-    file_meta, file_meta_at, mem_store, msg_transfer_id, p, rename_msg, root_ack, symlink_meta,
-    whole_header, whole_header_id,
+    bulk_chunks_for_bytes, cas_accept, cas_reject, delete_msg, dir_child_dir, dir_file, dir_meta,
+    dir_meta_at, fake_file, file_meta, file_meta_at, mem_store, msg_transfer_id, p, rename_msg,
+    root_ack, symlink_meta,
 };
 
 fn assert_sidecar(local: &std::path::Path, path: &str, expected: &[u8]) {
@@ -80,6 +81,7 @@ fn local_edit_announces_without_moving_last_synced() {
     sandbox.tree(&slave.local("src")).file("hello.txt", b"typed");
 
     let out = slave.note_local("src", LocalEvent::Changed(p("/src/hello.txt"))).unwrap();
+    let out = slave.settle_offers(out);
     let id = match &out[..] {
         [ProtocolMessage::FileAnnounce { transfer_id, checkout_id, path, new, basis: None, .. }]
             if checkout_id == "src" && path == &p("/src/hello.txt") && new.content_hash() == hash_bytes(b"typed") =>
@@ -104,8 +106,10 @@ fn a_remove_event_for_a_recreated_file_announces_the_new_bytes() {
     let host = slave.local("src").join("hello.txt");
     std::fs::remove_file(&host).unwrap();
     std::fs::write(&host, b"new").unwrap();
+    let out = slave.note_local("src", LocalEvent::Removed(p("/src/hello.txt"))).unwrap();
+    let out = slave.settle_offers(out);
     assert!(matches!(
-        &slave.note_local("src", LocalEvent::Removed(p("/src/hello.txt"))).unwrap()[..],
+        &out[..],
         [ProtocolMessage::FileAnnounce { path, new, basis, .. }]
             if path == &p("/src/hello.txt") && new.content_hash() == hash_bytes(b"new") && *basis == Some(file_node(&old))
     ));
@@ -189,6 +193,7 @@ fn cas_reject_sidecars_local_bytes_then_adopts_the_winner() {
     let local = slave.local("src");
     sandbox.tree(&local).file("hello.txt", b"local");
     let out = slave.note_local("src", LocalEvent::Changed(p("/src/hello.txt"))).unwrap();
+    let out = slave.settle_offers(out);
     let id = msg_transfer_id(&out[0]);
 
     let winner = file_meta(b"master");
@@ -316,6 +321,7 @@ fn dir_create_indexes_a_file_already_under_it() {
     let mut slave = alice_slave(&sandbox, MemoryContent::new());
     sandbox.tree(&slave.local("src")).file("dir/x", b"abcd");
     let msgs = slave.note_local("src", LocalEvent::Changed(p("/src/dir"))).unwrap();
+    let msgs = slave.settle_offers(msgs);
 
     assert_eq!(slave.meta("src", &p("/src/dir")).unwrap().map(|m| m.kind()), Some(EntryKind::Dir));
     let child = slave.meta("src", &p("/src/dir/x")).unwrap().expect("child indexed");
@@ -518,6 +524,7 @@ fn hashed_siblings_announce_with_matching_index_rows() {
     assert!(plan.send.is_empty());
     let dones: Vec<_> = plan.hash.into_iter().map(|n| { slave.start_hashed(&n.key); n.run() }).collect();
     let out = slave.commit_hashed_batch(dones).unwrap();
+    let out = slave.settle_offers(out);
     let hashes: Vec<_> = out
         .iter()
         .map(|m| match m {
@@ -585,6 +592,7 @@ fn cas_reject_adopts_a_winner_of_a_different_kind() {
     let local = slave.local("src");
     sandbox.tree(&local).file("hello.txt", b"local");
     let out = slave.note_local("src", LocalEvent::Changed(p("/src/hello.txt"))).unwrap();
+    let out = slave.settle_offers(out);
     let id = msg_transfer_id(&out[0]);
 
     let winner = dir_meta();
@@ -637,6 +645,7 @@ fn failed_apply_does_not_suppress_subsequent_local_change() {
 
     sandbox.tree(&local).file("hello.txt", b"hello");
     let out = slave.note_local("src", LocalEvent::Changed(p("/src/hello.txt"))).unwrap();
+    let out = slave.settle_offers(out);
     assert!(out.iter().any(|m| matches!(m, ProtocolMessage::FileAnnounce { path, .. } if path == &p("/src/hello.txt"))));
 }
 
@@ -712,6 +721,7 @@ fn local_rename_with_edit_falls_back_to_delete_and_announce() {
     std::fs::rename(local.join("a.txt"), local.join("b.txt")).unwrap();
     std::fs::write(local.join("b.txt"), v2).unwrap();
     let out = slave.note_local("src", LocalEvent::Renamed { from: p("/src/a.txt"), to: p("/src/b.txt") }).unwrap();
+    let out = slave.settle_offers(out);
     assert!(!out.iter().any(|m| matches!(m, ProtocolMessage::Rename { .. })));
     assert!(out.iter().any(|m| matches!(m, ProtocolMessage::Delete { path, .. } if path == &p("/src/a.txt"))));
     assert!(out.iter().any(|m| matches!(
@@ -728,6 +738,7 @@ fn cas_reject_on_rename_from_sidecars_moved_back_file() {
     slave.seed_remote_file("src", "/src/a.txt", v1);
     std::fs::rename(local.join("a.txt"), local.join("b.txt")).unwrap();
     let out = slave.note_local("src", LocalEvent::Renamed { from: p("/src/a.txt"), to: p("/src/b.txt") }).unwrap();
+    let out = slave.settle_offers(out);
     let id = msg_transfer_id(&out[0]);
 
     slave.send(cas_reject(id, "src", "/src/a.txt", Some(file_meta_at(v2, MTIME + 1, 0o100644))));
@@ -745,6 +756,7 @@ fn cas_reject_on_rename_to_restores_from_and_adopts_winner_at_to() {
     slave.seed_remote_file("src", "/src/a.txt", v1);
     std::fs::rename(local.join("a.txt"), local.join("b.txt")).unwrap();
     let out = slave.note_local("src", LocalEvent::Renamed { from: p("/src/a.txt"), to: p("/src/b.txt") }).unwrap();
+    let out = slave.settle_offers(out);
     let id = msg_transfer_id(&out[0]);
 
     slave.send(cas_reject(id, "src", "/src/b.txt", Some(file_meta_at(winner, MTIME + 1, 0o100644))));
@@ -794,6 +806,7 @@ fn unreadable_file_on_watch_event_does_not_emit_delete() {
     sandbox.tree(&local).file("secret.txt", b"top-secret");
     sandbox.tree(&local).file("gated/inner.txt", b"inner-secret");
     let scanned = slave.rescan("src").unwrap();
+    let scanned = slave.settle_offers(scanned);
     for path in ["/src/secret.txt", "/src/gated/inner.txt"] {
         let m = slave.meta("src", &p(path)).unwrap().unwrap();
         let id = scanned
@@ -875,13 +888,22 @@ fn mid_bulk_pull_local_edit_is_sidecared_before_overwrite() {
     let v1_meta = slave.seed_local_src("doc.txt", v1);
 
     let req = slave.send(announce("src", "/src/doc.txt", file_meta_at(v3, MTIME + 1, 0o100644), Some(file_node(&v1_meta))));
-    let id = match &req[..] {
-        [ProtocolMessage::SignatureRequest { transfer_id, .. }] => *transfer_id,
-        other => panic!("expected SignatureRequest, got {other:?}"),
+    let want_hash = match &req[..] {
+        [ProtocolMessage::NeedBlob { content_hash }] => *content_hash,
+        other => panic!("expected NeedBlob, got {other:?}"),
     };
+    let manifest = FastCdc::default().chunk_bytes(v3);
+    assert_eq!(want_hash, manifest.content_hash);
+    let need = slave.send(ProtocolMessage::BlobManifest {
+        content_hash: manifest.content_hash,
+        size: manifest.size,
+        chunks: manifest.chunks,
+    });
+    assert!(matches!(&need[..], [ProtocolMessage::NeedChunks { .. }]));
 
     std::fs::write(local.join("doc.txt"), v2).unwrap();
-    slave.apply_bulk(whole_header_id(id, "src", "/src/doc.txt", v3), v3).unwrap();
+    let (hdr, wire) = bulk_chunks_for_bytes(v3);
+    slave.apply_bulk(hdr, &wire).unwrap();
     assert_eq!(std::fs::read(local.join("doc.txt")).unwrap(), v3);
     assert_sidecar(&local, "/src/doc.txt", v2);
 }
@@ -1059,8 +1081,8 @@ fn cas_reject_on_rename_from_with_failed_undo_targets_from_not_to() {
     assert_sidecar(&local, "/src/new.txt", b"loser");
     assert!(matches!(
         &out[..],
-        [ProtocolMessage::SignatureRequest { path, want_hash, .. }]
-            if path == &p("/src/locked/old.txt") && *want_hash == winner.content_hash()
+        [ProtocolMessage::NeedBlob { content_hash }]
+            if *content_hash == winner.content_hash()
     ));
 }
 
@@ -1098,7 +1120,9 @@ fn slave_hash_outcome_absent_does_not_delete_concurrently_recreated_file() {
         })
         .unwrap();
     assert!(!out.iter().any(|m| matches!(m, ProtocolMessage::Delete { .. })));
-    assert!(slave.drain_hashes().unwrap().iter().any(|m| matches!(
+    let drained = slave.drain_hashes().unwrap();
+    let drained = slave.settle_offers(drained);
+    assert!(drained.iter().any(|m| matches!(
         m, ProtocolMessage::FileAnnounce { path, new, .. } if path == &p("/src/f.txt") && new.content_hash() == hash_bytes(b"v2-recreated")
     )));
 }
@@ -1128,6 +1152,7 @@ fn hot_removed_checkout_does_not_abort_in_flight_hash_batch_handle_or_bulk() {
     let mut mixed = vec![pre_reload[0].clone()];
     mixed.extend(slave.plan_local("docs", LocalEvent::Changed(p("/docs/b.txt"))).unwrap().hash);
     let out = slave.commit_hashed_batch(mixed.into_iter().map(|n| n.run())).unwrap();
+    let out = slave.settle_offers(out);
     assert!(matches!(
         &out[..],
         [ProtocolMessage::FileAnnounce { checkout_id, path, .. }] if checkout_id == "docs" && path == &p("/docs/b.txt")
@@ -1141,7 +1166,8 @@ fn hot_removed_checkout_does_not_abort_in_flight_hash_batch_handle_or_bulk() {
     ] {
         assert!(slave.send(msg).is_empty());
     }
-    assert!(matches!(slave.apply_bulk(whole_header("src", "/src/late.txt", b"late"), b"late").unwrap(), Reply::Send(m) if m.is_empty()));
+    let (late_hdr, late_wire) = bulk_chunks_for_bytes(b"late");
+    assert!(matches!(slave.apply_bulk(late_hdr, &late_wire).unwrap(), Reply::Send(m) if m.is_empty()));
 }
 
 #[test]
@@ -1157,6 +1183,7 @@ fn commit_hashed_batch_deduplicates_identical_concurrent_hashes() {
         outcome: HashOutcome::File(found.clone()),
     };
     let out = slave.commit_hashed_batch([make(), make()]).unwrap();
+    let out = slave.settle_offers(out);
     assert!(matches!(&out[..], [ProtocolMessage::FileAnnounce { path, new, .. }] if path == &p("/src/dup.txt") && new == &found));
 }
 
@@ -1266,6 +1293,7 @@ fn slave_syncs_nfd_disk_file_as_nfc_on_wire_preserving_disk_spelling() {
 
     // Rescan discovers the NFD file and announces it under NFC on the wire.
     let out = slave.rescan("src").unwrap();
+    let out = slave.settle_offers(out);
     assert!(
         out.iter().any(|m| matches!(
             m,

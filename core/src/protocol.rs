@@ -1,13 +1,14 @@
 use serde::{Deserialize, Serialize};
 
+use crate::cdc::{ChunkHash, ChunkRef};
 use crate::hash::{ContentHash, FileNode, SubtreeRoot};
 use crate::merkle::DirChild;
 use crate::meta::FileMetadata;
 use crate::path::{CanonicalPath, EntryName};
 
-pub const PROTOCOL_VERSION: u16 = 4;
+pub const PROTOCOL_VERSION: u16 = 5;
 /// Protocol identifier label (transport sessions negotiate per-transport TLS ALPN).
-pub const PROTOCOL_PREAMBLE: &[u8] = b"arborsync-v4";
+pub const PROTOCOL_PREAMBLE: &[u8] = b"arborsync-v5";
 /// Maximum control frame (header + bincode body). Larger → disconnect.
 pub const MAX_CONTROL_FRAME: usize = 1024 * 1024;
 pub const MAX_DIR_LIST_PAYLOAD: usize = MAX_CONTROL_FRAME / 4;
@@ -59,31 +60,6 @@ pub struct CheckoutAck {
 /// which brand of node hash the entry carries.
 pub type DirEntry = DirChild;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum BulkEncoding {
-    Whole = 1,
-    Delta = 2,
-}
-
-impl Serialize for BulkEncoding {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_u8(*self as u8)
-    }
-}
-
-impl<'de> Deserialize<'de> for BulkEncoding {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        match u8::deserialize(deserializer)? {
-            1 => Ok(Self::Whole),
-            2 => Ok(Self::Delta),
-            other => Err(serde::de::Error::custom(format!(
-                "unknown bulk encoding {other}"
-            ))),
-        }
-    }
-}
-
 #[derive(
     Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Default,
 )]
@@ -104,6 +80,7 @@ impl TransferId {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum TransferFailure {
     MissingHash,
+    MissingBlob,
     KeepLive,
     SizeMismatch { got: u64, want: u64 },
     UnknownTransfer,
@@ -123,6 +100,7 @@ impl TransferFailure {
     pub fn code(&self) -> &str {
         match self {
             Self::MissingHash => "missing_hash",
+            Self::MissingBlob => "missing_blob",
             Self::KeepLive => "keep_live",
             Self::SizeMismatch { .. } => "size_mismatch",
             Self::UnknownTransfer => "unknown_transfer",
@@ -141,6 +119,7 @@ impl TransferFailure {
     pub fn detail(&self) -> String {
         match self {
             Self::MissingHash => "missing_hash".into(),
+            Self::MissingBlob => "missing_blob".into(),
             Self::KeepLive => "keep_live".into(),
             Self::SizeMismatch { got, want } => {
                 format!("verified {got} bytes, announced {want}")
@@ -194,11 +173,8 @@ pub struct ChangeEntry {
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct BulkHeader {
-    pub transfer_id: TransferId,
-    pub path: CanonicalPath,
-    pub checkout_id: String,
-    pub want_hash: ContentHash,
-    pub encoding: BulkEncoding,
+    pub content_hash: ContentHash,
+    pub chunk_count: u32,
     pub size: u64,
 }
 
@@ -273,12 +249,38 @@ pub enum ProtocolMessage {
         base_seq: Option<u64>,
     },
     TransferResult(TransferResult),
-    SignatureRequest {
-        transfer_id: TransferId,
-        checkout_id: String,
-        path: CanonicalPath,
-        want_hash: ContentHash,
-        signature: Vec<u8>,
+    /// Slave -> Master (upload-then-commit): offer a content-addressed blob and its
+    /// FastCDC chunk manifest before sending `FileAnnounce`.
+    BlobOffer {
+        content_hash: ContentHash,
+        size: u64,
+        chunks: Vec<ChunkRef>,
+        #[serde(default)]
+        hint_path: Option<CanonicalPath>,
+    },
+    /// Slave -> Master (download): request the FastCDC chunk manifest for `content_hash`.
+    NeedBlob {
+        content_hash: ContentHash,
+    },
+    /// Master -> Slave: chunk manifest for a requested blob.
+    BlobManifest {
+        content_hash: ContentHash,
+        size: u64,
+        chunks: Vec<ChunkRef>,
+    },
+    /// Master -> Slave (for upload) or Slave -> Master (for download):
+    /// request only the missing FastCDC chunks over a bulk stream.
+    NeedChunks {
+        content_hash: ContentHash,
+        missing: Vec<ChunkHash>,
+    },
+    /// Master -> Slave: blob `content_hash` is staged/present on master; slave may commit.
+    BlobReady {
+        content_hash: ContentHash,
+    },
+    /// Peer -> Peer: requested blob or chunk source is no longer available locally.
+    BlobMissing {
+        content_hash: ContentHash,
     },
     Error {
         code: String,

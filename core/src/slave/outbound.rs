@@ -30,7 +30,6 @@ impl DirtyMode {
     pub(super) const CHANGED: Self = Self::new(true, false, false);
     pub(super) const METADATA: Self = Self::new(false, true, false);
     pub(super) const CHILD_SCAN: Self = Self::new(true, true, false);
-    pub(super) const FORCE_REHASH: Self = Self::new(true, false, true);
     pub(super) const SINGLE_ENTRY: Self = Self::new(false, false, false);
 
     pub(super) fn merge(self, other: Self) -> Self {
@@ -793,49 +792,6 @@ impl PathLockIndex {
         }
     }
 
-    pub(super) fn release_announce_by_id(
-        &mut self,
-        transfer_id: TransferId,
-        checkout_id: &str,
-        path: &CanonicalPath,
-        want_hash: ContentHash,
-    ) -> bool {
-        let Some(&claim_id) = self.transfer_to_claim.get(&transfer_id) else {
-            return false;
-        };
-        let matches = self.claims.get(&claim_id).is_some_and(|rec| {
-            rec.checkout_id == checkout_id
-                && matches!(
-                    &rec.op,
-                    ClaimOp::Announce { id, path: p, content_hash, .. }
-                        if *id == transfer_id && p == path && *content_hash == want_hash
-                )
-        });
-        if matches {
-            self.release(claim_id);
-            true
-        } else {
-            false
-        }
-    }
-
-    pub(super) fn release_inbound_transfer(&mut self, transfer_id: TransferId) -> bool {
-        let Some(&claim_id) = self.transfer_to_claim.get(&transfer_id) else {
-            return false;
-        };
-        let is_inbound = self.claims.get(&claim_id).is_some_and(|rec| {
-            matches!(
-                &rec.op,
-                ClaimOp::Inbound(InboundLockKind::Transfer { id, .. }) if *id == transfer_id
-            )
-        });
-        if is_inbound {
-            self.release(claim_id).is_some()
-        } else {
-            false
-        }
-    }
-
     pub(super) fn release_inbound_pull(
         &mut self,
         checkout_id: &str,
@@ -849,18 +805,6 @@ impl PathLockIndex {
             return false;
         };
         self.release(claim_id).is_some()
-    }
-
-    pub(super) fn inbound_transfer_ids_at(
-        &self,
-        checkout_id: &str,
-        path: &CanonicalPath,
-    ) -> Vec<TransferId> {
-        self.checkouts
-            .get(checkout_id)
-            .and_then(|ck| ck.inbound_transfer_by_path.get(path))
-            .cloned()
-            .unwrap_or_default()
     }
 
     pub(super) fn clear_all(&mut self) {
@@ -1221,18 +1165,6 @@ impl OutboundState {
             ))
     }
 
-    pub(super) fn release_inbound_transfer(&mut self, id: TransferId) {
-        self.locks.release_inbound_transfer(id);
-    }
-
-    pub(super) fn inbound_transfer_ids_at(
-        &self,
-        checkout_id: &str,
-        path: &CanonicalPath,
-    ) -> Vec<TransferId> {
-        self.locks.inbound_transfer_ids_at(checkout_id, path)
-    }
-
     pub(super) fn record_inbound_pull(&mut self, checkout_id: &str, path: CanonicalPath) -> ClaimId {
         self.locks
             .acquire_authoritative(LockRequest::inbound_pull(checkout_id.to_string(), path))
@@ -1263,17 +1195,6 @@ impl OutboundState {
 
     pub(super) fn take_claim_by_id(&mut self, id: TransferId) -> ResolvedClaim {
         self.locks.take_outbound_by_transfer_id(id)
-    }
-
-    pub(super) fn release_announce_by_id(
-        &mut self,
-        transfer_id: TransferId,
-        checkout_id: &str,
-        path: &CanonicalPath,
-        want_hash: ContentHash,
-    ) -> bool {
-        self.locks
-            .release_announce_by_id(transfer_id, checkout_id, path, want_hash)
     }
 
     pub(super) fn clear_all(&mut self) {
@@ -1359,45 +1280,6 @@ impl Slave {
     ) -> Result<Vec<ProtocolMessage>, SlaveError> {
         let plan = self.plan_local_batch(checkout_id, events)?;
         self.drain_plan(plan)
-    }
-
-    /// Notify the slave that fulfilling a master `SignatureRequest` for
-    /// `(transfer_id, checkout_id, path, want_hash)` aborted with `missing_hash`
-    /// (e.g. the live file changed or vanished before the bulk read). Releases
-    /// the matching in-flight announce claim, marks `path` for forced
-    /// re-inspection, and pumps any newly unblocked outbound work.
-    pub fn on_outbound_fulfill_aborted(
-        &mut self,
-        transfer_id: TransferId,
-        checkout_id: &str,
-        path: &CanonicalPath,
-        want_hash: ContentHash,
-    ) -> Result<Vec<ProtocolMessage>, SlaveError> {
-        if !self.checkouts.contains_key(checkout_id) {
-            return Ok(Vec::new());
-        }
-        let msgs =
-            self.on_outbound_fulfill_aborted_inner(transfer_id, checkout_id, path, want_hash)?;
-        for msg in &msgs {
-            self.status.outbound(None, msg);
-        }
-        Ok(msgs)
-    }
-
-    pub(super) fn on_outbound_fulfill_aborted_inner(
-        &mut self,
-        transfer_id: TransferId,
-        checkout_id: &str,
-        path: &CanonicalPath,
-        want_hash: ContentHash,
-    ) -> Result<Vec<ProtocolMessage>, SlaveError> {
-        let _ = self
-            .outbound
-            .release_announce_by_id(transfer_id, checkout_id, path, want_hash);
-        self.outbound
-            .mark_dirty(checkout_id, path.clone(), DirtyMode::FORCE_REHASH);
-        let out = self.pump_outbound_to_pending()?;
-        Ok(out)
     }
 
     fn is_dirty_blocked(&self, checkout_id: &str, path: &CanonicalPath, lock: LockKind) -> bool {
@@ -1607,7 +1489,6 @@ mod tests {
             DirtyMode::CHANGED,
             DirtyMode::METADATA,
             DirtyMode::CHILD_SCAN,
-            DirtyMode::FORCE_REHASH,
             DirtyMode::SINGLE_ENTRY,
         ];
         for &a in &modes {
@@ -1630,10 +1511,6 @@ mod tests {
         assert_eq!(
             DirtyMode::CHILD_SCAN.merge(DirtyMode::METADATA),
             DirtyMode::CHILD_SCAN
-        );
-        assert_eq!(
-            DirtyMode::METADATA.merge(DirtyMode::FORCE_REHASH),
-            DirtyMode::FORCE_REHASH
         );
     }
 
@@ -1794,24 +1671,6 @@ mod tests {
             }
         );
         assert!(!state.is_blocked("src", &p("/src/d"), LockKind::Point));
-    }
-
-    #[test]
-    fn release_announce_by_id_matches_exact_id_and_hash_only() {
-        let mut state = OutboundState::new();
-        let h1 = crate::meta::hash_bytes(b"v1");
-        let h2 = crate::meta::hash_bytes(b"v2");
-        let id = TransferId(5);
-        state.record_announce(id, "src", p("/src/f.txt"), EntryKind::File, h1);
-
-        assert!(!state.release_announce_by_id(TransferId(6), "src", &p("/src/f.txt"), h1));
-        assert!(!state.release_announce_by_id(id, "src", &p("/src/f.txt"), h2));
-        assert!(state.is_blocked("src", &p("/src/f.txt"), LockKind::Point));
-
-        assert!(state.release_announce_by_id(id, "src", &p("/src/f.txt"), h1));
-        assert!(!state.is_blocked("src", &p("/src/f.txt"), LockKind::Point));
-        assert!(state.locks.is_empty());
-        state.locks.assert_invariants();
     }
 
     #[test]
@@ -2076,10 +1935,6 @@ mod tests {
             index.acquire(LockRequest::hashing("src".into(), p("/src/f.txt"))),
             Err(Blocked)
         );
-        assert_eq!(
-            index.inbound_transfer_ids_at("src", &p("/src/f.txt")),
-            vec![TransferId(41)]
-        );
         index.assert_invariants();
 
         // clear_outbound_under drops outbound Announce but keeps authoritative Inbound locks.
@@ -2089,8 +1944,7 @@ mod tests {
         index.assert_invariants();
 
         // Releasing both inbound locks empties and prunes the trie completely.
-        assert!(index.release_inbound_transfer(TransferId(41)));
-        assert!(index.release(in_xfer).is_none());
+        assert!(index.release(in_xfer).is_some());
         assert!(index.conflicts_with("src", &p("/src/f.txt"), LockKind::Point));
         assert!(index.release_inbound_pull("src", &p("/src/f.txt")));
         assert!(index.release(in_pull).is_none());

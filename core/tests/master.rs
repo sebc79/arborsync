@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 
 use arborsync_core::config::{ReloadError, SlaveAcl};
@@ -7,7 +6,7 @@ use arborsync_core::hash::ContentHash;
 use arborsync_core::hashing::{HashDone, HashKey, HashOutcome};
 use arborsync_core::keys::format_hex_key;
 use arborsync_core::master::{
-    ApplyBulkPlan, CasDecision, CentralWalk, Master, MasterStep, Reply, decide_cas, reclaim_trash,
+    CasDecision, CentralWalk, Master, MasterStep, Reply, decide_cas, reclaim_trash,
     recompute_index, survey_central,
 };
 use arborsync_core::merkle::{self, file_node};
@@ -20,8 +19,7 @@ use arborsync_core::protocol::{
 use arborsync_core::test_support::{
     ALICE, BACKUP, MTIME, MemoryContent, SyncSandbox, announce, delete_msg, dir_file, dir_list_req,
     dir_meta, dir_meta_at, fake_file, file_meta, file_meta_at, mem_store, p, rename_msg,
-    root_report as mk_root_report, sig_req, slave_acl, subscribe, symlink_meta, two_slave_master,
-    whole_header_id,
+    root_report as mk_root_report, slave_acl, subscribe, symlink_meta, two_slave_master,
 };
 use arborsync_core::{LoadedMaster, LocalEvent, RedbStorage};
 
@@ -474,25 +472,22 @@ fn an_announce_outside_the_subscribed_central_is_an_error_not_a_cas_reject() {
 }
 
 #[test]
-fn a_later_bulk_finish_loses_cas_against_the_live_node() {
+fn a_later_commit_loses_cas_against_the_live_node() {
     let sandbox = SyncSandbox::new();
-    let mut master = two_slave_master(&sandbox, MemoryContent::new());
+    let (alice_b, bak_b) = (b"alice-bytes", b"backup-bytes");
+    let mut master = two_slave_master(&sandbox, MemoryContent::with_bodies(&[alice_b, bak_b]));
     master.sub_both();
 
-    let (alice_b, bak_b) = (b"alice-bytes", b"backup-bytes");
     let (alice_m, bak_m) = (file_meta(alice_b), file_meta(bak_b));
-    let (id_a, _, _) = master.expect_sig_req(ALICE, announce("src", "/src/hello.txt", alice_m, None));
-    let (id_b, _, _) = master.expect_sig_req(BACKUP, announce("bak", "/src/hello.txt", bak_m.clone(), None));
-
     assert!(matches!(
-        master.apply_bulk(BACKUP, whole_header_id(id_b, "bak", "/src/hello.txt", bak_b), bak_b).unwrap(),
+        master.handle(BACKUP, announce("bak", "/src/hello.txt", bak_m.clone(), None)).unwrap(),
         Reply::Send(ProtocolMessage::TransferResult(TransferResult {
             outcome: TransferOutcome::Accepted(n),
             ..
         })) if n == Some(file_node(&bak_m))
     ));
     assert!(matches!(
-        master.apply_bulk(ALICE, whole_header_id(id_a, "src", "/src/hello.txt", alice_b), alice_b).unwrap(),
+        master.handle(ALICE, announce("src", "/src/hello.txt", alice_m, None)).unwrap(),
         Reply::Send(ProtocolMessage::TransferResult(TransferResult {
             outcome: TransferOutcome::Rejected(current),
             ..
@@ -520,7 +515,6 @@ fn a_reserved_name_on_the_wire_is_rejected_and_not_indexed() {
         delete_msg("bak", "/.arborsync-tmp", file_node(&dir_meta())),
         rename_msg("bak", "/keep.txt", "/.arborsync-conflicts/keep.txt", file_node(&fake_file(1)), fake_file(1)),
         dir_list_req("bak", "/.arborsync-tmp", None),
-        sig_req("bak", "/.arborsync-conflicts/noise", ContentHash::ZERO, Vec::new()),
     ] {
         master.expect_error(BACKUP, msg, "reserved_name");
     }
@@ -673,35 +667,23 @@ fn slave_id_mismatch_is_hangup() {
 }
 
 #[test]
-fn disconnect_drops_that_peers_pending_and_keeps_the_other() {
+fn disconnect_rejects_that_peer_and_keeps_the_other() {
     let sandbox = SyncSandbox::new();
-    let mut master = two_slave_master(&sandbox, MemoryContent::new());
+    let hello = b"hello";
+    let mut master = two_slave_master(&sandbox, MemoryContent::with_bodies(&[hello]));
     master.sub_both();
 
-    let hello = b"hello";
     let new = file_meta_at(hello, MTIME, 0o644);
-    let (id_a, _, _) = master.expect_sig_req(ALICE, announce("src", "/src/alice.txt", new.clone(), None));
-    let (id_b, _, _) = master.expect_sig_req(BACKUP, announce("bak", "/backup.txt", new, None));
-
     master.disconnect(ALICE);
-    let alice_hdr = whole_header_id(id_a, "src", "/src/alice.txt", hello);
     assert!(matches!(
-        master.apply_bulk(ALICE, alice_hdr.clone(), hello).unwrap(),
+        master.handle(ALICE, announce("src", "/src/alice.txt", new.clone(), None)).unwrap(),
         Reply::Send(ProtocolMessage::TransferResult(TransferResult {
             outcome: TransferOutcome::Failed(f),
             ..
         })) if f.code() == "not_subscribed"
     ));
-    master.sub_alice();
     assert!(matches!(
-        master.apply_bulk(ALICE, alice_hdr, hello).unwrap(),
-        Reply::Send(ProtocolMessage::TransferResult(TransferResult {
-            outcome: TransferOutcome::Failed(TransferFailure::UnknownTransfer),
-            ..
-        }))
-    ));
-    assert!(matches!(
-        master.apply_bulk(BACKUP, whole_header_id(id_b, "bak", "/backup.txt", hello), hello).unwrap(),
+        master.handle(BACKUP, announce("bak", "/backup.txt", new, None)).unwrap(),
         Reply::Send(ProtocolMessage::TransferResult(TransferResult {
             path,
             outcome: TransferOutcome::Accepted(_),
@@ -777,14 +759,9 @@ fn signature_request_for_a_git_object_fanout_dir_is_missing_hash() {
     master.rescan().unwrap();
     master.sub_alice();
 
-    let path = "/src/arborsync/.git/objects/39";
     assert!(matches!(
-        master.handle(ALICE, sig_req("src", path, ContentHash::ZERO, Vec::new())).unwrap(),
-        Reply::Send(ProtocolMessage::TransferResult(TransferResult {
-            path: got,
-            outcome: TransferOutcome::Failed(TransferFailure::MissingHash),
-            ..
-        })) if got == p(path)
+        master.handle(ALICE, ProtocolMessage::NeedBlob { content_hash: ContentHash::ZERO }).unwrap(),
+        Reply::Send(ProtocolMessage::BlobMissing { content_hash }) if content_hash == ContentHash::ZERO
     ));
 }
 
@@ -1121,55 +1098,16 @@ fn master_refuses_delete_and_type_change_of_root() {
 }
 
 #[test]
-fn finish_apply_bulk_rejects_when_path_overlaps_active_wipe() {
+fn two_slaves_sharing_checkout_id_settle_cas_cleanly() {
     let sandbox = SyncSandbox::new();
-    let mut master = two_slave_master(&sandbox, MemoryContent::new());
-    master.sub_both();
-
-    let dir_m = master.seed_dir(ALICE, "src", "/src/dir");
-    let body = b"brand-new-file";
-    let (id, _, _) = master.expect_sig_req(BACKUP, announce("bak", "/src/dir/new.txt", file_meta(body), None));
-
-    let ApplyBulkPlan::Reconstruct(job) = master.prepare_apply_bulk(BACKUP, whole_header_id(id, "bak", "/src/dir/new.txt", body)).unwrap() else {
-        panic!("expected Reconstruct");
-    };
-    let mut stage = job.open_stage().unwrap();
-    stage.write_all(body).unwrap();
-    let outcome = job.complete_whole(stage);
-
-    let MasterStep::Reply(Reply::Send(ProtocolMessage::TransferResult(TransferResult {
-        outcome: TransferOutcome::Accepted(None),
-        ..
-    }))) = master
-        .step_session(None, ALICE, delete_msg("src", "/src/dir", file_node(&dir_m)))
-        .unwrap()
-    else {
-        panic!("expected TransferResult(Accepted(None)) for empty dir delete");
-    };
-    assert!(matches!(
-        master.finish_apply_bulk(BACKUP, outcome).unwrap(),
-        Reply::Send(ProtocolMessage::TransferResult(TransferResult {
-            outcome: TransferOutcome::Failed(TransferFailure::UnknownTransfer),
-            ..
-        }))
-    ));
-    assert!(!sandbox.central_exists("src/dir/new.txt") && master.meta(&p("/src/dir/new.txt")).unwrap().is_none());
-}
-
-#[test]
-fn two_slaves_sharing_checkout_id_do_not_collide_in_pending_apply() {
-    let sandbox = SyncSandbox::new();
-    let mut master = two_slave_master(&sandbox, MemoryContent::new());
+    let (body_a, body_b) = (b"from-alice", b"from-backup");
+    let mut master = two_slave_master(&sandbox, MemoryContent::with_bodies(&[body_a, body_b]));
     master.sub_alice();
     master.sub_backup(&[("src", "/src")]);
 
-    let (body_a, body_b) = (b"from-alice", b"from-backup");
     let (meta_a, meta_b) = (file_meta(body_a), file_meta_at(body_b, MTIME + 1, 0o100644));
-    let (id_a, _, _) = master.expect_sig_req(ALICE, announce("src", "/src/shared.txt", meta_a.clone(), None));
-    let (id_b, _, _) = master.expect_sig_req(BACKUP, announce("src", "/src/shared.txt", meta_b, None));
-
     assert!(matches!(
-        master.apply_bulk(ALICE, whole_header_id(id_a, "src", "/src/shared.txt", body_a), body_a).unwrap(),
+        master.handle(ALICE, announce("src", "/src/shared.txt", meta_a.clone(), None)).unwrap(),
         Reply::Send(ProtocolMessage::TransferResult(TransferResult {
             path,
             outcome: TransferOutcome::Accepted(_),
@@ -1178,7 +1116,7 @@ fn two_slaves_sharing_checkout_id_do_not_collide_in_pending_apply() {
     ));
     assert_eq!(sandbox.read_central("src/shared.txt"), body_a);
     assert!(matches!(
-        master.apply_bulk(BACKUP, whole_header_id(id_b, "src", "/src/shared.txt", body_b), body_b).unwrap(),
+        master.handle(BACKUP, announce("src", "/src/shared.txt", meta_b, None)).unwrap(),
         Reply::Send(ProtocolMessage::TransferResult(TransferResult {
             outcome: TransferOutcome::Rejected(current),
             ..
@@ -1635,13 +1573,19 @@ fn master_refuses_case_colliding_commits_when_case_insensitive_checkout_covers_p
     }
 
     // 6. Under /other (NOT covered by any case-insensitive checkout), /other/README + /other/readme
-    // is NOT refused with CaseCollision (proceeds to SignatureRequest).
+    // is NOT refused with CaseCollision (proceeds past collision check to MissingBlob).
     master.seed_file(ALICE, "other", "/other/README", b"upper-other");
     let reply = master
         .handle(ALICE, announce("other", "/other/readme", file_meta(b"lower-other"), None))
         .unwrap();
     assert!(
-        matches!(reply, Reply::Send(ProtocolMessage::SignatureRequest { .. })),
-        "expected SignatureRequest when no case-insensitive checkout covers /other, got {reply:?}"
+        matches!(
+            reply,
+            Reply::Send(ProtocolMessage::TransferResult(TransferResult {
+                outcome: TransferOutcome::Failed(TransferFailure::MissingBlob),
+                ..
+            }))
+        ),
+        "expected MissingBlob (not CaseCollision) when no case-insensitive checkout covers /other, got {reply:?}"
     );
 }

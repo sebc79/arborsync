@@ -180,12 +180,8 @@ impl Master {
         }
         let _ = indexed;
         for row in &staged {
-            if row.new.is_some() {
-                if ensure_ancestors {
-                    self.index_ancestors(&row.path)?;
-                }
-            } else {
-                self.drop_pending_under(&row.path);
+            if row.new.is_some() && ensure_ancestors {
+                self.index_ancestors(&row.path)?;
             }
         }
         let changes: Vec<index::LeafChange<'_>> = staged

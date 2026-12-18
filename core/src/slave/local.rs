@@ -352,16 +352,69 @@ impl Slave {
                     row.found.content_hash(),
                 );
             }
-            out.push(ProtocolMessage::FileAnnounce {
+            let needs_blob = !row.found.is_dir()
+                && row.found.size() > 0
+                && !self.master_has_blobs.contains(&row.found.content_hash());
+            let checkout_id = row.checkout_id;
+            let path = row.path;
+            let found = row.found;
+            let content_hash = found.content_hash();
+            let announce = ProtocolMessage::FileAnnounce {
                 transfer_id,
-                checkout_id: row.checkout_id,
-                path: row.path,
-                new: row.found,
+                checkout_id: checkout_id.clone(),
+                path: path.clone(),
+                new: found,
                 basis: row.last_synced,
                 basis_meta: row.last_synced_meta,
                 base_seq: row.base_seq,
                 authoritative: false,
-            });
+            };
+            if !needs_blob {
+                out.push(announce);
+                continue;
+            }
+            if let Some(queue) = self.pending_uploads.get_mut(&content_hash) {
+                queue.push(super::bulk::PendingUpload {
+                    checkout_id,
+                    path,
+                    transfer_id,
+                    announce,
+                });
+                continue;
+            }
+            let host = self.host_for(&checkout_id, &path)?;
+            match crate::cdc::manifest_for_host(
+                &host,
+                content_hash,
+                crate::cdc::FastCdc::default(),
+            )
+            .map_err(SlaveError::io(&host))?
+            {
+                Some(manifest) => {
+                    let hint_path = Some(path.clone());
+                    self.pending_uploads.insert(
+                        content_hash,
+                        vec![super::bulk::PendingUpload {
+                            checkout_id,
+                            path,
+                            transfer_id,
+                            announce,
+                        }],
+                    );
+                    out.push(ProtocolMessage::BlobOffer {
+                        content_hash: manifest.content_hash,
+                        size: manifest.size,
+                        chunks: manifest.chunks,
+                        hint_path,
+                    });
+                }
+                None => {
+                    // File changed or vanished before we could chunk it; release claim and re-scan path.
+                    let _ = self.outbound.take_claim_by_id(transfer_id);
+                    self.outbound
+                        .mark_dirty(&checkout_id, path, super::outbound::DirtyMode::CHANGED);
+                }
+            }
         }
         Ok(out)
     }

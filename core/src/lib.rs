@@ -2,11 +2,11 @@
 //! procedures and must not contradict that file.
 
 mod apply;
-mod bulk_tracker;
 mod crawl;
 mod index;
 mod unicode;
 
+pub mod cdc;
 pub mod config;
 pub mod control;
 pub mod hash;

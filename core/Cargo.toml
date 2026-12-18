@@ -12,7 +12,6 @@ test-support = []
 [dependencies]
 bincode.workspace = true
 blake3.workspace = true
-copia.workspace = true
 filetime.workspace = true
 futures-util.workspace = true
 libc.workspace = true

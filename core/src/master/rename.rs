@@ -83,9 +83,6 @@ impl Master {
                 },
             )));
         }
-        self.drop_pending_peer_checkout_under(peer, &checkout_id, &from);
-        self.drop_pending_peer_checkout_under(peer, &checkout_id, &to);
-
         let current_from = self.meta(&from)?;
         let current_to = self.meta(&to)?;
         if let CasDecision::Reject { current } =
@@ -187,9 +184,6 @@ impl Master {
         from_previous: &FileMetadata,
         to_new: &FileMetadata,
     ) -> Result<u64, MasterError> {
-        self.drop_pending_under(from);
-        self.drop_pending_under(to);
-
         self.index_ancestors(to)?;
         self.rename_index(from, to, to_new, index::LastSynced::AdoptLeaf)?;
         let seq = self

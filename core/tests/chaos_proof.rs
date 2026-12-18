@@ -35,7 +35,7 @@ use arborsync_core::slave::{Reply as SlaveReply, RescanStat, Slave};
 use arborsync_core::storage::{CheckoutId, RedbStorage};
 use arborsync_core::test_support::{
     ALICE, SyncSandbox, announce, delete_msg, dir_list_req, file_meta, p, rename_msg, root_report,
-    sig_req, slave_acl, whole_header,
+    slave_acl,
 };
 use arborsync_core::watch::LocalEvent;
 use filetime::FileTime;
@@ -207,7 +207,6 @@ impl ChaosCluster {
         match msg {
             ProtocolMessage::FileAnnounce { path, .. }
             | ProtocolMessage::Delete { path, .. }
-            | ProtocolMessage::SignatureRequest { path, .. }
             | ProtocolMessage::DirListResponse { path, .. }
             | ProtocolMessage::RootAck { path, .. } => self.assert_acl_path(peer, path, "ctrl"),
             ProtocolMessage::TransferResult(res) => {
@@ -242,7 +241,7 @@ impl ChaosCluster {
     fn push_from_master(&mut self, peer: [u8; 32], frame: Frame) {
         match &frame {
             Frame::CtrlToSlave(msg) => self.assert_acl_outbound_ctrl(peer, msg),
-            Frame::BulkToSlave(hdr, _) => self.assert_acl_path(peer, &hdr.path, "bulk"),
+            Frame::BulkToSlave(_, _) => {}
             _ => {}
         }
         if self.slaves.get(&peer).is_some_and(|s| s.connected) {
@@ -426,7 +425,7 @@ impl ChaosCluster {
                 self.handle_master_reply(peer, reply);
             }
             Frame::BulkToMaster(header, body) => {
-                self.log(format!("M<-BULK({:02x}): {} ({}B)", peer[0], header.path.as_str(), body.len()));
+                self.log(format!("M<-BULK({:02x}): {:?} ({}B)", peer[0], header.content_hash, body.len()));
                 let reply = self.master_mut().apply_bulk(peer, header, &body).unwrap();
                 self.handle_master_reply(peer, reply);
             }
@@ -447,14 +446,20 @@ impl ChaosCluster {
                         | ProtocolMessage::RootAck { .. }
                 );
                 let unsynced = if mutates { self.snapshot_unsynced_local(peer) } else { Vec::new() };
-                let reply = self.slaves.get_mut(&peer).unwrap().slave_mut().handle(msg).unwrap();
+                let reply = self
+                    .slaves
+                    .get_mut(&peer)
+                    .unwrap()
+                    .slave_mut()
+                    .handle(msg)
+                    .unwrap_or_else(|e| panic!("slave.handle({tag}) failed: {e:?}\ntrace:\n{}", self.recent_trace()));
                 self.assert_no_silent_data_loss(peer, &unsynced, &tag);
                 self.finish_slave_delivery(peer, reply);
             }
             Frame::BulkToSlave(header, body) => {
                 if !self.slaves.get(&peer).is_some_and(|s| s.connected) { return; }
-                let ctx = format!("Bulk({})", header.path.as_str());
-                self.log(format!("S({:02x})<-BULK: {} ({}B)", peer[0], header.path.as_str(), body.len()));
+                let ctx = format!("Bulk({:?})", header.content_hash);
+                self.log(format!("S({:02x})<-BULK: {:?} ({}B)", peer[0], header.content_hash, body.len()));
                 let unsynced = self.snapshot_unsynced_local(peer);
                 let reply = self.slaves.get_mut(&peer).unwrap().slave_mut().apply_bulk(header, &body).unwrap();
                 self.assert_no_silent_data_loss(peer, &unsynced, &ctx);
@@ -543,18 +548,14 @@ impl ChaosCluster {
         true
     }
 
-    fn tick_reasks_and_rescans(&mut self, trigger_rescans: bool) {
+    fn tick_rescans(&mut self, trigger_rescans: bool) {
         self.clock += Duration::from_secs(10);
-        let now = self.clock;
         let peers: Vec<_> = self.slaves.values().filter(|s| s.connected).map(|s| s.peer).collect();
         if trigger_rescans {
             self.master_mut().rescan().unwrap();
             self.drain_master_outboxes();
         }
         for peer in peers {
-            for ask in self.master_mut().reask_idle(peer, now) {
-                self.push_from_master(peer, Frame::CtrlToSlave(ask));
-            }
             if trigger_rescans {
                 let ck_ids: Vec<_> = self.slaves[&peer].checkouts.iter().map(|(id, _, _)| id.clone()).collect();
                 let slave = self.slaves.get_mut(&peer).unwrap().slave_mut();
@@ -575,7 +576,7 @@ impl ChaosCluster {
         for round in 0..max_rounds {
             self.drain_queue_fifo(2000);
             if self.network.is_empty() && self.check_consistency(true).is_ok() { return; }
-            self.tick_reasks_and_rescans(round > 0);
+            self.tick_rescans(round > 0);
         }
     }
 
@@ -593,7 +594,7 @@ impl ChaosCluster {
                 }
                 continue;
             }
-            self.tick_reasks_and_rescans(true);
+            self.tick_rescans(true);
             if round + 1 == max_rounds {
                 let err = self.check_consistency(false).err().unwrap_or_else(|| {
                     format!("network={}", self.network.len())
@@ -927,7 +928,6 @@ fn acl_confinement_blocks_every_unauthorized_operation() {
         rename_msg("src", "/secret/key.txt", "/src/stolen.txt", file_node(&secret_meta), secret_meta),
         dir_list_req("src", "/secret", None),
         root_report("src", "/secret", empty_dir_node().into()),
-        sig_req("src", "/secret/key.txt", hash_bytes(secret), Vec::new()),
     ];
     let is_outside_central = |reply: &MasterReply| {
         matches!(
@@ -945,12 +945,24 @@ fn acl_confinement_blocks_every_unauthorized_operation() {
         let reply = c.master_mut().handle(ALICE, msg).unwrap();
         assert!(is_outside_central(&reply), "expected outside_central, got {reply:?}");
     }
+    // Forged NeedBlob / NeedChunks for a secret file outside Alice's ACL must return BlobMissing!
     assert!(matches!(
-        c.master_mut().apply_bulk(ALICE, whole_header("src", "/secret/key.txt", bogus), bogus).unwrap(),
-        MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
-            outcome: TransferOutcome::Failed(TransferFailure::OutsideCentral),
-            ..
-        }))
+        c.master_mut()
+            .handle(ALICE, ProtocolMessage::NeedBlob { content_hash: hash_bytes(secret) })
+            .unwrap(),
+        MasterReply::Send(ProtocolMessage::BlobMissing { .. })
+    ));
+    assert!(matches!(
+        c.master_mut()
+            .handle(
+                ALICE,
+                ProtocolMessage::NeedChunks {
+                    content_hash: hash_bytes(secret),
+                    missing: vec![arborsync_core::cdc::ChunkHash::from_content_hash(hash_bytes(secret))],
+                }
+            )
+            .unwrap(),
+        MasterReply::Send(ProtocolMessage::BlobMissing { .. })
     ));
     assert_eq!(walk_live_disk(&c.central_root, &CanonicalPath::root()), disk_before);
     assert_eq!(c.master_store().range_meta(&CheckoutId::master(), &CanonicalPath::root()).unwrap(), meta_before);
@@ -1198,7 +1210,7 @@ fn run_chaos_seed(seed: u64) {
         } else if op < 96 {
             if rng.chance(1, 3) { c.crash_restart_master(); } else { c.crash_restart_slave([ALICE, BOB, CAROL][rng.range(3)]); }
         } else {
-            c.tick_reasks_and_rescans(false);
+            c.tick_rescans(false);
         }
     }
     c.quiesce_and_assert_converged(30);

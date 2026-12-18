@@ -1,11 +1,13 @@
+use std::io::SeekFrom;
 use std::sync::Arc;
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
 
+use crate::cdc::{self, CHUNK_RECORD_HEADER_LEN, ChunkHash};
 use crate::protocol::{self, BulkHeader, FrameError, MAX_CONTROL_FRAME, ProtocolMessage};
 #[cfg(any(test, feature = "test-support"))]
 use crate::transfer::BulkTransfer;
-use crate::transfer::{BulkSource, MAX_DELTA_BYTES, PreparedBulk};
+use crate::transfer::{BulkSource, PreparedBulk, ReceiveBulkJob, ReceiveBulkOutcome};
 
 use super::{Connection, RecvStream, SendStream, TransportError, stream_err};
 
@@ -99,26 +101,34 @@ async fn write_bulk_stream_into<W: AsyncWrite + Unpin>(
         BulkSource::Bytes(bytes) => {
             write_bulk_bytes(send, &header, &bytes, STREAM_BULK_CHUNK).await
         }
-        BulkSource::File(std_file) => {
+        BulkSource::FileChunks { file: std_file, ranges } => {
             let header_bytes = protocol::bulk_header_frame(&header)?;
             send.write_all(&header_bytes).await.map_err(stream_err)?;
             let mut file = tokio::fs::File::from_std(std_file);
-            let mut buf = vec![0u8; STREAM_BULK_CHUNK];
-            let mut remaining = header.size;
-            while remaining > 0 {
-                let want = (remaining as usize).min(buf.len());
-                let n = file.read(&mut buf[..want]).await.map_err(stream_err)?;
-                if n == 0 {
-                    return Err(TransportError::Frame(FrameError::BodySize {
-                        got: header.size - remaining,
-                        want: header.size,
-                    }));
-                }
-                send.write_all(&(n as u32).to_be_bytes())
+            let mut buf = Vec::new();
+            let mut written = 0u64;
+            for (hash, offset, len) in ranges {
+                file.seek(SeekFrom::Start(offset))
                     .await
                     .map_err(stream_err)?;
-                send.write_all(&buf[..n]).await.map_err(stream_err)?;
-                remaining -= n as u64;
+                buf.resize(len as usize, 0);
+                file.read_exact(&mut buf).await.map_err(stream_err)?;
+                let record_len = CHUNK_RECORD_HEADER_LEN + len as usize;
+                send.write_all(&(record_len as u32).to_be_bytes())
+                    .await
+                    .map_err(stream_err)?;
+                send.write_all(hash.as_bytes()).await.map_err(stream_err)?;
+                send.write_all(&len.to_be_bytes())
+                    .await
+                    .map_err(stream_err)?;
+                send.write_all(&buf).await.map_err(stream_err)?;
+                written += record_len as u64;
+            }
+            if written != header.size {
+                return Err(TransportError::Frame(FrameError::BodySize {
+                    got: written,
+                    want: header.size,
+                }));
             }
             Ok(())
         }
@@ -166,14 +176,13 @@ pub async fn copy_bulk_body_async(
     size: u64,
     dest: &mut (impl AsyncWrite + Unpin),
 ) -> Result<(), TransportError> {
-    copy_bulk_body_async_from(recv, size, dest, None).await
+    copy_bulk_body_async_from(recv, size, dest).await
 }
 
 async fn copy_bulk_body_async_from<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     recv: &mut R,
     size: u64,
     dest: &mut W,
-    mut hash_stage: Option<&mut crate::apply::BulkStage>,
 ) -> Result<(), TransportError> {
     let mut got = 0u64;
     let mut buf = vec![0u8; COPY_BUF_SIZE];
@@ -202,14 +211,82 @@ async fn copy_bulk_body_async_from<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             dest.write_all(&buf[..take])
                 .await
                 .map_err(|err| TransportError::Stream(err.to_string()))?;
-            if let Some(stage) = hash_stage.as_deref_mut() {
-                stage.record_hashed_bytes(&buf[..take]);
-            }
             rem -= take;
         }
         got = end;
     }
     expect_clean_eof_from(recv).await
+}
+
+/// Async reader over the logical payload of a chunked bulk stream (stripping
+/// per-transport-frame 4-byte lengths and enforcing `header.size` + clean EOF).
+struct BulkLogicalReader<'a, R> {
+    recv: &'a mut R,
+    total_size: u64,
+    total_read: u64,
+    frame_rem: usize,
+}
+
+impl<'a, R: AsyncRead + Unpin> BulkLogicalReader<'a, R> {
+    fn new(recv: &'a mut R, total_size: u64) -> Self {
+        Self {
+            recv,
+            total_size,
+            total_read: 0,
+            frame_rem: 0,
+        }
+    }
+
+    fn remaining(&self) -> u64 {
+        self.total_size.saturating_sub(self.total_read)
+    }
+
+    async fn read_exact_logical(&mut self, mut dst: &mut [u8]) -> Result<(), TransportError> {
+        while !dst.is_empty() {
+            if self.frame_rem == 0 {
+                if self.total_read >= self.total_size {
+                    return Err(TransportError::Frame(FrameError::Truncated));
+                }
+                let mut len_bytes = [0u8; 4];
+                self.recv
+                    .read_exact(&mut len_bytes)
+                    .await
+                    .map_err(stream_err)?;
+                let n = protocol::chunk_len(u32::from_be_bytes(len_bytes))
+                    .map_err(TransportError::Frame)?;
+                let end = self
+                    .total_read
+                    .checked_add(n as u64)
+                    .ok_or(TransportError::Frame(FrameError::BulkTooLarge))?;
+                if end > self.total_size {
+                    return Err(TransportError::Frame(FrameError::BodySize {
+                        got: end,
+                        want: self.total_size,
+                    }));
+                }
+                self.frame_rem = n;
+            }
+            let take = dst.len().min(self.frame_rem);
+            self.recv
+                .read_exact(&mut dst[..take])
+                .await
+                .map_err(stream_err)?;
+            self.frame_rem -= take;
+            self.total_read += take as u64;
+            dst = &mut dst[take..];
+        }
+        Ok(())
+    }
+
+    async fn finish(self) -> Result<(), TransportError> {
+        if self.total_read != self.total_size || self.frame_rem != 0 {
+            return Err(TransportError::Frame(FrameError::BodySize {
+                got: self.total_read,
+                want: self.total_size,
+            }));
+        }
+        expect_clean_eof_from(self.recv).await
+    }
 }
 
 async fn expect_clean_eof_from<R: AsyncRead + Unpin>(recv: &mut R) -> Result<(), TransportError> {
@@ -220,55 +297,59 @@ async fn expect_clean_eof_from<R: AsyncRead + Unpin>(recv: &mut R) -> Result<(),
     }
 }
 
-pub async fn receive_bulk_outcome<K: Send + 'static>(
+pub async fn receive_bulk_outcome(
     recv: &mut RecvStream,
     size: u64,
-    job: crate::apply::ApplyBulkJob<K>,
-) -> Result<crate::apply::ApplyBulkOutcome<K>, TransportError> {
+    job: ReceiveBulkJob,
+) -> Result<ReceiveBulkOutcome, TransportError> {
     receive_bulk_outcome_from(recv, size, job).await
 }
 
-async fn receive_bulk_outcome_from<K: Send + 'static, R: AsyncRead + Unpin>(
+async fn receive_bulk_outcome_from<R: AsyncRead + Unpin>(
     recv: &mut R,
     size: u64,
-    job: crate::apply::ApplyBulkJob<K>,
-) -> Result<crate::apply::ApplyBulkOutcome<K>, TransportError> {
-    let is_delta = job.is_delta();
-    if is_delta && size > MAX_DELTA_BYTES {
-        return Err(TransportError::Frame(FrameError::BulkTooLarge));
-    }
-    if job.is_symlink() && !is_delta && size <= crate::apply::MAX_INLINE_SYMLINK {
-        let mut buf = Vec::with_capacity(size as usize);
-        copy_bulk_body_async_from(recv, size, &mut buf, None).await?;
-        return Ok(job.complete_inline(buf));
-    }
-    let (job, stage_res) = tokio::task::spawn_blocking(move || {
-        let stage = job.open_stage();
-        (job, stage)
-    })
-    .await
-    .map_err(|err| TransportError::Stream(format!("stage join: {err}")))?;
-    let mut stage = stage_res.map_err(|err| TransportError::Stream(err.to_string()))?;
-    let std_file = stage
-        .take_file()
-        .ok_or_else(|| TransportError::Stream("staged file missing".into()))?;
-    let mut async_file = tokio::fs::File::from_std(std_file);
-    let hash_sink = (!is_delta).then_some(&mut stage);
-    copy_bulk_body_async_from(recv, size, &mut async_file, hash_sink).await?;
-    async_file
-        .flush()
-        .await
-        .map_err(|err| TransportError::Stream(err.to_string()))?;
-    stage.put_file(async_file.into_std().await);
-    tokio::task::spawn_blocking(move || {
-        if is_delta {
-            job.complete_delta_stage(stage)
-        } else {
-            job.complete_whole(stage)
+    job: ReceiveBulkJob,
+) -> Result<ReceiveBulkOutcome, TransportError> {
+    let mut reader = BulkLogicalReader::new(recv, size);
+    let mut stored = 0u32;
+    let mut hdr_buf = [0u8; CHUNK_RECORD_HEADER_LEN];
+    let mut corrupt = false;
+
+    while reader.remaining() > 0 {
+        if reader.remaining() < CHUNK_RECORD_HEADER_LEN as u64 {
+            return Err(TransportError::Frame(FrameError::Truncated));
         }
-    })
-    .await
-    .map_err(|err| TransportError::Stream(format!("apply join: {err}")))
+        reader.read_exact_logical(&mut hdr_buf).await?;
+        let chunk_hash = ChunkHash::from_bytes(hdr_buf[..32].try_into().expect("32 bytes"));
+        let chunk_len = u32::from_be_bytes(hdr_buf[32..36].try_into().expect("4 bytes")) as usize;
+        if chunk_len > protocol::MAX_BULK_CHUNK || (chunk_len as u64) > reader.remaining() {
+            return Err(TransportError::Frame(FrameError::BulkTooLarge));
+        }
+        let mut chunk_bytes = vec![0u8; chunk_len];
+        reader.read_exact_logical(&mut chunk_bytes).await?;
+        if !corrupt {
+            let root = job.stage_root.clone();
+            let ok = tokio::task::spawn_blocking(move || cdc::put_chunk(&root, chunk_hash, &chunk_bytes))
+                .await
+                .map_err(|err| TransportError::Stream(format!("chunk store join: {err}")))?
+                .map_err(|err| TransportError::Stream(err.to_string()))?;
+            if ok {
+                stored += 1;
+            } else {
+                corrupt = true;
+            }
+        }
+    }
+    reader.finish().await?;
+    if corrupt {
+        return Ok(ReceiveBulkOutcome::Failed {
+            content_hash: job.content_hash,
+        });
+    }
+    tokio::task::spawn_blocking(move || job.finish_after_ingest(stored))
+        .await
+        .map_err(|err| TransportError::Stream(format!("assemble join: {err}")))?
+        .map_err(|err| TransportError::Stream(err.to_string()))
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -449,26 +530,20 @@ mod tests {
         CONTROL_SHRINK_CAP, ControlBuffer, TransportError, copy_bulk_body_async_from,
         read_bulk_header_from, receive_bulk_outcome_from, write_bulk_stream_into,
     };
-    use crate::apply::{ApplyBulkJob, ApplyBulkOutcome};
+    use crate::cdc::{FastCdc, FastCdcConfig};
     use crate::meta::hash_bytes;
-    use crate::path::CanonicalPath;
     use crate::protocol::{
-        BulkEncoding, BulkHeader, FrameError, ProtocolMessage, TransferId, decode_control,
-        encode_bulk, encode_control,
+        BulkHeader, FrameError, ProtocolMessage, decode_control, encode_control,
     };
     use crate::transfer::{
-        BulkSource, MAX_DELTA_BYTES, MIN_DELTA_BASIS, PreparedFulfill, fulfill,
-        prepare_fulfill_host, signature_bytes,
+        BulkSource, FulfillJob, PreparedFulfill, ReceiveBulkJob, ReceiveBulkOutcome,
     };
 
     #[tokio::test]
     async fn bulk_reader_rejects_trailing_bytes_in_header_and_after_body() {
         let header = BulkHeader {
-            transfer_id: TransferId(1),
-            path: CanonicalPath::parse("/src/trail.txt").unwrap(),
-            checkout_id: "src".into(),
-            want_hash: hash_bytes(b"hello"),
-            encoding: BulkEncoding::Whole,
+            content_hash: hash_bytes(b"hello"),
+            chunk_count: 1,
             size: 5,
         };
 
@@ -488,7 +563,7 @@ mod tests {
         let mut good_body = 5u32.to_be_bytes().to_vec();
         good_body.extend_from_slice(b"hello");
         let mut out = Vec::new();
-        copy_bulk_body_async_from(&mut std::io::Cursor::new(good_body.clone()), 5, &mut out, None)
+        copy_bulk_body_async_from(&mut std::io::Cursor::new(good_body.clone()), 5, &mut out)
             .await
             .unwrap();
         assert_eq!(out, b"hello");
@@ -497,145 +572,58 @@ mod tests {
         trailing_body.push(0xFF);
         let mut out2 = Vec::new();
         assert!(matches!(
-            copy_bulk_body_async_from(&mut std::io::Cursor::new(trailing_body), 5, &mut out2, None)
+            copy_bulk_body_async_from(&mut std::io::Cursor::new(trailing_body), 5, &mut out2)
                 .await,
             Err(TransportError::Frame(FrameError::TrailingBytes))
         ));
     }
 
     #[tokio::test]
-    async fn streaming_whole_send_and_delta_staging_roundtrip_without_sockets() {
-        let dir = tempfile::tempdir().unwrap();
-        // 1. Streaming Whole from a multi-chunk regular file produces identical bytes & hash.
-        let body: Vec<u8> = (0..(600 * 1024)).map(|i| (i % 251) as u8).collect();
-        let want_hash = hash_bytes(&body);
-        let file_path = dir.path().join("big.bin");
+    async fn streaming_chunks_send_and_receive_roundtrip_without_sockets() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let dst_dir = tempfile::tempdir().unwrap();
+        let body: Vec<u8> = (0..(600 * 1024)).map(|i| ((i * 31) % 251) as u8).collect();
+        let cdc = FastCdc::default();
+        let manifest = cdc.chunk_bytes(&body);
+        assert!(manifest.chunks.len() > 2);
+        let file_path = src_dir.path().join("big.bin");
         std::fs::write(&file_path, &body).unwrap();
 
-        let prepared = match prepare_fulfill_host(
-            TransferId(1),
-            "src".into(),
-            CanonicalPath::parse("/src/big.bin").unwrap(),
-            want_hash,
-            &[],
-            &file_path,
-        )
-        .unwrap()
-        {
+        let missing: Vec<_> = manifest.chunks.iter().map(|c| c.hash).collect();
+        let job = FulfillJob {
+            content_hash: manifest.content_hash,
+            missing,
+            sources: vec![file_path],
+        };
+        let prepared = match job.prepare_stream().unwrap() {
             PreparedFulfill::Bulk(p) => p,
             PreparedFulfill::Control(other) => panic!("expected Bulk, got {other:?}"),
         };
-        assert_eq!(prepared.header.encoding, BulkEncoding::Whole);
-        assert!(matches!(prepared.body, BulkSource::File(_)));
+        assert!(matches!(prepared.body, BulkSource::FileChunks { .. }));
 
         let mut wire = Vec::new();
         write_bulk_stream_into(&mut wire, prepared).await.unwrap();
         let mut cursor = std::io::Cursor::new(wire);
         let hdr = read_bulk_header_from(&mut cursor).await.unwrap();
-        let mut got = Vec::new();
-        copy_bulk_body_async_from(&mut cursor, hdr.size, &mut got, None)
-            .await
-            .unwrap();
-        assert_eq!(got, body);
-        assert_eq!(hash_bytes(&got), want_hash);
-
-        // 2. Delta staging via temp file reconstructs exact bytes and rejects oversized delta.
-        let basis = vec![b'a'; (MIN_DELTA_BASIS as usize) * 2];
-        let basis_path = dir.path().join("delta.bin");
-        std::fs::write(&basis_path, &basis).unwrap();
-        let mut next = basis.clone();
-        next[42] = b'Z';
-        let next_hash = hash_bytes(&next);
-        let sig = signature_bytes(&basis).unwrap();
-        let delta_xfer = fulfill(
-            TransferId(2),
-            "src",
-            CanonicalPath::parse("/src/delta.bin").unwrap(),
-            next_hash,
-            &next,
-            &sig,
-        )
-        .unwrap();
-        assert_eq!(delta_xfer.header.encoding, BulkEncoding::Delta);
-
-        // Oversized delta rejected before allocating or reading.
-        let huge_hdr = BulkHeader {
-            size: MAX_DELTA_BYTES + 1,
-            ..delta_xfer.header.clone()
+        let recv_job = ReceiveBulkJob {
+            content_hash: manifest.content_hash,
+            stage_root: dst_dir.path().to_path_buf(),
+            manifest: Some(manifest.clone()),
         };
-        let huge_job = ApplyBulkJob::prepare(
-            "huge",
-            &huge_hdr,
-            crate::meta::EntryKind::File,
-            dir.path().to_path_buf(),
-            &basis_path,
-            false,
-        )
-        .unwrap();
-        assert!(matches!(
-            receive_bulk_outcome_from(
-                &mut std::io::Cursor::new(Vec::<u8>::new()),
-                huge_hdr.size,
-                huge_job,
-            )
-            .await,
-            Err(TransportError::Frame(FrameError::BulkTooLarge))
-        ));
-
-        // Valid delta staged through .arborsync-tmp reconstructs cleanly.
-        let valid_job = ApplyBulkJob::prepare(
-            "ok",
-            &delta_xfer.header,
-            crate::meta::EntryKind::File,
-            dir.path().to_path_buf(),
-            &basis_path,
-            false,
-        )
-        .unwrap();
-        let frame = encode_bulk(&delta_xfer.header, &delta_xfer.body).unwrap();
-        let mut frame_cursor = std::io::Cursor::new(frame);
-        let read_hdr = read_bulk_header_from(&mut frame_cursor).await.unwrap();
-        match receive_bulk_outcome_from(&mut frame_cursor, read_hdr.size, valid_job)
+        match receive_bulk_outcome_from(&mut cursor, hdr.size, recv_job)
             .await
             .unwrap()
         {
-            ApplyBulkOutcome::Ready { verified, .. } => {
-                assert_eq!(verified.read_bytes().unwrap(), next);
+            ReceiveBulkOutcome::Assembled {
+                content_hash,
+                blob_path,
+            } => {
+                assert_eq!(content_hash, manifest.content_hash);
+                assert_eq!(std::fs::read(blob_path).unwrap(), body);
             }
-            ApplyBulkOutcome::Failed { .. } => panic!("expected Ready delta outcome"),
+            other => panic!("expected Assembled, got {other:?}"),
         }
-
-        // Whole-file async receive stream-hashes incrementally without post-fsync re-read.
-        let whole_hdr = BulkHeader {
-            transfer_id: TransferId(3),
-            path: CanonicalPath::parse("/src/stream.bin").unwrap(),
-            checkout_id: "src".into(),
-            want_hash,
-            encoding: BulkEncoding::Whole,
-            size: body.len() as u64,
-        };
-        let whole_job = ApplyBulkJob::prepare(
-            "whole",
-            &whole_hdr,
-            crate::meta::EntryKind::File,
-            dir.path().to_path_buf(),
-            &dir.path().join("stream.bin"),
-            false,
-        )
-        .unwrap();
-        let whole_frame = encode_bulk(&whole_hdr, &body).unwrap();
-        let mut whole_cursor = std::io::Cursor::new(whole_frame);
-        let whole_read_hdr = read_bulk_header_from(&mut whole_cursor).await.unwrap();
-        match receive_bulk_outcome_from(&mut whole_cursor, whole_read_hdr.size, whole_job)
-            .await
-            .unwrap()
-        {
-            ApplyBulkOutcome::Ready { verified, .. } => {
-                assert_eq!(verified.len(), body.len() as u64);
-                assert_eq!(verified.read_bytes().unwrap(), body);
-            }
-            ApplyBulkOutcome::Failed { .. } => panic!("expected Ready whole outcome"),
-        }
+        let _ = FastCdcConfig::default();
     }
 
     #[tokio::test]

@@ -1,5 +1,6 @@
 use std::time::Instant;
 
+use arborsync_core::cdc::FastCdc;
 use arborsync_core::hash::ContentHash;
 use arborsync_core::master::{Master, Reply};
 use arborsync_core::merkle::file_node;
@@ -8,7 +9,7 @@ use arborsync_core::path::CanonicalPath;
 use arborsync_core::protocol::{ProtocolMessage, TransferId, TransferOutcome, TransferResult};
 use arborsync_core::storage::CheckoutId;
 use arborsync_core::test_support::{self, ALICE, MTIME, SyncSandbox, slave_acl};
-use arborsync_core::transfer::fulfill;
+use arborsync_core::transfer::fulfill_bytes;
 use arborsync_core::{LoadedMaster, RedbStorage};
 
 fn sizes() -> Vec<usize> {
@@ -34,14 +35,35 @@ fn open_master(sandbox: &SyncSandbox) -> Master {
 
 fn apply_one(master: &mut Master, path: CanonicalPath, body: &[u8]) {
     let hash = hash_bytes(body);
+    let manifest = FastCdc::default().chunk_bytes(body);
+    let offer_reply = master
+        .handle(
+            ALICE,
+            ProtocolMessage::BlobOffer {
+                content_hash: manifest.content_hash,
+                size: manifest.size,
+                chunks: manifest.chunks,
+                hint_path: Some(path.clone()),
+            },
+        )
+        .unwrap();
+    if let Reply::Send(ProtocolMessage::NeedChunks {
+        content_hash,
+        missing,
+    }) = offer_reply
+    {
+        let xfer = fulfill_bytes(content_hash, body, &missing).unwrap();
+        let ready = master.apply_bulk(ALICE, xfer.header, &xfer.body).unwrap();
+        assert!(matches!(ready, Reply::Send(ProtocolMessage::BlobReady { .. })));
+    }
     let new = FileMetadata::file(body.len() as u64, MTIME, 0o100644, hash);
-    let transfer_id = match master
+    match master
         .handle(
             ALICE,
             ProtocolMessage::FileAnnounce {
                 transfer_id: TransferId::NONE,
                 checkout_id: "src".into(),
-                path: path.clone(),
+                path,
                 new: new.clone(),
                 basis: None,
                 basis_meta: None,
@@ -51,18 +73,6 @@ fn apply_one(master: &mut Master, path: CanonicalPath, body: &[u8]) {
         )
         .unwrap()
     {
-        Reply::Send(ProtocolMessage::SignatureRequest {
-            transfer_id,
-            want_hash,
-            ..
-        }) => {
-            assert_eq!(want_hash, hash);
-            transfer_id
-        }
-        other => panic!("expected SignatureRequest, got {other:?}"),
-    };
-    let xfer = fulfill(transfer_id, "src", path.clone(), hash, body, &[]).unwrap();
-    match master.apply_bulk(ALICE, xfer.header, &xfer.body).unwrap() {
         Reply::Send(ProtocolMessage::TransferResult(TransferResult {
             outcome: TransferOutcome::Accepted(node),
             ..

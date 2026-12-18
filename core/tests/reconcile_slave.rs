@@ -38,6 +38,7 @@ fn subscribe_ack_rescans_leftover_disk_file_into_meta() {
     sandbox.tree(&slave.local("src")).file("leftover.txt", b"mine");
 
     let first = slave.send_and_drain(sub_ack());
+    let first = slave.settle_offers(first);
     assert!(first.iter().any(|m| matches!(m, ProtocolMessage::RootReport { path, .. } if path == &p("/src"))));
     assert!(first.iter().any(|m| matches!(m, ProtocolMessage::FileAnnounce { path, .. } if path == &p("/src/leftover.txt"))));
     assert_eq!(slave.meta("src", &p("/src/leftover.txt")).unwrap().unwrap().content_hash(), hash_bytes(b"mine"));
@@ -57,6 +58,7 @@ fn take_rescan_stats_batches_unstated_names_before_apply() {
 
     slave.apply_rescan_stats(batch.into_iter().map(RescanStat::inspect).collect()).unwrap();
     let hashed = slave.drain_hashes().unwrap();
+    let hashed = slave.settle_offers(hashed);
     assert!(hashed.iter().any(|m| matches!(m, ProtocolMessage::FileAnnounce { path, .. } if path == &p("/src/leftover.txt"))));
     assert_eq!(slave.meta("src", &p("/src/leftover.txt")).unwrap().unwrap().content_hash(), hash_bytes(b"mine"));
     assert!(matches!(
@@ -74,6 +76,7 @@ fn take_rescan_stats_announces_every_file_in_a_wide_directory() {
         tree.file(&format!("f{i:03}"), b"x");
     }
     let out = slave.run_rescan_stats("src");
+    let out = slave.settle_offers(out);
     let announced = out
         .iter()
         .filter(|m| matches!(m, ProtocolMessage::FileAnnounce { path, .. } if path.as_str().contains("/f")))
@@ -103,13 +106,16 @@ fn dir_list_does_not_drop_dirty_file_while_rescan_is_still_walking() {
             break;
         }
         slave.apply_rescan_stats(batch.into_iter().map(RescanStat::inspect).collect()).unwrap();
-        let _ = slave.drain_hashes().unwrap();
+        let hashed = slave.drain_hashes().unwrap();
+        let _ = slave.settle_offers(hashed);
     }
     let _ = slave.crawl_step().unwrap();
 
     // After rescan observes the offline edit, local differs from last_synced -> AnnounceCas.
+    let out = slave.send(empty_list("/src"));
+    let out = slave.settle_offers(out);
     assert!(matches!(
-        &slave.send(empty_list("/src"))[..],
+        &out[..],
         [ProtocolMessage::FileAnnounce { path, basis: Some(_), .. }] if path == &p("/src/hello.txt")
     ));
 }
@@ -184,10 +190,13 @@ fn dir_list_slave_only_leftover_announces_create() {
     let sandbox = SyncSandbox::new();
     let mut slave = alice_slave(&sandbox, MemoryContent::new());
     sandbox.tree(&slave.local("src")).file("leftover.txt", b"mine");
-    slave.note_local("src", LocalEvent::Changed(p("/src/leftover.txt"))).unwrap();
+    let offers = slave.note_local("src", LocalEvent::Changed(p("/src/leftover.txt"))).unwrap();
+    let _ = slave.settle_offers(offers);
 
+    let out = slave.send(empty_list("/src"));
+    let out = slave.settle_offers(out);
     assert!(matches!(
-        &slave.send(empty_list("/src"))[..],
+        &out[..],
         [ProtocolMessage::FileAnnounce { checkout_id, path, new, basis: None, .. }]
             if checkout_id == "src" && path == &p("/src/leftover.txt") && new.content_hash() == hash_bytes(b"mine")
     ));
@@ -207,8 +216,10 @@ fn dir_list_slave_only_nested_dir_announces_the_nested_file() {
                 if path == &p(child) && walk == &p(child)
         ));
     }
+    let out = slave.send_and_drain(empty_list("/src/photos/album"));
+    let out = slave.settle_offers(out);
     assert!(matches!(
-        &slave.send_and_drain(empty_list("/src/photos/album"))[..],
+        &out[..],
         [ProtocolMessage::FileAnnounce { path, new, basis: None, .. }]
             if path == &p("/src/photos/album/shot.jpg") && new.content_hash() == hash_bytes(b"img")
     ));
@@ -219,12 +230,14 @@ fn dir_list_slave_only_nested_dir_does_not_duplicate_announces() {
     let sandbox = SyncSandbox::new();
     let mut slave = alice_slave(&sandbox, MemoryContent::new());
     sandbox.tree(&slave.local("src")).file("a/b/c/leaf.txt", b"leaf");
-    slave.rescan("src").unwrap();
+    let rescan_msgs = slave.rescan("src").unwrap();
+    let _ = slave.settle_offers(rescan_msgs);
 
     let mut queue = std::collections::VecDeque::from([p("/src")]);
     let mut announced = Vec::new();
     while let Some(dir) = queue.pop_front() {
-        for msg in slave.send_and_drain(empty_list(dir.as_str())) {
+        let msgs = slave.send_and_drain(empty_list(dir.as_str()));
+        for msg in slave.settle_offers(msgs) {
             match msg {
                 ProtocolMessage::FileAnnounce { path, .. } => announced.push(path),
                 ProtocolMessage::DirListRequest { path, .. } => queue.push_back(path),
@@ -287,7 +300,9 @@ fn subscribe_ack_reports_and_announces_before_walk_finishes() {
     let first = slave.send(sub_ack());
     assert!(slave.crawl_pending());
     assert!(first.iter().any(|m| matches!(m, ProtocolMessage::RootReport { .. })));
-    assert!(slave.drain_hashes().unwrap().iter().any(|m| matches!(m, ProtocolMessage::FileAnnounce { .. })));
+    let drained = slave.drain_hashes().unwrap();
+    let drained = slave.settle_offers(drained);
+    assert!(drained.iter().any(|m| matches!(m, ProtocolMessage::FileAnnounce { .. })));
 
     let rest = slave.finish_crawl().unwrap();
     assert!(rest.iter().any(|m| matches!(
@@ -317,7 +332,8 @@ fn rescan_skips_arborsync_tmp_under_checkout_local() {
     let tree = sandbox.tree(&slave.local("src"));
     tree.file(&format!("{RESERVED_TMP}/scratch"), b"tmp");
     tree.file("keep.txt", b"keep");
-    slave.rescan("src").unwrap();
+    let rescan_msgs = slave.rescan("src").unwrap();
+    let _ = slave.settle_offers(rescan_msgs);
     assert!(slave.meta("src", &p("/src/keep.txt")).unwrap().is_some());
     assert!(slave.meta("src", &p("/src/.arborsync-tmp/scratch")).unwrap().is_none());
 }
@@ -328,7 +344,8 @@ fn rescan_does_not_change_last_synced() {
     let mut slave = alice_slave(&sandbox, MemoryContent::new());
     let new = slave.seed_remote_file("src", "/src/hello.txt", b"hello");
     assert_eq!(slave.last_synced("src", &p("/src/hello.txt")).unwrap(), Some(file_node(&new)));
-    slave.rescan("src").unwrap();
+    let rescan_msgs = slave.rescan("src").unwrap();
+    let _ = slave.settle_offers(rescan_msgs);
     assert_eq!(slave.last_synced("src", &p("/src/hello.txt")).unwrap(), Some(file_node(&new)));
 }
 
@@ -341,12 +358,14 @@ fn a_write_after_rescan_keeps_last_synced_when_a_sibling_was_deleted() {
     let keep = slave.seed_local_src("keep.txt", b"keep");
     slave.seed_local_src("gone.txt", b"gone");
     std::fs::remove_file(local.join("gone.txt")).unwrap();
-    slave.rescan("src").unwrap();
+    let rescan_msgs = slave.rescan("src").unwrap();
+    let _ = slave.settle_offers(rescan_msgs);
     assert!(slave.meta("src", &p("/src/gone.txt")).unwrap().is_none());
 
     std::fs::write(local.join("keep.txt"), b"keep-2").unwrap();
     slave.note_local("src", LocalEvent::Changed(p("/src/keep.txt"))).unwrap();
-    slave.rescan("src").unwrap();
+    let rescan_msgs = slave.rescan("src").unwrap();
+    let _ = slave.settle_offers(rescan_msgs);
     assert_eq!(slave.last_synced("src", &p("/src/keep.txt")).unwrap(), Some(file_node(&keep)));
 }
 
@@ -358,9 +377,11 @@ fn rescan_keeps_a_file_when_the_checkout_cannot_be_listed() {
     let tree = sandbox.tree(&local);
     tree.file("keep.txt", b"keep");
     tree.file("gone.txt", b"gone");
-    slave.rescan("src").unwrap();
+    let rescan_msgs = slave.rescan("src").unwrap();
+    let _ = slave.settle_offers(rescan_msgs);
     std::fs::remove_file(local.join("gone.txt")).unwrap();
-    slave.rescan("src").unwrap();
+    let rescan_msgs = slave.rescan("src").unwrap();
+    let _ = slave.settle_offers(rescan_msgs);
     assert!(slave.meta("src", &p("/src/gone.txt")).unwrap().is_none());
     assert!(slave.meta("src", &p("/src/keep.txt")).unwrap().is_some());
 
@@ -464,7 +485,8 @@ fn steady_kind_mismatch_without_last_synced_does_not_wipe_local_dir_without_side
     let local = slave.local("src");
 
     sandbox.tree(&local).file("item/keep.txt", local_bytes);
-    slave.rescan("src").unwrap();
+    let rescan_msgs = slave.rescan("src").unwrap();
+    let _ = slave.settle_offers(rescan_msgs);
     assert_eq!(slave.last_synced("src", &p("/src/item")).unwrap(), None);
 
     let out = slave.send(dir_list_resp("src", "/src", None, vec![dir_file("item", &file_meta(master_bytes))], false));
@@ -604,7 +626,8 @@ fn slave_on_dir_list_cursor_pagination_reconciles_each_page_window_and_local_tai
     ] {
         tree.file(f, b);
     }
-    let _ = slave.send_and_drain(sub_ack());
+    let sub_msgs = slave.send_and_drain(sub_ack());
+    let _ = slave.settle_offers(sub_msgs);
 
     let b_meta = slave.meta("src", &p("/src/b_shared.txt")).unwrap().unwrap();
     let c_master = dir_file("c_master_only.txt", &file_meta(b"ccc"));
@@ -613,12 +636,14 @@ fn slave_on_dir_list_cursor_pagination_reconciles_each_page_window_and_local_tai
     let page1 = slave.send_and_drain(dir_list_resp(
         "src", "/src", None, vec![dir_file("b_shared.txt", &b_meta), c_master], true,
     ));
+    let page1 = slave.settle_offers(page1);
     assert!(page1.iter().any(|m| matches!(m, ProtocolMessage::FileAnnounce { path, .. } if path == &p("/src/a_local_only.txt"))));
     assert!(page1.iter().any(|m| matches!(m, ProtocolMessage::DirListRequest { path, after: None, .. } if path == &p("/src/c_master_only.txt"))));
     assert!(page1.iter().any(|m| matches!(m, ProtocolMessage::DirListRequest { path, after: Some(c), .. } if path == &p("/src") && c == &name("c_master_only.txt"))));
     assert!(!page1.iter().any(|m| matches!(m, ProtocolMessage::FileAnnounce { path, .. } if path == &p("/src/d_mid_local.txt") || path == &p("/src/z_tail_local.txt"))));
 
     let page2 = slave.send_and_drain(dir_list_resp("src", "/src", Some("c_master_only.txt"), vec![e_master], false));
+    let page2 = slave.settle_offers(page2);
     assert!(page2.iter().any(|m| matches!(m, ProtocolMessage::FileAnnounce { path, .. } if path == &p("/src/d_mid_local.txt"))));
     assert!(page2.iter().any(|m| matches!(m, ProtocolMessage::FileAnnounce { path, .. } if path == &p("/src/z_tail_local.txt"))));
     assert!(page2.iter().any(|m| matches!(m, ProtocolMessage::DirListRequest { path, after: None, .. } if path == &p("/src/e_master_only.txt"))));

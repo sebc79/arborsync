@@ -388,14 +388,17 @@ impl Slave {
             return Ok(());
         }
         let has_pending_pull = self.pending_pulls.iter().any(|(id, _)| id == checkout_id);
-        let has_pending_bulk = self.pending.values().any(|e| e.checkout_id == checkout_id);
+        let has_pending_bulk = self
+            .pending_downloads
+            .values()
+            .any(|dl| dl.waiters.iter().any(|w| w.checkout_id == checkout_id));
         if has_pending_pull || has_pending_bulk {
             return Ok(());
         }
         let already_in_out = out.iter().any(|m| match m {
             ProtocolMessage::DirListRequest { checkout_id: id, .. }
-            | ProtocolMessage::SignatureRequest { checkout_id: id, .. }
             | ProtocolMessage::RootReport { checkout_id: id, .. } => id == checkout_id,
+            ProtocolMessage::NeedBlob { .. } | ProtocolMessage::NeedChunks { .. } => true,
             _ => false,
         });
         if !already_in_out {

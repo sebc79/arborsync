@@ -13,18 +13,17 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
 
 use crate::apply;
-use crate::bulk_tracker::BulkApplyTracker;
+use crate::cdc::BlobManifest;
 use crate::config::{LoadedMaster, MasterReload, ReloadError};
-use crate::hash::FileNode;
+use crate::hash::{ContentHash, FileNode};
 use crate::hashing::HashKey;
 use crate::index;
 use crate::merkle::file_node;
-use crate::meta::{self, EntryKind, FileMetadata};
+use crate::meta::{self, FileMetadata};
 use crate::path::{
     CanonicalPath, PathError, canonical_to_host, confine_host, fold_case_nfc, join_central,
     strip_central,
@@ -32,7 +31,7 @@ use crate::path::{
 use crate::protocol::{ProtocolMessage, TransferFailure, TransferId};
 use crate::status::{MasterStatus, PeerLive, Queues, StatusLedger};
 use crate::storage::{CheckoutId, RedbStorage, RedbStoreError};
-use crate::transfer::{BulkTransfer, SignatureJob};
+use crate::transfer::BulkTransfer;
 use crate::tune::Tune;
 
 use roster::{InterestKey, NotSubscribed, Roster, Session};
@@ -57,14 +56,13 @@ pub enum Reply {
 
 /// Unified outcome of one inbound control message on [`Master`].
 ///
-/// Off-actor disk work (Copia signature generation, background trash
-/// reclamation, and bulk file streaming) is returned explicitly so the daemon
-/// runs it off-actor while sync entrypoints ([`Master::handle`],
-/// [`Master::handle_session`]) execute the exact same transition path inline.
+/// Off-actor disk work (background trash reclamation and bulk chunk streaming)
+/// is returned explicitly so the daemon runs it off-actor while sync entrypoints
+/// ([`Master::handle`], [`Master::handle_session`]) execute the exact same
+/// transition path inline.
 #[derive(Debug)]
 pub enum MasterStep {
     Reply(Reply),
-    Signature(SignatureJob),
     /// The live entry has ALREADY been atomically moved into `.arborsync-tmp/`
     /// and parent-fsynced before the index commit and `CasAccept`. The caller
     /// only needs to remove `trash` via [`reclaim_trash`]; a crash before
@@ -79,12 +77,6 @@ pub enum MasterStep {
         size: Option<u64>,
     },
 }
-
-type PendingKey = ([u8; 32], TransferId);
-
-pub type ApplyBulkPlan = apply::ApplyBulkPlan<PendingKey, Reply>;
-pub type ApplyBulkJob = apply::ApplyBulkJob<PendingKey>;
-pub type ApplyBulkOutcome = apply::ApplyBulkOutcome<PendingKey>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum MasterError {
@@ -132,22 +124,12 @@ pub(super) enum WriteAuthority {
     Authoritative,
 }
 
-struct MasterPendingMeta {
-    authority: WriteAuthority,
-    origin: Origin,
-    previous: Option<FileMetadata>,
-    announced: FileMetadata,
-    reply_id: TransferId,
-}
-
 pub struct Master {
     cfg: LoadedMaster,
     store: RedbStorage,
     central_root: PathBuf,
     roster: Roster,
-    pending: BulkApplyTracker<PendingKey, MasterPendingMeta>,
-    active_bulks: HashSet<PendingKey>,
-    next_transfer_id: u64,
+    staged_manifests: HashMap<ContentHash, BlobManifest>,
     fulfilling: HashMap<u64, [u8; 32]>,
     next_fulfill_id: u64,
     hashing: HashSet<HashKey>,
@@ -166,9 +148,7 @@ impl Master {
             store,
             central_root,
             roster: Roster::default(),
-            pending: BulkApplyTracker::new(),
-            active_bulks: HashSet::new(),
-            next_transfer_id: 1,
+            staged_manifests: HashMap::new(),
             fulfilling: HashMap::new(),
             next_fulfill_id: 0,
             hashing: HashSet::new(),
@@ -181,12 +161,6 @@ impl Master {
         // on open drops those rows so the next reconcile can copy them back.
         master.rescan()?;
         Ok(master)
-    }
-
-    fn alloc_transfer_id(&mut self) -> TransferId {
-        let id = self.next_transfer_id;
-        self.next_transfer_id = self.next_transfer_id.wrapping_add(1).max(1);
-        TransferId(id)
     }
 
     pub(super) fn alloc_hash_gen(&mut self) -> u64 {
@@ -251,18 +225,6 @@ impl Master {
         let step = self.step_message(session_id, peer, msg)?;
         match &step {
             MasterStep::Reply(reply) => self.record_reply(slave.as_deref(), reply),
-            MasterStep::Signature(job) => {
-                self.status.outbound(
-                    slave.as_deref(),
-                    &ProtocolMessage::SignatureRequest {
-                        transfer_id: job.transfer_id,
-                        checkout_id: job.checkout_id.clone(),
-                        path: job.path.clone(),
-                        want_hash: job.want_hash,
-                        signature: Vec::new(),
-                    },
-                );
-            }
             MasterStep::ReclaimTrash { reply, .. } => {
                 self.status.outbound(slave.as_deref(), reply);
             }
@@ -279,17 +241,13 @@ impl Master {
     ) -> Result<Reply, MasterError> {
         match self.step_session(session_id, peer, msg)? {
             MasterStep::Reply(reply) => Ok(reply),
-            MasterStep::Signature(job) => {
-                let host = job.host.clone();
-                Ok(Reply::Send(job.try_build().map_err(MasterError::io(&host))?))
-            }
             MasterStep::ReclaimTrash { reply, trash } => {
                 apply::remove_trash(&trash)?;
                 Ok(Reply::Send(reply))
             }
             MasterStep::FulfillBulk { job, .. } => {
-                let host = job.host.clone();
-                let reply = match job.into_bulk_or_control().map_err(MasterError::io(&host))? {
+                let root = self.central_root.clone();
+                let reply = match job.into_bulk_or_control().map_err(MasterError::io(&root))? {
                     Ok(xfer) => Reply::Bulk(xfer),
                     Err(msg) => Reply::Send(msg),
                 };
@@ -405,29 +363,32 @@ impl Master {
                     rate_limit: false,
                 }))
             }
-            ProtocolMessage::TransferResult(result) => {
-                if !result.id.is_none() {
-                    let key = (peer, result.id);
-                    self.pending.remove(&key);
-                    self.active_bulks.remove(&key);
-                }
+            ProtocolMessage::TransferResult(_) | ProtocolMessage::Error { .. } => {
                 Ok(MasterStep::Reply(Reply::Quiet))
             }
-            ProtocolMessage::Error { .. } => Ok(MasterStep::Reply(Reply::Quiet)),
-            ProtocolMessage::SignatureRequest {
-                transfer_id,
-                checkout_id,
-                path,
-                want_hash,
-                signature,
-            } => self.on_signature_request(
+            ProtocolMessage::BlobOffer {
+                content_hash,
+                size,
+                chunks,
+                hint_path,
+            } => Ok(MasterStep::Reply(self.on_blob_offer(
                 peer,
-                transfer_id,
-                checkout_id,
-                path,
-                want_hash,
-                signature,
-            ),
+                content_hash,
+                size,
+                chunks,
+                hint_path,
+            )?)),
+            ProtocolMessage::NeedBlob { content_hash } => {
+                Ok(MasterStep::Reply(self.on_need_blob(peer, content_hash)?))
+            }
+            ProtocolMessage::NeedChunks {
+                content_hash,
+                missing,
+            } => self.on_need_chunks(peer, content_hash, missing),
+            ProtocolMessage::BlobMissing { content_hash } => {
+                self.staged_manifests.remove(&content_hash);
+                Ok(MasterStep::Reply(Reply::Quiet))
+            }
             ProtocolMessage::RootReport {
                 checkout_id,
                 path,
@@ -471,7 +432,6 @@ impl Master {
 
     pub fn disconnect(&mut self, peer: [u8; 32]) {
         self.roster.disconnect_peer(&peer);
-        self.drop_pending(peer);
     }
 
     /// Detach a session by its unique connection `session_id`.
@@ -550,33 +510,18 @@ impl Master {
         self.cfg.status_interval_seconds()
     }
 
-    pub fn reask_interval(&self) -> Duration {
-        match self.cfg.status_interval_seconds() {
-            0 => Duration::from_secs(5),
-            seconds => Duration::from_secs(seconds),
-        }
-    }
-
     pub fn take_status(&mut self) -> MasterStatus {
         let live = self
             .roster
             .by_slave
             .iter()
-            .map(|(id, session)| {
-                let pending = self
-                    .pending
-                    .keys()
-                    .filter(|key| key.0 == session.peer)
-                    .count();
-                PeerLive {
-                    slave_id: id.as_str().to_string(),
-                    checkouts: session.checkouts.len(),
-                    queues: Queues {
-                        outbox: usize::from(session.pending_notify_seq.is_some()),
-                        pending,
-                        ..Queues::default()
-                    },
-                }
+            .map(|(id, session)| PeerLive {
+                slave_id: id.as_str().to_string(),
+                checkouts: session.checkouts.len(),
+                queues: Queues {
+                    outbox: usize::from(session.pending_notify_seq.is_some()),
+                    ..Queues::default()
+                },
             })
             .collect();
         self.status.take_master(live)
@@ -659,7 +604,6 @@ impl Master {
                 drop_peers.push(peer);
                 plan.drop_slave_ids.push(slave.as_str().to_string());
                 self.roster.forget(&slave);
-                self.drop_pending(peer);
                 continue;
             }
             for (checkout, central) in checkouts {
@@ -669,7 +613,6 @@ impl Master {
                     .is_some_and(|acl| acl.allows_central(&central))
                 {
                     self.roster.drop_checkout(&slave, &checkout);
-                    self.drop_pending_checkout(peer, checkout.as_str());
                 }
             }
         }
@@ -807,7 +750,6 @@ impl Master {
                         .entry_seq(&path)
                         .map_err(MasterError::index)?
                         .unwrap_or(0);
-                    self.drop_pending_peer_checkout_path(peer, &checkout_id, &path);
                     return Ok(MasterStep::Reply(Self::accept_announce_reply(
                         transfer_id,
                         checkout_id,
@@ -870,7 +812,6 @@ impl Master {
                             .entry_seq(&path)
                             .map_err(MasterError::index)?
                             .unwrap_or(0);
-                        self.drop_pending_peer_checkout_path(peer, &checkout_id, &path);
                         return Ok(MasterStep::Reply(Self::accept_announce_reply(
                             transfer_id,
                             checkout_id,
@@ -917,7 +858,6 @@ impl Master {
         }
 
         if meta_only_update || target.is_dir() {
-            self.drop_pending_peer_checkout_path(peer, &checkout_id, &path);
             let mutation = if meta_only_update {
                 apply::Mutation::ForceInstall(apply::PreparedEntry::MetaOnly(target.clone()))
             } else {
@@ -976,52 +916,68 @@ impl Master {
             }
         }
 
-        let host = canonical_to_host(&self.central_root, &path);
-        let skip_live = current.as_ref().is_some_and(|live| live.kind() != target.kind());
+        // Upload-then-commit: the blob must already be staged in `.arborsync-tmp/blobs/<H>`
+        // or present in `CONTENT_INDEX` (or empty). Apply atomically without holding
+        // half-done CAS state.
         let want_hash = target.content_hash();
-        let kind = target.kind();
-        self.drop_pending_peer_checkout_path(peer, &checkout_id, &path);
-        let pull_id = if !transfer_id.is_none() && self.pending.get(&(peer, transfer_id)).is_none()
-        {
-            transfer_id
+        let expected_size = target.size();
+        let prepared = if expected_size == 0 {
+            apply::PreparedEntry::from_source(target.clone(), apply::LiveSource::Bytes(&[]))
         } else {
-            self.alloc_transfer_id()
+            let Some(verified) =
+                self.stage_local_blob(want_hash, target.kind(), expected_size)?
+            else {
+                return Ok(MasterStep::Reply(Reply::Send(
+                    ProtocolMessage::transfer_failed(
+                        transfer_id,
+                        checkout_id,
+                        path,
+                        TransferFailure::MissingBlob,
+                    ),
+                )));
+            };
+            apply::PreparedEntry::from_source(target.clone(), apply::LiveSource::Verified(verified))
         };
-        self.pending.track(
-            (peer, pull_id),
-            pull_id,
-            checkout_id.clone(),
-            path.clone(),
-            target,
-            MasterPendingMeta {
-                authority,
-                origin,
-                previous: current,
-                announced,
-                reply_id: transfer_id,
+        let mutation = match &authority {
+            WriteAuthority::SteadyCas { basis: None, .. } => apply::Mutation::Create(prepared),
+            WriteAuthority::SteadyCas { basis: Some(_), .. } => apply::Mutation::Replace {
+                expected: apply::ExpectedEntry::from_meta(
+                    current
+                        .as_ref()
+                        .expect("SteadyCas replace has indexed current"),
+                ),
+                new: prepared,
             },
-            Instant::now(),
-        );
-        if skip_live || kind != EntryKind::File {
-            return Ok(MasterStep::Reply(Reply::Send(
-                ProtocolMessage::SignatureRequest {
-                    transfer_id: pull_id,
-                    checkout_id,
-                    path,
-                    want_hash,
-                    signature: Vec::new(),
-                },
-            )));
-        }
-        Ok(MasterStep::Signature(SignatureJob {
-            transfer_id: pull_id,
+            WriteAuthority::Authoritative => apply::Mutation::ForceInstall(prepared),
+        };
+        let committed = match apply::mutate(&self.central_root, &path, mutation, None)? {
+            apply::MutationResult::Applied(committed) => committed,
+            apply::MutationResult::Diverged(obs) => {
+                return Ok(MasterStep::Reply(Reply::Send(
+                    ProtocolMessage::transfer_rejected(
+                        transfer_id,
+                        checkout_id,
+                        path,
+                        obs.into_meta(),
+                    ),
+                )));
+            }
+        };
+        let seq = match self.commit_applied_write(&origin, &path, &target) {
+            Ok(seq) => seq,
+            Err(err) => {
+                committed.rollback();
+                return Err(err);
+            }
+        };
+        Ok(MasterStep::Reply(Self::accept_announce_reply(
+            transfer_id,
             checkout_id,
             path,
-            want_hash,
-            kind,
-            host,
-            skip_live,
-        }))
+            &target,
+            &announced,
+            seq,
+        )))
     }
 
     fn on_delete(
@@ -1051,12 +1007,6 @@ impl Master {
                     TransferFailure::InvalidRoot,
                 ),
             )));
-        }
-        match authority {
-            WriteAuthority::SteadyCas { .. } => {
-                self.drop_pending_peer_checkout_under(peer, &checkout_id, &path);
-            }
-            WriteAuthority::Authoritative => self.drop_pending_under(&path),
         }
         let current = self.meta(&path)?;
         let previous = match authority {
@@ -1241,7 +1191,6 @@ impl Master {
         .map_err(MasterError::index)?;
 
         self.invalidate_hash_prefix(path);
-        self.drop_pending_under(path);
         let seq = self
             .store
             .tombstone_seq(path)
@@ -1498,7 +1447,6 @@ impl Master {
                 Ok(())
             }
             (None, None) => {
-                self.drop_pending_under(path);
                 self.write_index(path, None, index::LastSynced::AdoptLeaf)
             }
         }

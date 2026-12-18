@@ -3,20 +3,19 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use arborsync_core::LoadedMaster;
+use arborsync_core::cdc::FastCdc;
 use arborsync_core::config::{MasterTransport, SlaveAcl, TransportKind};
 use arborsync_core::hash::ContentHash;
 use arborsync_core::keys::{format_hex_key, public_from_secret, write_static_key};
-use arborsync_core::master::{ApplyBulkPlan, Master, Reply};
+use arborsync_core::master::{Master, Reply};
 use arborsync_core::meta::{FileMetadata, hash_bytes};
-use arborsync_core::protocol::{
-    BulkEncoding, BulkHeader, FrameError, ProtocolMessage, TransferId, TransferOutcome,
-    TransferResult, encode_control,
-};
+use arborsync_core::protocol::{BulkHeader, FrameError, ProtocolMessage, TransferId, encode_control};
 use arborsync_core::slave::Slave;
-use arborsync_core::test_support::{ALICE, MTIME, MemoryContent, SyncSandbox, alice_master, mem_store, p, subscribe};
+use arborsync_core::test_support::{
+    ALICE, MTIME, MemoryContent, SyncSandbox, alice_master, mem_store, p, subscribe,
+};
 use arborsync_core::transfer::{
-    BulkSource, BulkTransfer, MAX_DELTA_BYTES, MIN_DELTA_BASIS, PreparedFulfill, fulfill,
-    prepare_fulfill_host,
+    BulkSource, BulkTransfer, FulfillJob, PreparedFulfill, ReceiveBulkPlan, fulfill_bytes,
 };
 use arborsync_core::transport::{
     self, AttemptLimiter, ClientEndpoint, Connection, Listener, PeerAllowlist, TransportError,
@@ -301,11 +300,8 @@ async fn bulk_roundtrip_two_megabytes_and_zero_bytes(kind: TransportKind) {
     let want_hash = hash_bytes(&body);
     let xfer = BulkTransfer {
         header: BulkHeader {
-            transfer_id: TransferId(1),
-            path: p("/src/two.bin"),
-            checkout_id: "src".into(),
-            want_hash,
-            encoding: BulkEncoding::Whole,
+            content_hash: want_hash,
+            chunk_count: 1,
             size: body.len() as u64,
         },
         body,
@@ -316,11 +312,8 @@ async fn bulk_roundtrip_two_megabytes_and_zero_bytes(kind: TransportKind) {
 
     let empty = BulkTransfer {
         header: BulkHeader {
-            transfer_id: TransferId(2),
-            path: p("/src/empty.bin"),
-            checkout_id: "src".into(),
-            want_hash: hash_bytes(&[]),
-            encoding: BulkEncoding::Whole,
+            content_hash: hash_bytes(&[]),
+            chunk_count: 0,
             size: 0,
         },
         body: Vec::new(),
@@ -378,7 +371,7 @@ async fn bulk_survives_select_tick_and_control_survives_cancel(kind: TransportKi
                 incoming = server_conn.accept_uni() => {
                     let mut bulk = incoming.expect("uni");
                     let (hdr, body) = transport::read_bulk(&mut bulk).await.expect("bulk");
-                    assert_eq!(hash_bytes(&body), hdr.want_hash);
+                    assert_eq!(hash_bytes(&body), hdr.content_hash);
                     got_bulk = true;
                 }
                 _ = tick.tick() => {}
@@ -394,11 +387,8 @@ async fn bulk_survives_select_tick_and_control_survives_cancel(kind: TransportKi
         &client_conn,
         &BulkTransfer {
             header: BulkHeader {
-                transfer_id: TransferId(1),
-                path: p("/src/pico/obj/c/err.txt"),
-                checkout_id: "src".into(),
-                want_hash: hash_bytes(&body),
-                encoding: BulkEncoding::Whole,
+                content_hash: hash_bytes(&body),
+                chunk_count: 1,
                 size: body.len() as u64,
             },
             body,
@@ -438,11 +428,8 @@ async fn bulk_rejects_trailing_bytes(kind: TransportKind) {
     });
 
     let header = BulkHeader {
-        transfer_id: TransferId(1),
-        path: p("/src/trail.txt"),
-        checkout_id: "src".into(),
-        want_hash: hash_bytes(b"hello"),
-        encoding: BulkEncoding::Whole,
+        content_hash: hash_bytes(b"hello"),
+        chunk_count: 1,
         size: 5,
     };
 
@@ -494,25 +481,21 @@ async fn tcp_bulk_rejects_trailing_bytes() {
 async fn write_bulk_stream_from_file(kind: TransportKind) {
     let dir = tempfile::tempdir().unwrap();
     let file_path = dir.path().join("stream.bin");
-    let body: Vec<u8> = (0..(600 * 1024)).map(|i| (i % 251) as u8).collect();
+    let body: Vec<u8> = (0..(600 * 1024)).map(|i| ((i * 17) % 251) as u8).collect();
     std::fs::write(&file_path, &body).unwrap();
-    let want_hash = hash_bytes(&body);
+    let manifest = FastCdc::default().chunk_bytes(&body);
+    let missing: Vec<_> = manifest.chunks.iter().map(|c| c.hash).collect();
 
-    let prepared = match prepare_fulfill_host(
-        TransferId(1),
-        "src".into(),
-        p("/src/stream.bin"),
-        want_hash,
-        &[],
-        &file_path,
-    )
-    .unwrap()
-    {
+    let job = FulfillJob {
+        content_hash: manifest.content_hash,
+        missing,
+        sources: vec![file_path],
+    };
+    let prepared = match job.prepare_stream().unwrap() {
         PreparedFulfill::Bulk(prepared) => prepared,
         PreparedFulfill::Control(other) => panic!("expected Bulk, got {other:?}"),
     };
-    assert_eq!(prepared.header.encoding, BulkEncoding::Whole);
-    assert!(matches!(prepared.body, BulkSource::File(_)));
+    assert!(matches!(prepared.body, BulkSource::FileChunks { .. }));
 
     let (client_conn, server_conn, _, _) = connect_pair(dir.path(), kind).await;
     let server_task = tokio::spawn(async move {
@@ -525,10 +508,16 @@ async fn write_bulk_stream_from_file(kind: TransportKind) {
         .await
         .expect("write_bulk_stream");
     let (header, got) = server_task.await.unwrap();
-    assert_eq!(header.encoding, BulkEncoding::Whole);
-    assert_eq!(header.size, body.len() as u64);
-    assert_eq!(got, body);
-    assert_eq!(hash_bytes(&got), want_hash);
+    assert_eq!(header.content_hash, manifest.content_hash);
+    assert_eq!(header.size, got.len() as u64);
+    let dst_dir = tempfile::tempdir().unwrap();
+    arborsync_core::cdc::ingest_chunk_records(dst_dir.path(), &got).unwrap();
+    match arborsync_core::cdc::assemble_blob(dst_dir.path(), &manifest).unwrap() {
+        arborsync_core::cdc::AssembleOutcome::Assembled(p) => {
+            assert_eq!(std::fs::read(p).unwrap(), body);
+        }
+        other => panic!("expected Assembled, got {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -548,125 +537,99 @@ async fn receive_bulk_outcome_oversized_and_valid_delta(kind: TransportKind) {
         .handle(ALICE, subscribe("dev-alice", &[("src", "/src")]))
         .unwrap();
 
-    let basis = vec![b'a'; (MIN_DELTA_BASIS as usize) * 2];
-    let basis_hash = hash_bytes(&basis);
-    let basis_meta = FileMetadata::file(basis.len() as u64, MTIME, 0o100644, basis_hash);
-    let basis_id = match master
+    // Seed initial multi-chunk file on master via upload-then-commit.
+    let basis: Vec<u8> = (0..(256 * 1024)).map(|i| ((i * 29) % 251) as u8).collect();
+    let basis_manifest = FastCdc::default().chunk_bytes(&basis);
+    let basis_meta = FileMetadata::file(basis.len() as u64, MTIME, 0o100644, basis_manifest.content_hash);
+    let _ = master
         .handle(
             ALICE,
-            ProtocolMessage::FileAnnounce {
-                transfer_id: TransferId::NONE,
-                checkout_id: "src".into(),
-                path: p("/src/delta.bin"),
-                new: basis_meta.clone(),
-                basis: None,
-                basis_meta: None,
-                base_seq: None,
-                authoritative: false,
+            ProtocolMessage::BlobOffer {
+                content_hash: basis_manifest.content_hash,
+                size: basis_manifest.size,
+                chunks: basis_manifest.chunks.clone(),
+                hint_path: Some(p("/src/delta.bin")),
             },
         )
-        .unwrap()
-    {
-        Reply::Send(ProtocolMessage::SignatureRequest { transfer_id, .. }) => transfer_id,
-        other => panic!("expected SignatureRequest, got {other:?}"),
-    };
-    let basis_xfer = fulfill(basis_id, "src", p("/src/delta.bin"), basis_hash, &basis, &[]).unwrap();
+        .unwrap();
+    let all_basis: Vec<_> = basis_manifest.chunks.iter().map(|c| c.hash).collect();
+    let basis_xfer = fulfill_bytes(basis_manifest.content_hash, &basis, &all_basis).unwrap();
     master
         .apply_bulk(ALICE, basis_xfer.header, &basis_xfer.body)
         .unwrap();
+    master.expect_cas_accept(
+        ALICE,
+        ProtocolMessage::FileAnnounce {
+            transfer_id: TransferId::NONE,
+            checkout_id: "src".into(),
+            path: p("/src/delta.bin"),
+            new: basis_meta.clone(),
+            basis: None,
+            basis_meta: None,
+            base_seq: None,
+            authoritative: false,
+        },
+    );
 
+    // Edit 16 bytes -> offer new blob; master requests only the changed chunk(s).
     let mut next = basis.clone();
     next[16] = b'Z';
-    let next_hash = hash_bytes(&next);
-    let next_meta = FileMetadata::file(next.len() as u64, MTIME + 1, 0o100644, next_hash);
-    let (next_id, sig) = match master
+    let next_manifest = FastCdc::default().chunk_bytes(&next);
+    let next_meta = FileMetadata::file(next.len() as u64, MTIME + 1, 0o100644, next_manifest.content_hash);
+    let missing = match master
         .handle(
             ALICE,
-            ProtocolMessage::FileAnnounce {
-                transfer_id: TransferId::NONE,
-                checkout_id: "src".into(),
-                path: p("/src/delta.bin"),
-                new: next_meta,
-                basis: Some(arborsync_core::merkle::file_node(&basis_meta)),
-                basis_meta: Some(basis_meta.clone()),
-                base_seq: None,
-                authoritative: false,
+            ProtocolMessage::BlobOffer {
+                content_hash: next_manifest.content_hash,
+                size: next_manifest.size,
+                chunks: next_manifest.chunks.clone(),
+                hint_path: Some(p("/src/delta.bin")),
             },
         )
         .unwrap()
     {
-        Reply::Send(ProtocolMessage::SignatureRequest {
-            transfer_id,
-            signature,
-            ..
-        }) => (transfer_id, signature),
-        other => panic!("expected SignatureRequest, got {other:?}"),
+        Reply::Send(ProtocolMessage::NeedChunks { missing, .. }) => missing,
+        other => panic!("expected NeedChunks, got {other:?}"),
     };
-    let valid_delta = fulfill(next_id, "src", p("/src/delta.bin"), next_hash, &next, &sig).unwrap();
-    assert_eq!(valid_delta.header.encoding, BulkEncoding::Delta);
-
-    let huge_header = BulkHeader {
-        transfer_id: next_id,
-        path: p("/src/delta.bin"),
-        checkout_id: "src".into(),
-        want_hash: next_hash,
-        encoding: BulkEncoding::Delta,
-        size: MAX_DELTA_BYTES + 1,
-    };
-    let ApplyBulkPlan::Reconstruct(huge_job) = master
-        .prepare_apply_bulk(ALICE, huge_header.clone())
-        .unwrap()
-    else {
-        panic!("expected Reconstruct for oversized delta");
-    };
-    let ApplyBulkPlan::Reconstruct(valid_job) = master
+    let valid_delta = fulfill_bytes(next_manifest.content_hash, &next, &missing).unwrap();
+    let ReceiveBulkPlan::Receive(valid_job) = master
         .prepare_apply_bulk(ALICE, valid_delta.header.clone())
         .unwrap()
     else {
-        panic!("expected Reconstruct for valid delta");
+        panic!("expected Receive for valid delta chunks");
     };
 
     let (client_conn, server_conn, _, _) = connect_pair(sandbox.path(), kind).await;
     let server_task = tokio::spawn(async move {
-        let mut r1 = server_conn.accept_uni().await.unwrap();
-        let h1 = transport::read_bulk_header(&mut r1).await.unwrap();
-        let res1 = transport::receive_bulk_outcome(&mut r1, h1.size, huge_job).await;
-        r1.stop(0);
-        drop(r1);
-
-        let mut r2 = server_conn.accept_uni().await.unwrap();
-        let h2 = transport::read_bulk_header(&mut r2).await.unwrap();
-        let res2 = transport::receive_bulk_outcome(&mut r2, h2.size, valid_job).await;
-        (res1, res2)
+        let mut r = server_conn.accept_uni().await.unwrap();
+        let h = transport::read_bulk_header(&mut r).await.unwrap();
+        transport::receive_bulk_outcome(&mut r, h.size, valid_job).await
     });
 
-    {
-        let payload =
-            bincode::serde::encode_to_vec(&huge_header, bincode::config::standard()).unwrap();
-        let mut send = client_conn.open_uni().await.unwrap();
-        send.write_all(&(payload.len() as u32).to_be_bytes())
-            .await
-            .unwrap();
-        send.write_all(&payload).await.unwrap();
-        send.finish().unwrap();
-    }
     transport::write_bulk(&client_conn, &valid_delta)
         .await
         .unwrap();
 
-    let (res1, res2) = server_task.await.unwrap();
-    assert!(matches!(
-        res1,
-        Err(TransportError::Frame(FrameError::BulkTooLarge))
-    ));
-    let outcome = res2.expect("valid delta staged cleanly");
+    let outcome = server_task.await.unwrap().expect("valid delta chunks staged cleanly");
     match master.finish_apply_bulk(ALICE, outcome).unwrap() {
-        Reply::Send(ProtocolMessage::TransferResult(TransferResult {
-            outcome: TransferOutcome::Accepted(_),
-            ..
-        })) => {}
-        other => panic!("expected TransferResult(Accepted), got {other:?}"),
+        Reply::Send(ProtocolMessage::BlobReady { content_hash }) => {
+            assert_eq!(content_hash, next_manifest.content_hash);
+        }
+        other => panic!("expected BlobReady, got {other:?}"),
     }
+    master.expect_cas_accept(
+        ALICE,
+        ProtocolMessage::FileAnnounce {
+            transfer_id: TransferId::NONE,
+            checkout_id: "src".into(),
+            path: p("/src/delta.bin"),
+            new: next_meta,
+            basis: Some(arborsync_core::merkle::file_node(&basis_meta)),
+            basis_meta: Some(basis_meta),
+            base_seq: None,
+            authoritative: false,
+        },
+    );
     assert_eq!(
         std::fs::read(sandbox.central_root().join("src/delta.bin")).unwrap(),
         next
@@ -704,11 +667,8 @@ async fn concurrent_bidirectional_bulk_and_control(kind: TransportKind) {
                         let body = vec![(i as u8).wrapping_add(1); payload_size];
                         let xfer = BulkTransfer {
                             header: BulkHeader {
-                                transfer_id: TransferId(i as u64 + 1),
-                                path: p(&format!("/src/c{i}.bin")),
-                                checkout_id: "src".into(),
-                                want_hash: hash_bytes(&body),
-                                encoding: BulkEncoding::Whole,
+                                content_hash: hash_bytes(&body),
+                                chunk_count: 1,
                                 size: body.len() as u64,
                             },
                             body,
@@ -732,11 +692,8 @@ async fn concurrent_bidirectional_bulk_and_control(kind: TransportKind) {
                         let body = vec![(i as u8).wrapping_add(100); payload_size];
                         let xfer = BulkTransfer {
                             header: BulkHeader {
-                                transfer_id: TransferId(i as u64 + 100),
-                                path: p(&format!("/src/s{i}.bin")),
-                                checkout_id: "src".into(),
-                                want_hash: hash_bytes(&body),
-                                encoding: BulkEncoding::Whole,
+                                content_hash: hash_bytes(&body),
+                                chunk_count: 1,
                                 size: body.len() as u64,
                             },
                             body,
@@ -759,7 +716,7 @@ async fn concurrent_bidirectional_bulk_and_control(kind: TransportKind) {
                     set.spawn(async move {
                         let (hdr, body) = transport::read_bulk(&mut stream).await.unwrap();
                         assert_eq!(body.len(), payload_size);
-                        assert_eq!(hash_bytes(&body), hdr.want_hash);
+                        assert_eq!(hash_bytes(&body), hdr.content_hash);
                     });
                 }
                 while let Some(res) = set.join_next().await {
@@ -777,7 +734,7 @@ async fn concurrent_bidirectional_bulk_and_control(kind: TransportKind) {
                     set.spawn(async move {
                         let (hdr, body) = transport::read_bulk(&mut stream).await.unwrap();
                         assert_eq!(body.len(), payload_size);
-                        assert_eq!(hash_bytes(&body), hdr.want_hash);
+                        assert_eq!(hash_bytes(&body), hdr.content_hash);
                     });
                 }
                 while let Some(res) = set.join_next().await {
@@ -860,11 +817,8 @@ async fn send_reset_aborts_incomplete_bulk(kind: TransportKind) {
     let server_task = tokio::spawn(async move { transport::accept_bulk(&server_conn).await });
 
     let header = BulkHeader {
-        transfer_id: TransferId(1),
-        path: p("/src/aborted.bin"),
-        checkout_id: "src".into(),
-        want_hash: hash_bytes(b"expected-body"),
-        encoding: BulkEncoding::Whole,
+        content_hash: hash_bytes(b"expected-body"),
+        chunk_count: 1,
         size: 1024,
     };
     let payload = bincode::serde::encode_to_vec(&header, bincode::config::standard()).unwrap();
@@ -1023,11 +977,8 @@ async fn dual_listener_accepts_both_quic_and_tcp_clients_concurrently() {
         let ack = read_ctrl(&mut recv).await;
         let xfer = BulkTransfer {
             header: BulkHeader {
-                transfer_id: TransferId(1),
-                path: p(&format!("/src/{label}.bin")),
-                checkout_id: "src".into(),
-                want_hash: hash_bytes(&payload),
-                encoding: BulkEncoding::Whole,
+                content_hash: hash_bytes(&payload),
+                chunk_count: 1,
                 size: payload.len() as u64,
             },
             body: payload,
@@ -1112,19 +1063,19 @@ async fn tcp_burst_over_256_small_bulks_with_slow_receiver_and_large_stream_neve
                 let (hdr, body) = transport::read_bulk(&mut recv)
                     .await
                     .expect("read_bulk must succeed");
-                assert_eq!(hash_bytes(&body), hdr.want_hash);
+                assert_eq!(hash_bytes(&body), hdr.content_hash);
                 if hdr.size < 4096 {
                     tokio::time::sleep(Duration::from_millis(2)).await;
                 }
-                (hdr.path, hdr.size)
+                (hdr.content_hash, hdr.size)
             });
         }
         let mut received = 0usize;
         let mut saw_large = false;
         while let Some(res) = set.join_next().await {
-            let (path, size) = res.unwrap();
+            let (hash, size) = res.unwrap();
             received += 1;
-            if path == p("/src/large.sqlite") {
+            if hash == large_hash {
                 assert_eq!(size, 2 << 20);
                 saw_large = true;
             }
@@ -1137,11 +1088,8 @@ async fn tcp_burst_over_256_small_bulks_with_slow_receiver_and_large_stream_neve
     let large_task = tokio::spawn(async move {
         let xfer = BulkTransfer {
             header: BulkHeader {
-                transfer_id: TransferId(1),
-                path: p("/src/large.sqlite"),
-                checkout_id: "src".into(),
-                want_hash: large_hash,
-                encoding: BulkEncoding::Whole,
+                content_hash: large_hash,
+                chunk_count: 1,
                 size: large_body.len() as u64,
             },
             body: large_body,
@@ -1163,11 +1111,8 @@ async fn tcp_burst_over_256_small_bulks_with_slow_receiver_and_large_stream_neve
                 let body = format!("tiny-file-{i:04}").into_bytes();
                 let xfer = BulkTransfer {
                     header: BulkHeader {
-                        transfer_id: TransferId(i as u64 + 2),
-                        path: p(&format!("/src/f{i:04}.txt")),
-                        checkout_id: "src".into(),
-                        want_hash: hash_bytes(&body),
-                        encoding: BulkEncoding::Whole,
+                        content_hash: hash_bytes(&body),
+                        chunk_count: 1,
                         size: body.len() as u64,
                     },
                     body,
@@ -1338,21 +1283,18 @@ async fn tcp_bidirectional_high_churn_uni_burst_never_hits_too_many_streams() {
     let payload = b"small-churn-payload";
     let want_hash = hash_bytes(payload);
 
-    let send_side = |conn: transport::Connection, tag: &'static str| async move {
+    let send_side = |conn: transport::Connection, _tag: &'static str| async move {
         let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(32));
         let mut tasks = tokio::task::JoinSet::new();
-        for i in 0..per_side {
+        for _i in 0..per_side {
             let permit = sem.clone().acquire_owned().await.unwrap();
             let c = conn.clone();
             tasks.spawn(async move {
                 let _permit = permit;
                 let xfer = BulkTransfer {
                     header: BulkHeader {
-                        transfer_id: TransferId(i as u64 + 1),
-                        path: p(&format!("/{tag}/f{i}.bin")),
-                        checkout_id: tag.into(),
-                        want_hash,
-                        encoding: BulkEncoding::Whole,
+                        content_hash: want_hash,
+                        chunk_count: 1,
                         size: payload.len() as u64,
                     },
                     body: payload.to_vec(),

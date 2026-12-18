@@ -10,7 +10,6 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::apply;
-use crate::bulk_tracker::BulkApplyTracker;
 use crate::config::{ConfigError, LoadedSlave, ReloadError, SlaveReload};
 use crate::crawl::Crawl;
 use crate::hash::{ContentHash, FileNode};
@@ -25,14 +24,15 @@ use crate::path::{
 };
 use crate::plan::{LocalFingerprint, PlanAction, PlanEntry, SavedSyncPlan, SyncPlan};
 use crate::protocol::{
-    ChangeEntry, ChangeKind, CheckoutRef, ProtocolMessage, TransferId, TransferOutcome,
-    TransferResult,
+    ChangeEntry, ChangeKind, CheckoutRef, ProtocolMessage, TransferFailure, TransferId,
+    TransferOutcome, TransferResult,
 };
 use crate::status::{Queues, SlaveStatus, StatusLedger};
 use crate::storage::{CheckoutId, LastSyncedRow, RedbStorage, RedbStoreError};
-use crate::transfer::{BulkTransfer, SignatureJob};
+use crate::transfer::BulkTransfer;
 use crate::tune::Tune;
 
+use bulk::{PendingDownload, PendingUpload};
 use outbound::{ClaimId, DirtyMode, OutboundState, ResolvedClaim};
 
 pub use crate::apply::ApplyError;
@@ -62,25 +62,17 @@ pub enum Reply {
 
 /// Unified outcome of one inbound control message on [`Slave`].
 ///
-/// Off-actor disk work (Copia signature generation and bulk file streaming)
-/// is returned explicitly so the daemon runs it off-actor while
-/// [`Slave::handle`] executes the exact same transition path inline.
+/// Off-actor disk work (bulk chunk streaming) is returned explicitly so the
+/// daemon runs it off-actor while [`Slave::handle`] executes the exact same
+/// transition path inline.
 #[derive(Debug)]
 pub enum SlaveStep {
     Reply(Reply),
-    Signature {
-        job: SignatureJob,
-        also_send: Vec<ProtocolMessage>,
-    },
     FulfillBulk {
         job: FulfillJob,
         size: Option<u64>,
     },
 }
-
-pub type ApplyBulkPlan = apply::ApplyBulkPlan<TransferId, Reply>;
-pub type ApplyBulkJob = apply::ApplyBulkJob<TransferId>;
-pub type ApplyBulkOutcome = apply::ApplyBulkOutcome<TransferId>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SlaveError {
@@ -190,11 +182,6 @@ pub(super) enum SidecarPolicy {
     AlwaysIfDiffers,
 }
 
-struct SlavePendingMeta {
-    sidecar_policy: SidecarPolicy,
-    claim_id: ClaimId,
-}
-
 /// Queues the slave binary owns and the core cannot see.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkState {
@@ -219,7 +206,9 @@ pub struct Slave {
     cfg: LoadedSlave,
     store: RedbStorage,
     checkouts: HashMap<String, Checkout>,
-    pending: BulkApplyTracker<TransferId, SlavePendingMeta>,
+    pending_downloads: HashMap<ContentHash, PendingDownload>,
+    pending_uploads: HashMap<ContentHash, Vec<PendingUpload>>,
+    master_has_blobs: HashSet<ContentHash>,
     pending_pulls: HashSet<(String, CanonicalPath)>,
     outbound: OutboundState,
     next_transfer_id: u64,
@@ -263,7 +252,9 @@ impl Slave {
             cfg,
             store,
             checkouts,
-            pending: BulkApplyTracker::new(),
+            pending_downloads: HashMap::new(),
+            pending_uploads: HashMap::new(),
+            master_has_blobs: HashSet::new(),
             pending_pulls: HashSet::new(),
             outbound: OutboundState::new(),
             next_transfer_id: 1,
@@ -704,8 +695,14 @@ impl Slave {
     }
 
     fn queue_snapshot(&self, link: &LinkState) -> Queues {
+        let pending_downloads: usize = self
+            .pending_downloads
+            .values()
+            .map(|dl| dl.waiters.len())
+            .sum();
+        let pending_uploads: usize = self.pending_uploads.values().map(Vec::len).sum();
         Queues {
-            pending: self.pending.len(),
+            pending: pending_downloads + pending_uploads,
             pending_pulls: self.pending_pulls.len(),
             pending_renames: self.outbound.rename_count(),
             parked: link.parked,
@@ -868,12 +865,6 @@ impl Slave {
     pub fn handle(&mut self, msg: ProtocolMessage) -> Result<Reply, SlaveError> {
         match self.step(msg)? {
             SlaveStep::Reply(reply) => Ok(reply),
-            SlaveStep::Signature { job, also_send } => {
-                let host = job.host.clone();
-                let mut msgs = vec![job.try_build().map_err(SlaveError::io(&host))?];
-                msgs.extend(also_send);
-                Ok(Reply::Send(msgs))
-            }
             SlaveStep::FulfillBulk { job, .. } => {
                 let reply = self.run_fulfill_sync(job)?;
                 self.record_reply(&reply);
@@ -889,21 +880,6 @@ impl Slave {
         let step = self.step_message(msg)?;
         match &step {
             SlaveStep::Reply(reply) => self.record_reply(reply),
-            SlaveStep::Signature { job, also_send } => {
-                self.status.outbound(
-                    None,
-                    &ProtocolMessage::SignatureRequest {
-                        transfer_id: job.transfer_id,
-                        checkout_id: job.checkout_id.clone(),
-                        path: job.path.clone(),
-                        want_hash: job.want_hash,
-                        signature: Vec::new(),
-                    },
-                );
-                for msg in also_send {
-                    self.status.outbound(None, msg);
-                }
-            }
             SlaveStep::FulfillBulk { .. } => {}
         }
         Ok(step)
@@ -997,13 +973,23 @@ impl Slave {
                 Ok(SlaveStep::Reply(Reply::Hangup { reason }))
             }
             ProtocolMessage::Error { .. } => Ok(SlaveStep::Reply(Reply::Send(Vec::new()))),
-            ProtocolMessage::SignatureRequest {
-                transfer_id,
-                checkout_id,
-                path,
-                want_hash,
-                signature,
-            } => self.on_signature_request(transfer_id, checkout_id, path, want_hash, signature),
+            ProtocolMessage::BlobManifest {
+                content_hash,
+                size,
+                chunks,
+            } => Ok(SlaveStep::Reply(
+                self.on_blob_manifest(content_hash, size, chunks)?,
+            )),
+            ProtocolMessage::NeedChunks {
+                content_hash,
+                missing,
+            } => self.on_need_chunks(content_hash, missing),
+            ProtocolMessage::BlobReady { content_hash } => {
+                Ok(SlaveStep::Reply(self.on_blob_ready(content_hash)?))
+            }
+            ProtocolMessage::BlobMissing { content_hash } => {
+                Ok(SlaveStep::Reply(self.on_blob_missing(content_hash)?))
+            }
             other => Ok(SlaveStep::Reply(Reply::Send(vec![
                 ProtocolMessage::error("unsupported", format!("{other:?}")),
             ]))),
@@ -1210,7 +1196,6 @@ impl Slave {
                     let crawl_plan = self.step_crawl(crate::crawl::STEP_BUDGET)?;
                     self.pending_hash.extend(crawl_plan.hash);
                     let mut out = Vec::new();
-                    let mut first_sig: Option<SignatureJob> = None;
                     if truncated {
                         let central = self.checkout(checkout_id)?.central.clone();
                         self.checkouts.get_mut(checkout_id).unwrap().pending_merkle_seq =
@@ -1223,10 +1208,6 @@ impl Slave {
                             next_seq,
                         )? {
                             SlaveStep::Reply(Reply::Send(msgs)) => out.extend(msgs),
-                            SlaveStep::Signature { job, also_send } => {
-                                first_sig = Some(job);
-                                out.extend(also_send);
-                            }
                             other => return Ok(other),
                         }
                     }
@@ -1235,14 +1216,7 @@ impl Slave {
                         out.push(self.root_report(checkout_id, &ck_id, &central)?);
                     }
                     out.extend(crawl_plan.send);
-                    if let Some(job) = first_sig {
-                        Ok(SlaveStep::Signature {
-                            job,
-                            also_send: out,
-                        })
-                    } else {
-                        Ok(SlaveStep::Reply(Reply::Send(out)))
-                    }
+                    Ok(SlaveStep::Reply(Reply::Send(out)))
                 } else {
                     log::warn!(
                         "checkout {checkout_id}: state changed since --safe preview; staying held\n{}",
@@ -1266,11 +1240,18 @@ impl Slave {
     fn apply_change_entries(
         &mut self,
         checkout_id: String,
-        entries: Vec<ChangeEntry>,
+        mut entries: Vec<ChangeEntry>,
         next_seq: u64,
     ) -> Result<SlaveStep, SlaveError> {
+        // Apply directories (shallowest first) before files/symlinks so a type-swap
+        // from symlink/file -> dir in the same page clears the ancestor before
+        // zero-transfer dedup installs a child under it; apply deletes deepest-first.
+        entries.sort_by_key(|e| match &e.kind {
+            ChangeKind::Present(m) if m.is_dir() => (0u8, e.path.depth(), e.seq),
+            ChangeKind::Present(_) => (1u8, e.path.depth(), e.seq),
+            ChangeKind::Deleted => (2u8, usize::MAX - e.path.depth(), e.seq),
+        });
         let mut out = Vec::new();
-        let mut first_sig: Option<SignatureJob> = None;
         for entry in entries {
             match entry.kind {
                 ChangeKind::Present(meta) => {
@@ -1287,15 +1268,6 @@ impl Slave {
                             return Ok(SlaveStep::Reply(Reply::Hangup { reason }));
                         }
                         SlaveStep::Reply(Reply::Bulk(_)) => {}
-                        SlaveStep::Signature { job, also_send } => {
-                            out.extend(also_send);
-                            if first_sig.is_none() {
-                                first_sig = Some(job);
-                            } else {
-                                let host = job.host.clone();
-                                out.push(job.try_build().map_err(SlaveError::io(&host))?);
-                            }
-                        }
                         SlaveStep::FulfillBulk { .. } => {}
                     }
                 }
@@ -1334,14 +1306,7 @@ impl Slave {
                 limit: CHANGE_FEED_PAGE_SIZE,
             });
         }
-        if let Some(job) = first_sig {
-            Ok(SlaveStep::Signature {
-                job,
-                also_send: out,
-            })
-        } else {
-            Ok(SlaveStep::Reply(Reply::Send(out)))
-        }
+        Ok(SlaveStep::Reply(Reply::Send(out)))
     }
 
     fn on_announce(
@@ -1461,9 +1426,23 @@ impl Slave {
             &relative,
             apply::Mutation::ForceRemove { recursive: true },
             None,
-        )? {
-            apply::MutationResult::Applied(committed) => committed,
-            apply::MutationResult::Diverged(_) => unreachable!("recursive ForceRemove never diverges"),
+        ) {
+            Ok(apply::MutationResult::Applied(committed)) => committed,
+            Ok(apply::MutationResult::Diverged(_)) => {
+                unreachable!("recursive ForceRemove never diverges")
+            }
+            Err(apply::ApplyError::EscapesRoot) => {
+                // An ancestor is a local symlink, so `path` does not exist under it on disk.
+                if indexed.is_some() {
+                    let ck = self.checkout(&checkout_id)?.id.clone();
+                    self.write_index(&ck, &path, None, index::LastSynced::AdoptLeaf)?;
+                } else {
+                    self.write_last_synced(&checkout_id, &path, None, None, None)?;
+                    self.invalidate_hash_prefix(&checkout_id, &path);
+                }
+                return Ok(Reply::Send(self.pump_outbound_to_pending()?));
+            }
+            Err(err) => return Err(err.into()),
         };
         if let Some(displaced) = committed.displaced() {
             let preserve_res = (|| -> Result<(), SlaveError> {
@@ -1531,14 +1510,7 @@ impl Slave {
             master_seq,
         } = result;
 
-        // 1. Check whether `id` matches an inbound bulk pull tracked in `self.pending`.
-        if let Some(entry) = self.remove_pending_inbound(id) {
-            self.remove_pending_pull(&entry.checkout_id, &entry.path);
-            let out = self.pump_outbound_to_pending()?;
-            return Ok(SlaveStep::Reply(Reply::Send(out)));
-        }
-
-        // 2. Otherwise `id` belongs to an outbound operation.
+        // Outbound operation settlement.
         let claim = self.outbound.take_claim_by_id(id);
 
         match outcome {
@@ -1747,14 +1719,15 @@ impl Slave {
                         msgs.extend(pumped);
                         SlaveStep::Reply(Reply::Send(msgs))
                     }
-                    SlaveStep::Signature { job, mut also_send } => {
-                        also_send.extend(pumped);
-                        SlaveStep::Signature { job, also_send }
-                    }
                     other => other,
                 })
             }
-            TransferOutcome::Failed(_failure) => {
+            TransferOutcome::Failed(failure) => {
+                if failure == TransferFailure::MissingBlob && self.checkouts.contains_key(&checkout_id) {
+                    self.master_has_blobs.clear();
+                    self.outbound
+                        .mark_dirty(&checkout_id, path, DirtyMode::CHANGED);
+                }
                 let out = self.pump_outbound_to_pending()?;
                 Ok(SlaveStep::Reply(Reply::Send(out)))
             }
@@ -1768,7 +1741,6 @@ impl Slave {
         new: FileMetadata,
         sidecar_policy: SidecarPolicy,
     ) -> Result<SlaveStep, SlaveError> {
-        let previous = self.meta(checkout_id, &path)?;
         match new.kind() {
             EntryKind::Dir => Ok(SlaveStep::Reply(self.finish_apply(
                 checkout_id,
@@ -1778,43 +1750,50 @@ impl Slave {
                 sidecar_policy,
             )?)),
             EntryKind::File | EntryKind::Symlink => {
-                let host = self.host_for(checkout_id, &path)?;
-                let case_collision = self.detect_on_disk_case_collision(checkout_id, &path)?.is_some();
-                let skip_live =
-                    previous.as_ref().is_some_and(|live| live.kind() != new.kind()) || case_collision;
+                if new.size() == 0 {
+                    return Ok(SlaveStep::Reply(self.finish_apply(
+                        checkout_id,
+                        path,
+                        new,
+                        &[],
+                        sidecar_policy,
+                    )?));
+                }
                 let want_hash = new.content_hash();
-                let kind = new.kind();
-                let transfer_id = self.alloc_transfer_id();
-                self.track_pending_inbound(
-                    transfer_id,
+                // Zero-transfer dedup: check `.arborsync-tmp/blobs/<H>` and `CONTENT_INDEX`
+                // across ALL checkouts on this slave before requesting anything over the wire.
+                if let Some(verified) =
+                    self.stage_local_blob(checkout_id, want_hash, new.kind(), new.size())?
+                {
+                    self.drop_pending_checkout_path(checkout_id, &path);
+                    self.install_to_checkout(
+                        checkout_id,
+                        &path,
+                        &new,
+                        apply::LiveSource::Verified(verified),
+                        sidecar_policy,
+                    )?;
+                    self.outbound
+                        .clear_dirty_for_path(checkout_id, &path, new.is_dir());
+                    let mut out = self.pump_outbound_to_pending()?;
+                    self.maybe_confirm_merkle_convergence(checkout_id, &mut out)?;
+                    return Ok(SlaveStep::Reply(Reply::Send(out)));
+                }
+                let is_first = self.track_pending_download(
                     checkout_id,
-                    path.clone(),
+                    path,
                     new,
                     sidecar_policy,
-                );
-                if skip_live || kind != EntryKind::File {
-                    return Ok(SlaveStep::Reply(Reply::Send(vec![
-                        ProtocolMessage::SignatureRequest {
-                            transfer_id,
-                            checkout_id: checkout_id.into(),
-                            path,
-                            want_hash,
-                            signature: Vec::new(),
-                        },
-                    ])));
-                }
-                Ok(SlaveStep::Signature {
-                    job: SignatureJob {
-                        transfer_id,
-                        checkout_id: checkout_id.into(),
-                        path,
-                        want_hash,
-                        kind,
-                        host,
-                        skip_live,
-                    },
-                    also_send: Vec::new(),
-                })
+                    None,
+                )?;
+                let out = if is_first {
+                    vec![ProtocolMessage::NeedBlob {
+                        content_hash: want_hash,
+                    }]
+                } else {
+                    Vec::new()
+                };
+                Ok(SlaveStep::Reply(Reply::Send(out)))
             }
         }
     }
@@ -1860,6 +1839,23 @@ impl Slave {
         source: apply::LiveSource<'_>,
         sidecar_policy: SidecarPolicy,
     ) -> Result<(), SlaveError> {
+        // If a local symlink or regular file sits at an ancestor of `path` inside
+        // this checkout, displace it (sidecaring unsynced content) before mutating
+        // `path` so we never follow a symlink ancestor or hit `EscapesRoot`.
+        let central = self.checkout(checkout_id)?.central.clone();
+        let mut ancestors: Vec<CanonicalPath> = path
+            .ancestors()
+            .filter(|a| a != &central && central.covers(a))
+            .collect();
+        ancestors.reverse();
+        for anc in ancestors {
+            let anc_host = self.host_for(checkout_id, &anc)?;
+            if let Ok(md) = fs::symlink_metadata(&anc_host) {
+                if !md.file_type().is_dir() {
+                    self.remove_path_with_policy(checkout_id, &anc, SidecarPolicy::AlwaysIfDiffers)?;
+                }
+            }
+        }
         let (local, relative) = self.checkout_target(checkout_id, path)?;
         if let Some(existing) = self.detect_on_disk_case_collision(checkout_id, path)? {
             let sidecar = conflict_sidecar_path(&local, path, &new.content_hash());
@@ -2001,9 +1997,18 @@ impl Slave {
             &relative,
             apply::Mutation::ForceRemove { recursive: true },
             None,
-        )? {
-            apply::MutationResult::Applied(committed) => committed,
-            apply::MutationResult::Diverged(_) => unreachable!("recursive ForceRemove never diverges"),
+        ) {
+            Ok(apply::MutationResult::Applied(committed)) => committed,
+            Ok(apply::MutationResult::Diverged(_)) => {
+                unreachable!("recursive ForceRemove never diverges")
+            }
+            Err(apply::ApplyError::EscapesRoot) => {
+                // An ancestor is a local symlink, so `path` does not exist under it on disk.
+                let ck = self.checkout(checkout_id)?.id.clone();
+                self.write_index(&ck, path, None, index::LastSynced::AdoptLeaf)?;
+                return Ok(());
+            }
+            Err(err) => return Err(err.into()),
         };
         if let Some(displaced) = committed.displaced() {
             if let Err(err) = self.preserve_displaced(

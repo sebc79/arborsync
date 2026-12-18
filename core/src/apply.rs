@@ -19,11 +19,6 @@ use crate::meta::{
 use crate::path::{
     CanonicalPath, RESERVED_TMP, is_reserved_root_entry, resolve_disk_spelling,
 };
-use crate::protocol::{BulkEncoding, BulkHeader, TransferId};
-
-/// Maximum symlink target size staged inline in RAM to avoid writing/fsyncing/re-reading
-/// a throwaway temp file during bulk verification.
-pub(crate) const MAX_INLINE_SYMLINK: u64 = 8 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ApplyError {
@@ -57,12 +52,6 @@ fn check_size(got: u64, want: u64) -> Result<(), ApplyError> {
         return Err(ApplyError::SizeMismatch { got, want });
     }
     Ok(())
-}
-
-/// Work that can run without the state mutex: stream or patch into tmp, then BLAKE3.
-pub enum ApplyBulkPlan<K, R> {
-    Done(R),
-    Reconstruct(ApplyBulkJob<K>),
 }
 
 struct TempFile(PathBuf);
@@ -153,156 +142,6 @@ fn sync_parent(path: &Path, defer: Option<&mut DirSyncBatch>) -> Result<(), Appl
     }
 }
 
-pub struct ApplyBulkJob<K> {
-    key: K,
-    transfer_id: TransferId,
-    checkout_id: String,
-    path: CanonicalPath,
-    kind: EntryKind,
-    encoding: BulkEncoding,
-    stage_root: PathBuf,
-    /// Streamed copy of the live basis for a delta. Not the file bytes.
-    basis_tmp: Option<TempFile>,
-    want_hash: ContentHash,
-}
-
-pub enum ApplyBulkOutcome<K> {
-    Ready {
-        key: K,
-        transfer_id: TransferId,
-        checkout_id: String,
-        path: CanonicalPath,
-        verified: VerifiedContent,
-        want_hash: ContentHash,
-    },
-    Failed {
-        key: K,
-        transfer_id: TransferId,
-        checkout_id: String,
-        path: CanonicalPath,
-        want_hash: ContentHash,
-    },
-}
-
-impl<K> ApplyBulkJob<K> {
-    pub(crate) fn prepare(
-        key: K,
-        header: &BulkHeader,
-        kind: EntryKind,
-        stage_root: PathBuf,
-        host: &Path,
-        kind_changed: bool,
-    ) -> Result<Self, ApplyError> {
-        let basis_tmp = if header.encoding == BulkEncoding::Whole
-            || kind == EntryKind::Symlink
-            || kind_changed
-            || header.size > crate::transfer::MAX_DELTA_BYTES
-        {
-            None
-        } else {
-            snapshot_basis(host, &stage_root)?.map(TempFile)
-        };
-        Ok(Self {
-            key,
-            transfer_id: header.transfer_id,
-            checkout_id: header.checkout_id.clone(),
-            path: header.path.clone(),
-            kind,
-            encoding: header.encoding,
-            stage_root,
-            basis_tmp,
-            want_hash: header.want_hash,
-        })
-    }
-
-    pub fn is_delta(&self) -> bool {
-        self.encoding == BulkEncoding::Delta
-    }
-
-    pub(crate) fn is_symlink(&self) -> bool {
-        self.kind == EntryKind::Symlink
-    }
-
-    pub fn open_stage(&self) -> Result<BulkStage, ApplyError> {
-        BulkStage::open(&self.stage_root, !self.is_delta())
-    }
-
-    pub fn complete_whole(self, stage: BulkStage) -> ApplyBulkOutcome<K> {
-        let want = self.want_hash;
-        self.outcome_from(stage.finish(want))
-    }
-
-    pub(crate) fn complete_inline(self, bytes: Vec<u8>) -> ApplyBulkOutcome<K> {
-        let hash = hash_bytes(&bytes);
-        let staged = if hash != self.want_hash {
-            Err(ApplyError::ContentMismatch)
-        } else {
-            Ok(VerifiedContent {
-                len: bytes.len() as u64,
-                backing: VerifiedBacking::Bytes(bytes),
-                hash,
-            })
-        };
-        self.outcome_from(staged)
-    }
-
-    pub fn complete_delta(self, body: &[u8]) -> ApplyBulkOutcome<K> {
-        let staged = stage_delta(
-            &self.stage_root,
-            self.basis_tmp.as_ref().map(TempFile::path),
-            body,
-            self.want_hash,
-        );
-        self.outcome_from(staged)
-    }
-
-    pub fn complete_delta_stage(self, mut delta_stage: BulkStage) -> ApplyBulkOutcome<K> {
-        let staged = delta_stage.close_nosync().and_then(|()| {
-            stage_delta_file(
-                &self.stage_root,
-                self.basis_tmp.as_ref().map(TempFile::path),
-                delta_stage.path(),
-                self.want_hash,
-            )
-        });
-        drop(delta_stage);
-        self.outcome_from(staged)
-    }
-
-    pub(crate) fn run_slice(self, body: &[u8]) -> Result<ApplyBulkOutcome<K>, ApplyError> {
-        if self.is_delta() {
-            Ok(self.complete_delta(body))
-        } else if self.is_symlink() && (body.len() as u64) <= MAX_INLINE_SYMLINK {
-            Ok(self.complete_inline(body.to_vec()))
-        } else {
-            let mut stage = self.open_stage()?;
-            stage.write_all(body).map_err(at(stage.path()))?;
-            Ok(self.complete_whole(stage))
-        }
-    }
-
-    fn outcome_from(self, staged: Result<VerifiedContent, ApplyError>) -> ApplyBulkOutcome<K> {
-        let want_hash = self.want_hash;
-        match staged {
-            Ok(verified) => ApplyBulkOutcome::Ready {
-                key: self.key,
-                transfer_id: self.transfer_id,
-                checkout_id: self.checkout_id,
-                path: self.path,
-                verified,
-                want_hash,
-            },
-            Err(_) => ApplyBulkOutcome::Failed {
-                key: self.key,
-                transfer_id: self.transfer_id,
-                checkout_id: self.checkout_id,
-                path: self.path,
-                want_hash,
-            },
-        }
-    }
-}
-
 enum VerifiedBacking {
     File(TempFile),
     Bytes(Vec<u8>),
@@ -367,26 +206,11 @@ impl BulkStage {
         self.tmp.path()
     }
 
-    pub(crate) fn take_file(&mut self) -> Option<File> {
-        self.file.take()
-    }
-
-    pub(crate) fn put_file(&mut self, file: File) {
-        self.file = Some(file);
-    }
-
     pub(crate) fn record_hashed_bytes(&mut self, bytes: &[u8]) {
         if let Some(hasher) = &mut self.hasher {
             hasher.update(bytes);
         }
         self.written += bytes.len() as u64;
-    }
-
-    fn close_nosync(&mut self) -> Result<(), ApplyError> {
-        if let Some(mut file) = self.file.take() {
-            file.flush().map_err(at(self.tmp.path()))?;
-        }
-        Ok(())
     }
 
     fn sync(&mut self) -> Result<(), ApplyError> {
@@ -475,96 +299,72 @@ fn set_symlink_mtime(path: &Path, mtime_ns: i64) -> Result<(), ApplyError> {
     filetime::set_symlink_file_times(path, mtime, mtime).map_err(at(path))
 }
 
-/// Snapshot a regular file into `.arborsync-tmp` for delta reconstruction,
-/// preferring an O(1) hard link (safe because live updates always publish via
-/// atomic rename rather than in-place mutation) with a buffered copy fallback.
-/// Never fsyncs because this is a transient local basis snapshot.
-/// Returns `None` when the path is missing or not a regular file.
-pub fn snapshot_basis(host: &Path, stage_root: &Path) -> Result<Option<PathBuf>, ApplyError> {
-    let mut src = match open_nofollow_nonblock(host) {
-        Ok(file) => file,
-        Err(err) if meta::is_missing_or_non_regular(&err) => return Ok(None),
-        Err(err) => return Err(at(host)(err)),
-    };
-    let src_md = src.metadata().map_err(at(host))?;
-    let link_tmp = TempFile(tmp_path(stage_root, "")?);
-    if fs::hard_link(host, link_tmp.path()).is_ok() {
-        let same_inode = fs::symlink_metadata(link_tmp.path()).is_ok_and(|md| {
-            md.file_type().is_file() && md.dev() == src_md.dev() && md.ino() == src_md.ino()
-        });
-        if same_inode {
-            return Ok(Some(link_tmp.into_path()));
-        }
-    }
-    drop(link_tmp);
-    let mut stage = BulkStage::open(stage_root, false)?;
-    io::copy(&mut src, &mut stage).map_err(at(stage.path()))?;
-    stage.close_nosync()?;
-    Ok(Some(stage.tmp.take().into_path()))
-}
-
-fn stage_delta_reader<R: io::Read>(
+/// Stage verified content into `{stage_root}/.arborsync-tmp` by streaming from
+/// an existing local file (either `.arborsync-tmp/blobs/<H>` or a `CONTENT_INDEX`
+/// live file/symlink) and verifying its BLAKE3 hash against `want`.
+///
+/// The source file is never moved or modified, so cached blobs and live files
+/// remain intact for concurrent or subsequent installs.
+pub fn stage_verified_from_path(
     stage_root: &Path,
-    basis: Option<&Path>,
-    delta_len: u64,
-    delta_path: &Path,
-    reader: R,
+    src_path: &Path,
+    target_kind: EntryKind,
     want: ContentHash,
-) -> Result<VerifiedContent, ApplyError> {
-    if delta_len > crate::transfer::MAX_DELTA_BYTES {
-        return Err(ApplyError::Io {
-            path: delta_path.to_path_buf(),
-            source: io::Error::other(format!(
-                "delta size {delta_len} exceeds limit {}",
-                crate::transfer::MAX_DELTA_BYTES
-            )),
-        });
+) -> Result<Option<VerifiedContent>, ApplyError> {
+    let md = match fs::symlink_metadata(src_path) {
+        Ok(md) => md,
+        Err(err) if meta::is_absent_err(&err) => return Ok(None),
+        Err(err) => return Err(at(src_path)(err)),
+    };
+    if md.file_type().is_symlink() {
+        let target = match fs::read_link(src_path) {
+            Ok(t) => t,
+            Err(err) if meta::is_absent_err(&err) => return Ok(None),
+            Err(err) => return Err(at(src_path)(err)),
+        };
+        let bytes = target.as_os_str().as_bytes().to_vec();
+        if hash_bytes(&bytes) != want {
+            return Ok(None);
+        }
+        return if target_kind == EntryKind::Symlink {
+            Ok(Some(VerifiedContent {
+                len: bytes.len() as u64,
+                backing: VerifiedBacking::Bytes(bytes),
+                hash: want,
+            }))
+        } else {
+            let mut stage = BulkStage::create(stage_root)?;
+            stage.write_all(&bytes).map_err(at(stage.path()))?;
+            Ok(Some(stage.finish(want)?))
+        };
+    }
+    if !md.file_type().is_file() {
+        return Ok(None);
+    }
+    let mut src = match open_nofollow_nonblock(src_path) {
+        Ok(f) => f,
+        Err(err) if meta::is_missing_or_non_regular(&err) => return Ok(None),
+        Err(err) => return Err(at(src_path)(err)),
+    };
+    if target_kind == EntryKind::Symlink {
+        let mut bytes = Vec::new();
+        io::Read::read_to_end(&mut src, &mut bytes).map_err(at(src_path))?;
+        if hash_bytes(&bytes) != want {
+            return Ok(None);
+        }
+        return Ok(Some(VerifiedContent {
+            len: bytes.len() as u64,
+            backing: VerifiedBacking::Bytes(bytes),
+            hash: want,
+        }));
     }
     let mut stage = BulkStage::create(stage_root)?;
-    let basis_file = basis
-        .map(|p| open_nofollow_nonblock(p).map_err(at(p)))
-        .transpose()?;
-    crate::transfer::patch_into_reader(basis_file, reader, &mut stage).map_err(|err| {
-        ApplyError::Io {
-            path: stage.path().to_path_buf(),
-            source: io::Error::other(err.to_string()),
-        }
-    })?;
-    stage.finish(want)
-}
-
-pub fn stage_delta(
-    stage_root: &Path,
-    basis: Option<&Path>,
-    delta: &[u8],
-    want: ContentHash,
-) -> Result<VerifiedContent, ApplyError> {
-    stage_delta_reader(
-        stage_root,
-        basis,
-        delta.len() as u64,
-        stage_root,
-        io::Cursor::new(delta),
-        want,
-    )
-}
-
-pub fn stage_delta_file(
-    stage_root: &Path,
-    basis: Option<&Path>,
-    delta_path: &Path,
-    want: ContentHash,
-) -> Result<VerifiedContent, ApplyError> {
-    let delta_file = open_nofollow_nonblock(delta_path).map_err(at(delta_path))?;
-    let delta_len = delta_file.metadata().map_err(at(delta_path))?.len();
-    stage_delta_reader(
-        stage_root,
-        basis,
-        delta_len,
-        delta_path,
-        io::BufReader::new(delta_file),
-        want,
-    )
+    io::copy(&mut src, &mut stage).map_err(at(stage.path()))?;
+    match stage.finish(want) {
+        Ok(verified) => Ok(Some(verified)),
+        Err(ApplyError::ContentMismatch) => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 /// Expected on-disk state for a conditional filesystem mutation.
@@ -3335,7 +3135,6 @@ mod tests {
         );
         // Must not hang on FIFO.
         assert!(open_nofollow_nonblock(&fifo).is_err());
-        assert_eq!(snapshot_basis(&fifo, base.path()).unwrap(), None);
         let sidecar = base.path().join("conflicts/pipe--0000000000000000");
         assert!(write_sidecar(&fifo, &sidecar, EntryKind::File).is_err());
 
@@ -3359,43 +3158,6 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(entries.len(), 1);
-    }
-
-    #[test]
-    fn snapshot_basis_preserves_original_bytes_after_live_file_is_replaced_by_rename() {
-        let base = tempfile::tempdir().unwrap();
-        let root = base.path().join("root");
-        fs::create_dir_all(&root).unwrap();
-
-        let v1 = b"original-basis-bytes-v1";
-        let v1_meta = FileMetadata::file(v1.len() as u64, 1_700_000_000, 0o100644, hash_bytes(v1));
-        let path = CanonicalPath::parse("/doc.txt").unwrap();
-        atomic_put(&root, &path, &v1_meta, v1).unwrap();
-
-        let host = root.join("doc.txt");
-        let basis_path = snapshot_basis(&host, &root)
-            .unwrap()
-            .expect("regular file produces a basis snapshot");
-        // Verify O(1) hard-link shares inode on same filesystem.
-        assert_eq!(
-            fs::symlink_metadata(&basis_path).unwrap().ino(),
-            fs::symlink_metadata(&host).unwrap().ino()
-        );
-
-        // Replace live file atomically via rename (atomic_put).
-        let v2 = b"completely-different-replacement-v2";
-        let v2_meta = FileMetadata::file(v2.len() as u64, 1_700_000_001, 0o100600, hash_bytes(v2));
-        atomic_put(&root, &path, &v2_meta, v2).unwrap();
-
-        // Live path has v2, while basis snapshot still has untouched v1 bytes.
-        assert_eq!(fs::read(&host).unwrap(), v2);
-        assert_eq!(fs::read(&basis_path).unwrap(), v1);
-        fs::remove_file(&basis_path).unwrap();
-
-        // Symlink must not be snapshotted as a basis.
-        let link = root.join("sym.txt");
-        symlink(&host, &link).unwrap();
-        assert_eq!(snapshot_basis(&link, &root).unwrap(), None);
     }
 
     #[test]
@@ -3428,53 +3190,6 @@ mod tests {
                 .map(|d| d.count())
                 .unwrap_or(0),
             0
-        );
-    }
-
-    #[test]
-    fn symlink_bulk_job_verifies_inline_without_temp_files() {
-        let base = tempfile::tempdir().unwrap();
-        let root = base.path().join("root");
-        fs::create_dir_all(&root).unwrap();
-
-        let target = b"../target/file.txt";
-        let want = hash_bytes(target);
-        let meta = FileMetadata::symlink(target.len() as u64, 1_700_000_000, 0o120777, want);
-        let header = BulkHeader {
-            transfer_id: TransferId(1),
-            path: CanonicalPath::parse("/link").unwrap(),
-            checkout_id: "src".into(),
-            want_hash: want,
-            encoding: BulkEncoding::Whole,
-            size: target.len() as u64,
-        };
-        let job = ApplyBulkJob::prepare(
-            "k",
-            &header,
-            EntryKind::Symlink,
-            root.clone(),
-            &root.join("link"),
-            false,
-        )
-        .unwrap();
-        match job.run_slice(target).unwrap() {
-            ApplyBulkOutcome::Ready { verified, .. } => {
-                assert!(matches!(verified.backing, VerifiedBacking::Bytes(_)));
-                assert!(!root.join(RESERVED_TMP).exists());
-                install_verified(
-                    &root,
-                    &CanonicalPath::parse("/link").unwrap(),
-                    &meta,
-                    None,
-                    verified,
-                )
-                .unwrap();
-            }
-            ApplyBulkOutcome::Failed { .. } => panic!("expected Ready"),
-        }
-        assert_eq!(
-            fs::read_link(root.join("link")).unwrap().as_os_str().as_bytes(),
-            target
         );
     }
 

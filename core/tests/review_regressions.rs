@@ -2,6 +2,7 @@ use std::fs;
 
 use arborsync_core::{
     LocalEvent,
+    cdc::FastCdc,
     merkle::file_node,
     meta::hash_bytes,
     path::conflict_sidecar_path,
@@ -14,14 +15,13 @@ const P: &str = "/src/x";
 #[test]
 fn remote_create_preserves_a_racing_central_create() {
     let s = SyncSandbox::new();
-    let mut m = two_slave_master(&s, MemoryContent::new());
+    let mut m = two_slave_master(&s, MemoryContent::with_bodies(&[b"incoming"]));
     m.sub_alice();
-    let (id, _, _) = m.expect_sig_req(ALICE, announce("src", P, file_meta(b"incoming"), None));
     let f = s.central_root().join("src/x");
     fs::create_dir_all(f.parent().unwrap()).unwrap();
     fs::write(&f, b"local").unwrap();
     let r = m
-        .apply_bulk(ALICE, whole_header_id(id, "src", P, b"incoming"), b"incoming")
+        .handle(ALICE, announce("src", P, file_meta(b"incoming"), None))
         .unwrap();
     assert!(matches!(
         r,
@@ -72,33 +72,35 @@ fn directory_delete_preserves_unindexed_child() {
 }
 
 #[test]
-fn missing_hash_does_not_cancel_another_checkout() {
+fn missing_blob_does_not_cancel_another_checkout() {
     let s = SyncSandbox::new();
     let mut a = backup_slave(&s, MemoryContent::new());
     let req_src = a.send(announce("src", P, file_meta(b"old"), None));
-    let id_src = match &req_src[..] {
-        [ProtocolMessage::SignatureRequest { transfer_id, .. }] => *transfer_id,
-        other => panic!("expected SignatureRequest for src, got {other:?}"),
+    let hash_src = match &req_src[..] {
+        [ProtocolMessage::NeedBlob { content_hash }] => *content_hash,
+        other => panic!("expected NeedBlob for src, got {other:?}"),
     };
     let req_bak = a.send(announce("bak", P, file_meta(b"new"), None));
-    let id_bak = match &req_bak[..] {
-        [ProtocolMessage::SignatureRequest { transfer_id, .. }] => *transfer_id,
-        other => panic!("expected SignatureRequest for bak, got {other:?}"),
+    let hash_bak = match &req_bak[..] {
+        [ProtocolMessage::NeedBlob { content_hash }] => *content_hash,
+        other => panic!("expected NeedBlob for bak, got {other:?}"),
     };
-    assert_ne!(id_src, id_bak);
+    assert_ne!(hash_src, hash_bak);
 
-    a.send(ProtocolMessage::TransferResult(TransferResult {
-        id: id_src,
-        checkout_id: "src".into(),
-        path: p(P),
-        outcome: TransferOutcome::Failed(TransferFailure::MissingHash),
-        master_seq: 0,
-    }));
+    let m_bak = FastCdc::default().chunk_bytes(b"new");
+    let _ = a.send(ProtocolMessage::BlobManifest {
+        content_hash: m_bak.content_hash,
+        size: m_bak.size,
+        chunks: m_bak.chunks,
+    });
+    a.send(ProtocolMessage::BlobMissing {
+        content_hash: hash_src,
+    });
     // Confirm stray Error strings cannot cross-cancel unrelated checkouts.
     a.send(ProtocolMessage::error("missing_hash", P));
 
-    a.apply_bulk(whole_header_id(id_bak, "bak", P, b"new"), b"new")
-        .unwrap();
+    let (hdr, wire) = bulk_chunks_for_bytes(b"new");
+    a.apply_bulk(hdr, &wire).unwrap();
     let bak_file = a.local("bak").join("src/x");
     assert!(bak_file.exists());
     assert_eq!(fs::read(bak_file).unwrap(), b"new");
@@ -111,6 +113,7 @@ fn keep_live_unblocks_next_local_edit() {
     let f = a.local("src").join("x");
     fs::write(&f, b"hello").unwrap();
     let first = a.note_local("src", LocalEvent::Changed(p(P))).unwrap();
+    let first = a.settle_offers(first);
     let id = match &first[..] {
         [ProtocolMessage::FileAnnounce { transfer_id, .. }] => *transfer_id,
         other => panic!("expected FileAnnounce, got {other:?}"),
@@ -126,6 +129,7 @@ fn keep_live_unblocks_next_local_edit() {
 
     fs::write(&f, b"new").unwrap();
     let next = a.note_local("src", LocalEvent::Changed(p(P))).unwrap();
+    let next = a.settle_offers(next);
     assert_eq!(next.len(), 1, "expected 1 FileAnnounce, got {next:?}");
     assert!(matches!(
         &next[0],
@@ -179,6 +183,7 @@ fn slave_delayed_stale_hash_is_dropped_after_remote_update_aba_and_delete() {
     // Subsequent local edit must not be wedged behind a leaked hashing lock.
     fs::write(local.join("x"), b"v3-followup").unwrap();
     let next = a.note_local("src", LocalEvent::Changed(p(P))).unwrap();
+    let next = a.settle_offers(next);
     assert!(matches!(
         &next[..],
         [ProtocolMessage::FileAnnounce { path, new, .. }]
@@ -487,6 +492,7 @@ fn large_independent_batch_end_to_end_schedules_and_settles_linearly() {
     let commit_start = Instant::now();
     let file_msgs = a.commit_hashed_batch(dones).unwrap();
     let commit_elapsed = commit_start.elapsed();
+    let file_msgs = a.settle_offers(file_msgs);
     assert_eq!(file_msgs.len(), TOTAL_FILES);
 
     let settle_start = Instant::now();
@@ -524,6 +530,7 @@ fn large_independent_batch_end_to_end_schedules_and_settles_linearly() {
     let next = a
         .note_local("src", LocalEvent::Changed(p("/src/pkg_00/file_000.txt")))
         .unwrap();
+    let next = a.settle_offers(next);
     assert!(matches!(
         &next[..],
         [ProtocolMessage::FileAnnounce { path, new, .. }]
@@ -541,10 +548,10 @@ fn inbound_pending_and_pending_pull_block_local_dirty_until_settled() {
     // 1. Inbound pending bulk transfer blocks local dirty on the same path while
     //    allowing unrelated sibling files in the same batch to dispatch immediately.
     let incoming_meta = file_meta(b"master-v1");
-    let sig_req = a.send(announce("src", "/src/locked.txt", incoming_meta, None));
-    let pending_id = match &sig_req[..] {
-        [ProtocolMessage::SignatureRequest { transfer_id, .. }] => *transfer_id,
-        other => panic!("expected SignatureRequest, got {other:?}"),
+    let need_req = a.send(announce("src", "/src/locked.txt", incoming_meta, None));
+    let pending_hash = match &need_req[..] {
+        [ProtocolMessage::NeedBlob { content_hash }] => *content_hash,
+        other => panic!("expected NeedBlob, got {other:?}"),
     };
 
     fs::write(local.join("locked.txt"), b"local-draft").unwrap();
@@ -561,19 +568,15 @@ fn inbound_pending_and_pending_pull_block_local_dirty_until_settled() {
     assert!(
         matches!(
             &out[..],
-            [ProtocolMessage::FileAnnounce { path, .. }] if path == &p("/src/free.txt")
+            [ProtocolMessage::BlobOffer { hint_path: Some(path), .. }] if path == &p("/src/free.txt")
         ),
         "only unrelated sibling should dispatch while /src/locked.txt has pending inbound: {out:?}"
     );
 
     // Failing the inbound transfer releases its lock and unblocks the deferred local edit.
-    let unblocked = a.send(ProtocolMessage::TransferResult(TransferResult {
-        id: pending_id,
-        checkout_id: "src".into(),
-        path: p("/src/locked.txt"),
-        outcome: TransferOutcome::Failed(TransferFailure::MissingHash),
-        master_seq: 0,
-    }));
+    let unblocked = a.send(ProtocolMessage::BlobMissing {
+        content_hash: pending_hash,
+    });
     assert!(
         unblocked.is_empty(),
         "local edit still requires hashing off-actor before announcing"
@@ -582,8 +585,8 @@ fn inbound_pending_and_pending_pull_block_local_dirty_until_settled() {
     assert!(
         matches!(
             &after_hash[..],
-            [ProtocolMessage::FileAnnounce { path, new, .. }]
-                if path == &p("/src/locked.txt") && new.content_hash() == hash_bytes(b"local-draft")
+            [ProtocolMessage::BlobOffer { content_hash, hint_path: Some(path), .. }]
+                if path == &p("/src/locked.txt") && *content_hash == hash_bytes(b"local-draft")
         ),
         "deferred local edit must dispatch after pending inbound fails: {after_hash:?}"
     );
@@ -613,22 +616,22 @@ fn inbound_pending_and_pending_pull_block_local_dirty_until_settled() {
     assert!(
         matches!(
             &batch[..],
-            [ProtocolMessage::FileAnnounce { path, .. }] if path == &p("/src/sibling.txt")
+            [ProtocolMessage::BlobOffer { hint_path: Some(path), .. }] if path == &p("/src/sibling.txt")
         ),
         "only sibling should dispatch while /src/pulled.txt is in pending_pulls: {batch:?}"
     );
 
-    // Resolving the pull via FileAnnounce -> bulk apply releases the inbound pull & transfer locks.
-    let pull_sig = a.send(announce("src", "/src/pulled.txt", pull_meta, None));
-    let pull_xfer_id = match &pull_sig[..] {
-        [ProtocolMessage::SignatureRequest { transfer_id, .. }] => *transfer_id,
-        other => panic!("expected SignatureRequest for pulled file, got {other:?}"),
-    };
-    a.apply_bulk(
-        whole_header_id(pull_xfer_id, "src", "/src/pulled.txt", b"pulled-from-master"),
-        b"pulled-from-master",
-    )
-    .unwrap();
+    // Resolving the pull via FileAnnounce -> BlobManifest -> bulk apply releases the inbound pull & transfer locks.
+    let pull_need = a.send(announce("src", "/src/pulled.txt", pull_meta, None));
+    assert!(matches!(&pull_need[..], [ProtocolMessage::NeedBlob { .. }]));
+    let m_pull = FastCdc::default().chunk_bytes(b"pulled-from-master");
+    let _ = a.send(ProtocolMessage::BlobManifest {
+        content_hash: m_pull.content_hash,
+        size: m_pull.size,
+        chunks: m_pull.chunks,
+    });
+    let (hdr, wire) = bulk_chunks_for_bytes(b"pulled-from-master");
+    a.apply_bulk(hdr, &wire).unwrap();
     assert_eq!(fs::read(local.join("pulled.txt")).unwrap(), b"pulled-from-master");
 
     // A subsequent local edit on /src/pulled.txt must dispatch immediately (no leaked pull lock).
@@ -639,8 +642,7 @@ fn inbound_pending_and_pending_pull_block_local_dirty_until_settled() {
     assert!(
         matches!(
             &followup[..],
-            [ProtocolMessage::FileAnnounce { path, new, .. }]
-                if path == &p("/src/pulled.txt") && new.content_hash() == hash_bytes(b"post-pull-edit")
+            [ProtocolMessage::BlobOffer { hint_path: Some(path), .. }] if path == &p("/src/pulled.txt")
         ),
         "local edit after pull completion must not be blocked: {followup:?}"
     );
@@ -829,29 +831,28 @@ fn canonical_mode_roundtrip() {
 fn check_mode(mode: u32) {
     use arborsync_core::protocol::{ProtocolMessage, TransferId, decode_control, encode_control};
     let s = SyncSandbox::new();
-    let mut m = two_slave_master(&s, MemoryContent::new());
-    m.sub_alice();
     let body = b"data";
-    let (id, _, _) = m.expect_sig_req(
-        ALICE,
-        decode_control(
-            &encode_control(&ProtocolMessage::FileAnnounce {
-                transfer_id: TransferId(11),
-                checkout_id: "src".into(),
-                path: p(P),
-                new: file_meta_at(body, MTIME, mode),
-                basis: None,
-                basis_meta: None,
-                base_seq: None,
-                authoritative: false,
-            })
-            .unwrap(),
-        )
-        .unwrap()
-        .0,
-    );
+    let mut m = two_slave_master(&s, MemoryContent::with_bodies(&[body]));
+    m.sub_alice();
     let _reply = m
-        .apply_bulk(ALICE, whole_header_id(id, "src", P, body), body)
+        .handle(
+            ALICE,
+            decode_control(
+                &encode_control(&ProtocolMessage::FileAnnounce {
+                    transfer_id: TransferId(11),
+                    checkout_id: "src".into(),
+                    path: p(P),
+                    new: file_meta_at(body, MTIME, mode),
+                    basis: None,
+                    basis_meta: None,
+                    base_seq: None,
+                    authoritative: false,
+                })
+                .unwrap(),
+            )
+            .unwrap()
+            .0,
+        )
         .unwrap();
     let before = m.meta(&p(P)).unwrap().unwrap();
     m.rescan().unwrap();
@@ -950,10 +951,8 @@ fn raw_non_canonical_wire_announcements_normalize_all_entry_kinds_across_rescan(
     );
     let (file_msg, used) = decode_control(&file_frame).unwrap();
     assert_eq!(used, file_frame.len());
-    let (file_id, _, _) = m.expect_sig_req(ALICE, file_msg);
-    let reply = m
-        .apply_bulk(ALICE, whole_header_id(file_id, "src", file_path, body), body)
-        .unwrap();
+    m.offer(body);
+    let reply = m.handle(ALICE, file_msg).unwrap();
     assert!(matches!(
         reply,
         arborsync_core::master::Reply::Send(ProtocolMessage::TransferResult(TransferResult {
@@ -1005,14 +1004,8 @@ fn raw_non_canonical_wire_announcements_normalize_all_entry_kinds_across_rescan(
     );
     let (link_msg, used) = decode_control(&link_frame).unwrap();
     assert_eq!(used, link_frame.len());
-    let (link_id, _, _) = m.expect_sig_req(ALICE, link_msg);
-    let reply = m
-        .apply_bulk(
-            ALICE,
-            whole_header_id(link_id, "src", link_path, target),
-            target,
-        )
-        .unwrap();
+    m.offer(target);
+    let reply = m.handle(ALICE, link_msg).unwrap();
     assert!(matches!(
         reply,
         arborsync_core::master::Reply::Send(ProtocolMessage::TransferResult(TransferResult {

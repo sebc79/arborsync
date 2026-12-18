@@ -1,7 +1,6 @@
 use std::fmt::Display;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -9,17 +8,17 @@ use arborsync_core::control::serve_control;
 use arborsync_core::hashing::{HashDone, HashKey, HashNeed};
 use arborsync_core::keys::{format_hex_key, public_from_secret, read_static_key};
 use arborsync_core::master::{Master, MasterError, Reply as MasterReply};
-use arborsync_core::protocol::{BulkHeader, ProtocolMessage, TransferId};
+use arborsync_core::protocol::{BulkHeader, ProtocolMessage};
 use arborsync_core::slave::{Reply as SlaveReply, Slave, SlaveError};
 use arborsync_core::transfer::{
-    ApplyBulkOutcome, ApplyBulkPlan, FulfillJob, PreparedFulfill, SignatureJob,
+    FulfillJob, PreparedFulfill, ReceiveBulkOutcome, ReceiveBulkPlan,
 };
 use arborsync_core::transport::{
     self, Connection, RecvStream, copy_bulk_body_async, read_bulk_header,
 };
 use serde::{Serialize, de::DeserializeOwned};
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::mpsc::UnboundedSender;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::{JoinError, JoinHandle};
 
 use crate::actor::Actor;
@@ -27,7 +26,6 @@ use crate::hash_pump::HashPump;
 use crate::watch::{WatchCommand, WatchControl};
 
 pub const MAX_INBOUND_BULK: usize = 16;
-pub const MAX_SIGNATURES: usize = 16;
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// RAII guard that aborts the Unix control-socket task and unlinks the socket on drop.
@@ -185,7 +183,6 @@ pub async fn finish_hash_step<S: HashActor>(
 
 pub trait BulkApplyActor: Send + 'static {
     type Ctx: Copy + Send + 'static;
-    type Key: Send + 'static;
     type Reply: Send + 'static;
     type Error: std::error::Error + Send + Sync + 'static;
 
@@ -193,19 +190,17 @@ pub trait BulkApplyActor: Send + 'static {
         &mut self,
         ctx: Self::Ctx,
         header: BulkHeader,
-    ) -> Result<ApplyBulkPlan<Self::Key, Self::Reply>, Self::Error>;
-    fn cancel_on_error(&mut self, _ctx: Self::Ctx, _header: &BulkHeader) {}
+    ) -> Result<ReceiveBulkPlan<Self::Reply>, Self::Error>;
     fn finish_and_end(
         &mut self,
         ctx: Self::Ctx,
-        outcome: ApplyBulkOutcome<Self::Key>,
+        outcome: ReceiveBulkOutcome,
     ) -> Result<Self::Reply, Self::Error>;
     fn end_done(&mut self, ctx: Self::Ctx, reply: &Self::Reply);
 }
 
 impl BulkApplyActor for Master {
     type Ctx = [u8; 32];
-    type Key = ([u8; 32], TransferId);
     type Reply = MasterReply;
     type Error = MasterError;
 
@@ -213,17 +208,14 @@ impl BulkApplyActor for Master {
         &mut self,
         peer: [u8; 32],
         header: BulkHeader,
-    ) -> Result<ApplyBulkPlan<Self::Key, Self::Reply>, Self::Error> {
+    ) -> Result<ReceiveBulkPlan<Self::Reply>, Self::Error> {
         self.begin_apply_bulk(peer, header.size);
         self.prepare_apply_bulk(peer, header)
-    }
-    fn cancel_on_error(&mut self, peer: [u8; 32], header: &BulkHeader) {
-        self.cancel_apply_bulk(&(peer, header.transfer_id));
     }
     fn finish_and_end(
         &mut self,
         peer: [u8; 32],
-        outcome: ApplyBulkOutcome<Self::Key>,
+        outcome: ReceiveBulkOutcome,
     ) -> Result<Self::Reply, Self::Error> {
         let reply = self.finish_apply_bulk(peer, outcome)?;
         self.end_apply_bulk(peer, &reply);
@@ -236,7 +228,6 @@ impl BulkApplyActor for Master {
 
 impl BulkApplyActor for Slave {
     type Ctx = ();
-    type Key = TransferId;
     type Reply = SlaveReply;
     type Error = SlaveError;
 
@@ -244,14 +235,14 @@ impl BulkApplyActor for Slave {
         &mut self,
         (): (),
         header: BulkHeader,
-    ) -> Result<ApplyBulkPlan<Self::Key, Self::Reply>, Self::Error> {
+    ) -> Result<ReceiveBulkPlan<Self::Reply>, Self::Error> {
         self.begin_apply_bulk(header.size);
         self.prepare_apply_bulk(header)
     }
     fn finish_and_end(
         &mut self,
         (): (),
-        outcome: ApplyBulkOutcome<Self::Key>,
+        outcome: ReceiveBulkOutcome,
     ) -> Result<Self::Reply, Self::Error> {
         let reply = self.finish_apply_bulk(outcome)?;
         self.end_apply_bulk(&reply);
@@ -271,18 +262,12 @@ pub async fn receive_bulk_stream<S: BulkApplyActor>(
     let header = read_bulk_header(&mut recv).await?;
     let prep = header.clone();
     match actor.call(move |st| st.begin_and_prepare(ctx, prep)).await? {
-        ApplyBulkPlan::Done(reply) => {
+        ReceiveBulkPlan::Done(reply) => {
             copy_bulk_body_async(&mut recv, header.size, &mut tokio::io::sink()).await?;
             Ok(actor.call(move |st| { st.end_done(ctx, &reply); reply }).await)
         }
-        ApplyBulkPlan::Reconstruct(job) => {
-            let outcome = match transport::receive_bulk_outcome(&mut recv, header.size, job).await {
-                Ok(outcome) => outcome,
-                Err(err) => {
-                    actor.send(move |st| st.cancel_on_error(ctx, &header));
-                    return Err(err.into());
-                }
-            };
+        ReceiveBulkPlan::Receive(job) => {
+            let outcome = transport::receive_bulk_outcome(&mut recv, header.size, job).await?;
             Ok(actor.call(move |st| st.finish_and_end(ctx, outcome)).await?)
         }
     }
@@ -298,11 +283,10 @@ pub async fn send_prepared_fulfill(
     job: FulfillJob,
     on_bulk_bytes: impl FnOnce(u64),
 ) -> anyhow::Result<FulfillSent> {
-    let host = job.host.clone();
     let prepared = tokio::task::spawn_blocking(move || job.prepare_stream())
         .await
         .map_err(|err| anyhow::anyhow!("fulfill join: {err}"))?
-        .with_context(|| host.display().to_string())?;
+        .context("prepare chunk stream")?;
     match prepared {
         PreparedFulfill::Bulk(bulk) => {
             on_bulk_bytes(bulk.header.size);
@@ -313,27 +297,6 @@ pub async fn send_prepared_fulfill(
         }
         PreparedFulfill::Control(msg) => Ok(FulfillSent::Control(Box::new(msg))),
     }
-}
-
-pub fn spawn_signature_jobs(
-    sem: &Arc<Semaphore>,
-    jobs: Vec<SignatureJob>,
-    label: &'static str,
-    send: impl FnOnce(Vec<ProtocolMessage>) + Send + 'static,
-) {
-    if jobs.is_empty() {
-        return;
-    }
-    let sem = Arc::clone(sem);
-    tokio::spawn(async move {
-        let Ok(_permit) = sem.acquire_owned().await else {
-            return;
-        };
-        match tokio::task::spawn_blocking(move || jobs.into_iter().map(SignatureJob::build).collect()).await {
-            Ok(msgs) => send(msgs),
-            Err(err) => log::warn!("{label}: {err}"),
-        }
-    });
 }
 
 #[allow(clippy::too_many_arguments)]

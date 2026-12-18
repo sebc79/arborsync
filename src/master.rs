@@ -12,20 +12,20 @@ use arborsync_core::master::{
     FulfillJob, Master, MasterError, MasterStep, Reply, reclaim_trash, survey_central,
 };
 use arborsync_core::path::host_to_canonical;
-use arborsync_core::protocol::{ProtocolMessage, TransferFailure, TransferId};
+use arborsync_core::protocol::ProtocolMessage;
 use arborsync_core::transfer::PreparedFulfill;
 use arborsync_core::transport::{
     self, AttemptLimiter, Connection, Incoming, PeerAllowlist, TransportError,
     listen_with,
 };
 use arborsync_core::tune::FulfillAdmission;
-use arborsync_core::{CanonicalPath, LoadedMaster, ReloadError};
+use arborsync_core::{LoadedMaster, ReloadError};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{Notify, Semaphore, watch};
 use tokio::task::JoinSet;
 
 use crate::actor::Actor;
-use crate::daemon::{self, HANDSHAKE_TIMEOUT, MAX_INBOUND_BULK, MAX_SIGNATURES};
+use crate::daemon::{self, HANDSHAKE_TIMEOUT, MAX_INBOUND_BULK};
 use crate::hash_pump::HashPump;
 use crate::reload::{ReloadTrigger, apply_file_log_level};
 use crate::watch::{WatchCommand, WatchControl, WatchHandle, watch_channel};
@@ -34,7 +34,7 @@ const MAX_OUTBOUND_BULK: usize = 16;
 const MAX_PREAUTH_ACCEPTS: usize = 64;
 
 type MasterHandle = Actor<Master>;
-type FulfillKey = (TransferId, String, CanonicalPath, ContentHash);
+type FulfillKey = ContentHash;
 
 struct SessionEntry {
     slave_id: String,
@@ -426,8 +426,8 @@ async fn accept_session(
     let (write_err_tx, mut write_err_rx) = unbounded_channel();
     let outbox_notify = Arc::new(Notify::new());
     let notify_actor = Arc::clone(&outbox_notify);
-    let reask_every = master
-        .call(move |st| { st.arm_session_notifies(session_id, notify_actor); st.reask_interval() })
+    master
+        .call(move |st| st.arm_session_notifies(session_id, notify_actor))
         .await;
     tokio::spawn(async move {
         while let Some(batch) = write_rx.recv().await {
@@ -440,19 +440,16 @@ async fn accept_session(
         }
     });
 
-    let reask_sleep = tokio::time::sleep(reask_every);
-    tokio::pin!(reask_sleep);
     let inbound_bulk_sem = Arc::new(Semaphore::new(MAX_INBOUND_BULK));
     let outbound_bulk_sem = Arc::new(Semaphore::new(MAX_OUTBOUND_BULK));
     let large_bulk_sem = Arc::new(Semaphore::new(1));
     let active_fulfills = Arc::new(Mutex::new(HashSet::new()));
-    let sig_sem = Arc::new(Semaphore::new(MAX_SIGNATURES));
     let mut bulk_in: JoinSet<anyhow::Result<Reply>> = JoinSet::new();
     let drive = SessionDrive {
         master: &master, session_id, peer, slave_id: &slave_id, conn: &conn,
         write_tx: &write_tx, limiter: &limiter, ip,
         outbound_bulk_sem: &outbound_bulk_sem, large_bulk_sem: &large_bulk_sem,
-        active_fulfills: &active_fulfills, sig_sem: &sig_sem, stop_rx: stop_rx.clone(),
+        active_fulfills: &active_fulfills, stop_rx: stop_rx.clone(),
     };
 
     let Some(first_msg) = race_handshake(
@@ -489,16 +486,6 @@ async fn accept_session(
             }
             Some(err) = write_err_rx.recv() => return Err(err.into()),
             _ = outbox_notify.notified() => flush_outbox(&master, peer, &write_tx).await?,
-            _ = &mut reask_sleep => {
-                let (jobs, next_every) = master
-                    .call(move |st| (st.plan_reask_idle(peer, Instant::now()), st.reask_interval()))
-                    .await;
-                reask_sleep.as_mut().reset(tokio::time::Instant::now() + next_every);
-                let tx = write_tx.clone();
-                daemon::spawn_signature_jobs(&sig_sem, jobs, "master reask signature join", move |asks| {
-                    let _ = enqueue_control(&tx, asks);
-                });
-            }
         }
     }
     Ok(())
@@ -516,7 +503,6 @@ struct SessionDrive<'a> {
     outbound_bulk_sem: &'a Arc<Semaphore>,
     large_bulk_sem: &'a Arc<Semaphore>,
     active_fulfills: &'a Arc<Mutex<HashSet<FulfillKey>>>,
-    sig_sem: &'a Arc<Semaphore>,
     stop_rx: watch::Receiver<bool>,
 }
 
@@ -572,19 +558,6 @@ impl SessionDrive<'_> {
         };
         match step {
             MasterStep::Reply(reply) => self.dispatch(reply).await,
-            MasterStep::Signature(job) => {
-                let tx = self.write_tx.clone();
-                daemon::spawn_signature_jobs(
-                    self.sig_sem,
-                    vec![job],
-                    "master signature join",
-                    move |msgs| {
-                        let _ = enqueue_control(&tx, msgs);
-                    },
-                );
-                flush_outbox(self.master, peer, self.write_tx).await?;
-                Ok(false)
-            }
             MasterStep::ReclaimTrash { reply, trash } => {
                 let hangup = self.dispatch(Reply::Send(reply)).await?;
                 tokio::spawn(async move {
@@ -609,15 +582,10 @@ impl SessionDrive<'_> {
             master: self.master.clone(),
             id: fulfill_id,
         };
-        let key = (
-            job.transfer_id,
-            job.checkout_id.clone(),
-            job.path.clone(),
-            job.want_hash,
-        );
+        let key = job.content_hash;
         {
             let mut active = self.active_fulfills.lock().expect("active_fulfills");
-            if !active.insert(key.clone()) {
+            if !active.insert(key) {
                 drop(guard);
                 return;
             }
@@ -735,26 +703,13 @@ async fn run_master_fulfill(
     if *stop_rx.borrow() {
         return;
     }
-    let (transfer_id, checkout_id, path, host) = (
-        job.transfer_id,
-        job.checkout_id.clone(),
-        job.path.clone(),
-        job.host.clone(),
-    );
+    let content_hash = job.content_hash;
     let prepared = match tokio::task::spawn_blocking(move || job.prepare_stream()).await {
         Ok(Ok(prepared)) => prepared,
         Ok(Err(err)) => {
-            log::warn!("master fulfill {}: {err:#}", host.display());
+            log::warn!("master fulfill {content_hash:?}: {err:#}");
             if !*stop_rx.borrow() {
-                let out = ProtocolMessage::transfer_failed(
-                    transfer_id,
-                    checkout_id,
-                    path,
-                    TransferFailure::Other {
-                        code: "io".into(),
-                        message: err.to_string(),
-                    },
-                );
+                let out = ProtocolMessage::BlobMissing { content_hash };
                 let out_log = out.clone();
                 master.send(move |st| st.note_outbound(peer, &out_log));
                 let _ = enqueue_control(&write_tx, vec![out]);
@@ -762,7 +717,7 @@ async fn run_master_fulfill(
             return;
         }
         Err(err) => {
-            log::warn!("master fulfill join {}: {err}", host.display());
+            log::warn!("master fulfill join {content_hash:?}: {err}");
             return;
         }
     };
@@ -874,14 +829,14 @@ mod tests {
     use super::{MasterHandle, SessionGuard, SessionTable, enqueue_control};
     use crate::actor::Actor;
     use arborsync_core::LocalEvent;
+    use arborsync_core::cdc::{ChunkHash, FastCdc};
     use arborsync_core::master::{Master, MasterStep, Reply};
     use arborsync_core::meta::{FileMetadata, hash_bytes};
     use arborsync_core::protocol::{
-        BulkEncoding, BulkHeader, ProtocolMessage, TransferFailure, TransferId, TransferOutcome,
-        TransferResult,
+        ProtocolMessage, TransferFailure, TransferId, TransferOutcome, TransferResult,
     };
     use arborsync_core::test_support::{
-        ALICE, MTIME, MemoryContent, SyncSandbox, alice_master, p, subscribe,
+        ALICE, MTIME, MemoryContent, SyncSandbox, alice_master, bulk_chunks_for_bytes, p, subscribe,
     };
     use tokio::sync::{Notify, Semaphore, watch};
     use tokio::sync::mpsc::unbounded_channel;
@@ -1008,54 +963,71 @@ mod tests {
             .await
             .unwrap();
 
-        let old_body = b"old-pending-bytes";
-        let old_meta = FileMetadata::file(
-            old_body.len() as u64,
-            MTIME,
-            0o100644,
-            hash_bytes(old_body),
-        );
-        let old_id = match master
+        let old_manifest = FastCdc::default().chunk_bytes(b"old-pending-bytes");
+        master
             .call(move |st| {
                 st.handle_session(
                     1,
                     ALICE,
-                    ProtocolMessage::FileAnnounce {
-                        transfer_id: TransferId(1),
-                        checkout_id: "src".into(),
-                        path: p("/src/hello.txt"),
-                        new: old_meta,
-                        basis: None,
-                        basis_meta: None,
-                        base_seq: None,
-                        authoritative: false,
+                    ProtocolMessage::BlobOffer {
+                        content_hash: old_manifest.content_hash,
+                        size: old_manifest.size,
+                        chunks: old_manifest.chunks,
+                        hint_path: Some(p("/src/hello.txt")),
                     },
                 )
             })
             .await
-            .unwrap()
-        {
-            Reply::Send(ProtocolMessage::SignatureRequest { transfer_id, .. }) => transfer_id,
-            other => panic!("expected SignatureRequest, got {other:?}"),
-        };
+            .unwrap();
 
         let (guard2, _stop_rx2) = register_test_session(&sessions, &master, 2, "dev-alice", ALICE);
         master
             .call(|st| {
-                st
-                    .handle_session(2, ALICE, subscribe("dev-alice", &[("src", "/src")]))
+                st.handle_session(2, ALICE, subscribe("dev-alice", &[("src", "/src")]))
             })
             .await
             .unwrap();
 
         let new_body = b"new-pending-bytes";
+        let new_manifest = FastCdc::default().chunk_bytes(new_body);
+        master
+            .call(move |st| {
+                st.handle_session(
+                    2,
+                    ALICE,
+                    ProtocolMessage::BlobOffer {
+                        content_hash: new_manifest.content_hash,
+                        size: new_manifest.size,
+                        chunks: new_manifest.chunks,
+                        hint_path: Some(p("/src/newer.txt")),
+                    },
+                )
+            })
+            .await
+            .unwrap();
+
+        drop(guard1);
+
+        assert_eq!(master.call(|st| st.take_status().connected).await, 1);
+
+        let (new_hdr, new_wire) = bulk_chunks_for_bytes(new_body);
+        match master
+            .call(move |st| st.apply_bulk(ALICE, new_hdr, &new_wire))
+            .await
+            .unwrap()
+        {
+            Reply::Send(ProtocolMessage::BlobReady { content_hash }) => {
+                assert_eq!(content_hash, hash_bytes(new_body));
+            }
+            other => panic!("expected BlobReady, got {other:?}"),
+        }
         let new_meta = FileMetadata::file(
             new_body.len() as u64,
             MTIME,
             0o100644,
             hash_bytes(new_body),
         );
-        let new_id = match master
+        match master
             .call(move |st| {
                 st.handle_session(
                     2,
@@ -1075,57 +1047,6 @@ mod tests {
             .await
             .unwrap()
         {
-            Reply::Send(ProtocolMessage::SignatureRequest { transfer_id, .. }) => transfer_id,
-            other => panic!("expected SignatureRequest, got {other:?}"),
-        };
-
-        drop(guard1);
-
-        assert_eq!(master.call(|st| st.take_status().connected).await, 1);
-        match master
-            .call(move |st| {
-                st.apply_bulk(
-                    ALICE,
-                    BulkHeader {
-                        transfer_id: old_id,
-                        path: p("/src/hello.txt"),
-                        checkout_id: "src".into(),
-                        want_hash: hash_bytes(old_body),
-                        encoding: BulkEncoding::Whole,
-                        size: old_body.len() as u64,
-                    },
-                    old_body,
-                )
-            })
-            .await
-            .unwrap()
-        {
-            Reply::Send(ProtocolMessage::TransferResult(TransferResult {
-                outcome: TransferOutcome::Failed(TransferFailure::UnknownTransfer),
-                ..
-            })) => {}
-            other => panic!("expected UnknownTransfer, got {other:?}"),
-        }
-        assert!(!sandbox.central_root().join("src/hello.txt").exists());
-
-        match master
-            .call(move |st| {
-                st.apply_bulk(
-                    ALICE,
-                    BulkHeader {
-                        transfer_id: new_id,
-                        path: p("/src/newer.txt"),
-                        checkout_id: "src".into(),
-                        want_hash: hash_bytes(new_body),
-                        encoding: BulkEncoding::Whole,
-                        size: new_body.len() as u64,
-                    },
-                    new_body,
-                )
-            })
-            .await
-            .unwrap()
-        {
             Reply::Send(ProtocolMessage::TransferResult(TransferResult {
                 path,
                 outcome: TransferOutcome::Accepted(_),
@@ -1133,7 +1054,7 @@ mod tests {
             })) => {
                 assert_eq!(path, p("/src/newer.txt"));
             }
-            other => panic!("expected Accepted for new session pending transfer, got {other:?}"),
+            other => panic!("expected Accepted for new session commit, got {other:?}"),
         }
         assert!(sandbox.central_root().join("src/newer.txt").exists());
         drop(guard2);
@@ -1487,7 +1408,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn master_signature_request_reports_file_size_for_admission() {
+    async fn master_need_chunks_reports_file_size_for_admission() {
         let (sandbox, master) = test_master();
         master
             .call(|st| st.handle(ALICE, subscribe("dev-alice", &[("src", "/src")])))
@@ -1507,12 +1428,9 @@ mod tests {
                 st.step_session(
                     None,
                     ALICE,
-                    ProtocolMessage::SignatureRequest {
-                        transfer_id: TransferId(7),
-                        checkout_id: "src".into(),
-                        path: p("/src/payload.bin"),
-                        want_hash,
-                        signature: Vec::new(),
+                    ProtocolMessage::NeedChunks {
+                        content_hash: want_hash,
+                        missing: vec![ChunkHash::from_content_hash(want_hash)],
                     },
                 )
             })
@@ -1520,7 +1438,7 @@ mod tests {
             .unwrap();
         match step {
             MasterStep::FulfillBulk { job, size } => {
-                assert_eq!(job.path, p("/src/payload.bin"));
+                assert_eq!(job.content_hash, want_hash);
                 assert_eq!(size, Some(body.len() as u64));
             }
             other => panic!("expected FulfillBulk with size, got {other:?}"),

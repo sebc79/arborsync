@@ -1,8 +1,9 @@
+use arborsync_core::cdc::FastCdc;
 use arborsync_core::hash::{ContentHash, DirNode, FileNode};
 use arborsync_core::meta::FileMetadata;
 use arborsync_core::path::{CanonicalPath, EntryName};
 use arborsync_core::protocol::{
-    BulkEncoding, BulkHeader, DirEntry, Envelope, FrameError, MAX_CONTROL_FRAME, PROTOCOL_PREAMBLE,
+    BulkHeader, DirEntry, Envelope, FrameError, MAX_CONTROL_FRAME, PROTOCOL_PREAMBLE,
     PROTOCOL_VERSION, ProtocolMessage, TransferFailure, TransferId, TransferOutcome,
     TransferResult, decode_bulk, decode_bulk_header, decode_control, encode_bulk,
     encode_bulk_chunks, encode_bulk_owned, encode_control, page_dir_list,
@@ -10,8 +11,8 @@ use arborsync_core::protocol::{
 use arborsync_core::test_support::{name, p};
 
 #[test]
-fn preamble_is_ascii_arborsync_v4() {
-    assert_eq!(PROTOCOL_PREAMBLE, b"arborsync-v4");
+fn preamble_is_ascii_arborsync_v5() {
+    assert_eq!(PROTOCOL_PREAMBLE, b"arborsync-v5");
 }
 
 #[test]
@@ -250,7 +251,7 @@ fn envelope_version_constant_is_four() {
             message: "y".into(),
         },
     };
-    assert_eq!(env.version, 4);
+    assert_eq!(env.version, 5);
 }
 
 #[test]
@@ -291,7 +292,7 @@ fn decode_accepts_a_tight_control_frame() {
 #[test]
 fn decode_rejects_unsupported_envelope_version() {
     let env = Envelope {
-        version: 5,
+        version: PROTOCOL_VERSION + 1,
         msg: ProtocolMessage::Disconnect { reason: "x".into() },
     };
     let payload = bincode::serde::encode_to_vec(&env, bincode::config::standard()).unwrap();
@@ -299,31 +300,29 @@ fn decode_rejects_unsupported_envelope_version() {
     frame.extend_from_slice(&payload);
     assert_eq!(
         decode_control(&frame).unwrap_err(),
-        FrameError::UnsupportedVersion(5)
+        FrameError::UnsupportedVersion(PROTOCOL_VERSION + 1)
     );
 }
 
 #[test]
-fn decode_rejects_unknown_v5_variant_as_unsupported_version() {
-    let mut payload = bincode::serde::encode_to_vec(5u16, bincode::config::standard()).unwrap();
+fn decode_rejects_unknown_future_version_variant_as_unsupported_version() {
+    let future_ver = PROTOCOL_VERSION + 1;
+    let mut payload = bincode::serde::encode_to_vec(future_ver, bincode::config::standard()).unwrap();
     payload.extend(bincode::serde::encode_to_vec(25u32, bincode::config::standard()).unwrap());
     let mut frame = (payload.len() as u32).to_be_bytes().to_vec();
     frame.extend_from_slice(&payload);
 
     assert_eq!(
         decode_control(&frame).unwrap_err(),
-        FrameError::UnsupportedVersion(5)
+        FrameError::UnsupportedVersion(future_ver)
     );
 }
 
 #[test]
 fn bulk_frame_is_header_then_exact_size_bytes() {
     let header = BulkHeader {
-        transfer_id: TransferId(1),
-        path: p("/src/hello.txt"),
-        checkout_id: "src".into(),
-        want_hash: ContentHash::from_bytes([7; 32]),
-        encoding: BulkEncoding::Whole,
+        content_hash: ContentHash::from_bytes([7; 32]),
+        chunk_count: 1,
         size: 5,
     };
     let frame = encode_bulk(&header, b"hello").unwrap();
@@ -336,11 +335,8 @@ fn bulk_frame_is_header_then_exact_size_bytes() {
 #[test]
 fn encode_bulk_owned_matches_encode_bulk_bytes() {
     let header = BulkHeader {
-        transfer_id: TransferId(1),
-        path: p("/src/hello.txt"),
-        checkout_id: "src".into(),
-        want_hash: ContentHash::from_bytes([7; 32]),
-        encoding: BulkEncoding::Whole,
+        content_hash: ContentHash::from_bytes([7; 32]),
+        chunk_count: 1,
         size: 5,
     };
     let from_slice = encode_bulk(&header, b"hello").unwrap();
@@ -351,11 +347,8 @@ fn encode_bulk_owned_matches_encode_bulk_bytes() {
 #[test]
 fn encode_bulk_rejects_a_body_that_does_not_match_size() {
     let header = BulkHeader {
-        transfer_id: TransferId(1),
-        path: p("/src/hello.txt"),
-        checkout_id: "src".into(),
-        want_hash: ContentHash::from_bytes([7; 32]),
-        encoding: BulkEncoding::Whole,
+        content_hash: ContentHash::from_bytes([7; 32]),
+        chunk_count: 1,
         size: 5,
     };
     assert_eq!(
@@ -365,20 +358,16 @@ fn encode_bulk_rejects_a_body_that_does_not_match_size() {
 }
 
 #[test]
-fn signature_request_for_an_80mib_basis_fits_a_control_frame() {
-    use arborsync_core::meta::EntryKind;
-    use arborsync_core::transfer::signature_request;
-
+fn blob_offer_for_an_80mib_file_fits_a_control_frame() {
     let bytes = vec![b'B'; 80 << 20];
-    let msg = signature_request(
-        TransferId(1),
-        "src",
-        p("/src/big.bin"),
-        ContentHash::from_bytes([2; 32]),
-        EntryKind::File,
-        Some(&bytes),
-    );
-    let frame = encode_control(&msg).expect("80 MiB basis must still yield a sendable frame");
+    let manifest = FastCdc::default().chunk_bytes(&bytes);
+    let msg = ProtocolMessage::BlobOffer {
+        content_hash: manifest.content_hash,
+        size: manifest.size,
+        chunks: manifest.chunks,
+        hint_path: Some(p("/src/big.bin")),
+    };
+    let frame = encode_control(&msg).expect("80 MiB FastCDC BlobOffer must fit a control frame");
     assert!(
         frame.len() - 4 <= MAX_CONTROL_FRAME,
         "frame {} exceeds cap",
@@ -387,39 +376,10 @@ fn signature_request_for_an_80mib_basis_fits_a_control_frame() {
 }
 
 #[test]
-fn signature_request_for_a_10mib_basis_still_asks_for_a_delta() {
-    use arborsync_core::meta::EntryKind;
-    use arborsync_core::transfer::signature_request;
-
-    let bytes = vec![0u8; 10 << 20];
-    let msg = signature_request(
-        TransferId(1),
-        "src",
-        p("/src/mid.bin"),
-        ContentHash::from_bytes([3; 32]),
-        EntryKind::File,
-        Some(&bytes),
-    );
-    match &msg {
-        ProtocolMessage::SignatureRequest { signature, .. } => {
-            assert!(
-                !signature.is_empty(),
-                "a 10 MiB basis must keep a copia signature"
-            );
-        }
-        other => panic!("expected SignatureRequest, got {other:?}"),
-    }
-    encode_control(&msg).expect("10 MiB signature must fit");
-}
-
-#[test]
 fn decode_bulk_rejects_a_truncated_body() {
     let header = BulkHeader {
-        transfer_id: TransferId(1),
-        path: p("/src/hello.txt"),
-        checkout_id: "src".into(),
-        want_hash: ContentHash::from_bytes([7; 32]),
-        encoding: BulkEncoding::Whole,
+        content_hash: ContentHash::from_bytes([7; 32]),
+        chunk_count: 1,
         size: 5,
     };
     let mut frame = encode_bulk(&header, b"hello").unwrap();
@@ -430,11 +390,8 @@ fn decode_bulk_rejects_a_truncated_body() {
 #[test]
 fn decode_bulk_rejects_a_chunk_larger_than_the_cap() {
     let header = BulkHeader {
-        transfer_id: TransferId(1),
-        path: p("/src/hello.txt"),
-        checkout_id: "src".into(),
-        want_hash: ContentHash::from_bytes([7; 32]),
-        encoding: BulkEncoding::Whole,
+        content_hash: ContentHash::from_bytes([7; 32]),
+        chunk_count: 1,
         size: 4,
     };
     let payload =
@@ -448,11 +405,8 @@ fn decode_bulk_rejects_a_chunk_larger_than_the_cap() {
 #[test]
 fn decode_bulk_accepts_a_logical_body_past_1_gib_when_the_chunk_is_short() {
     let header = BulkHeader {
-        transfer_id: TransferId(1),
-        path: p("/src/hello.txt"),
-        checkout_id: "src".into(),
-        want_hash: ContentHash::from_bytes([7; 32]),
-        encoding: BulkEncoding::Whole,
+        content_hash: ContentHash::from_bytes([7; 32]),
+        chunk_count: 1,
         size: (1024 * 1024 * 1024) + 1,
     };
     let payload =
@@ -468,11 +422,8 @@ fn decode_bulk_accepts_a_logical_body_past_1_gib_when_the_chunk_is_short() {
 fn bulk_chunks_reassemble_to_the_original_bytes() {
     let body = b"abcdefghij";
     let header = BulkHeader {
-        transfer_id: TransferId(1),
-        path: p("/src/hello.txt"),
-        checkout_id: "src".into(),
-        want_hash: ContentHash::from_bytes([7; 32]),
-        encoding: BulkEncoding::Whole,
+        content_hash: ContentHash::from_bytes([7; 32]),
+        chunk_count: 1,
         size: body.len() as u64,
     };
     let frame = encode_bulk_chunks(&header, body, 4).unwrap();
@@ -486,11 +437,8 @@ fn bulk_chunks_reassemble_to_the_original_bytes() {
 #[test]
 fn decode_bulk_header_rejects_trailing_bytes_inside_length_prefix() {
     let header = BulkHeader {
-        transfer_id: TransferId(1),
-        path: p("/src/hello.txt"),
-        checkout_id: "src".into(),
-        want_hash: ContentHash::from_bytes([7; 32]),
-        encoding: BulkEncoding::Whole,
+        content_hash: ContentHash::from_bytes([7; 32]),
+        chunk_count: 1,
         size: 5,
     };
     let mut payload =

@@ -9,9 +9,7 @@ use arborsync_core::LocalEvent;
 use arborsync_core::control::{SlaveControlReq, SlaveControlResp};
 use arborsync_core::hash::ContentHash;
 use arborsync_core::path::local_to_canonical;
-use arborsync_core::protocol::{
-    ProtocolMessage, TransferFailure, TransferId, TransferOutcome, TransferResult,
-};
+use arborsync_core::protocol::ProtocolMessage;
 use arborsync_core::slave::{
     FulfillJob, LinkState, Reply, RescanStat, RescanStated, Slave, SlaveError, SlaveStep,
 };
@@ -26,7 +24,7 @@ use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinSet;
 
 use crate::actor::Actor;
-use crate::daemon::{self, FulfillSent, HANDSHAKE_TIMEOUT, MAX_INBOUND_BULK, MAX_SIGNATURES};
+use crate::daemon::{self, FulfillSent, HANDSHAKE_TIMEOUT, MAX_INBOUND_BULK};
 use crate::hash_pump::HashPump;
 use crate::reload::{ReloadTrigger, apply_file_log_level};
 use crate::watch::{WatchCommand, WatchControl, WatchHandle, watch_channel};
@@ -927,7 +925,7 @@ async fn apply_live_slave_reload(
     Ok(plan.resubscribe)
 }
 
-type AskKey = (TransferId, String, CanonicalPath, ContentHash);
+type AskKey = ContentHash;
 type IsLarge = bool;
 
 struct ParkedAsk {
@@ -959,7 +957,7 @@ impl ParkedQueue {
         }
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
-        self.by_key.insert(key.clone(), seq);
+        self.by_key.insert(key, seq);
         self.by_seq.insert(seq, (key, ask));
     }
 
@@ -983,7 +981,6 @@ struct Outbound {
     parked: ParkedQueue,
     sending: HashMap<AskKey, IsLarge>,
     bulk_tx: UnboundedSender<BulkDone>,
-    sig_sem: Arc<Semaphore>,
 }
 
 impl Outbound {
@@ -998,7 +995,6 @@ impl Outbound {
             parked: ParkedQueue::default(),
             sending: HashMap::new(),
             bulk_tx,
-            sig_sem: Arc::new(Semaphore::new(MAX_SIGNATURES)),
         }
     }
 
@@ -1017,23 +1013,8 @@ impl Outbound {
             .await?;
         match step {
             SlaveStep::Reply(reply) => self.push_reply(reply),
-            SlaveStep::Signature { job, also_send } => {
-                self.enqueue(also_send)?;
-                let tx = self.urgent_tx.clone();
-                daemon::spawn_signature_jobs(&self.sig_sem, vec![job], "slave signature join", move |msgs| {
-                    for msg in msgs {
-                        let _ = tx.send(msg);
-                    }
-                });
-                Ok(())
-            }
             SlaveStep::FulfillBulk { job, size } => {
-                let key = (
-                    job.transfer_id,
-                    job.checkout_id.clone(),
-                    job.path.clone(),
-                    job.want_hash,
-                );
+                let key = job.content_hash;
                 if self.suppress_ask(&key) {
                     return Ok(());
                 }
@@ -1051,7 +1032,10 @@ impl Outbound {
         for msg in msgs {
             let tx = if matches!(
                 msg,
-                ProtocolMessage::SignatureRequest { .. } | ProtocolMessage::TransferResult(_)
+                ProtocolMessage::NeedBlob { .. }
+                    | ProtocolMessage::NeedChunks { .. }
+                    | ProtocolMessage::BlobOffer { .. }
+                    | ProtocolMessage::TransferResult(_)
             ) {
                 &self.urgent_tx
             } else {
@@ -1079,13 +1063,8 @@ impl Outbound {
     }
 
     fn start_ask(&mut self, slave: &SlaveHandle, conn: &Connection, job: FulfillJob, size: Option<u64>) {
-        let key = (
-            job.transfer_id,
-            job.checkout_id.clone(),
-            job.path.clone(),
-            job.want_hash,
-        );
-        self.sending.insert(key.clone(), size.is_some_and(FulfillAdmission::is_large));
+        let key = job.content_hash;
+        self.sending.insert(key, size.is_some_and(FulfillAdmission::is_large));
         let (conn, tx, status) = (conn.clone(), self.bulk_tx.clone(), slave.clone());
         tokio::spawn(async move {
             let sent = daemon::send_prepared_fulfill(
@@ -1105,16 +1084,11 @@ impl Outbound {
     async fn on_bulk_done(&mut self, slave: &SlaveHandle, conn: &Connection, done: BulkDone) -> anyhow::Result<()> {
         self.sending.remove(&done.key);
         done.result?;
-        let aborted = done.control.iter().any(|m| {
-            matches!(
-                m,
-                ProtocolMessage::TransferResult(TransferResult {
-                    outcome: TransferOutcome::Failed(TransferFailure::MissingHash),
-                    ..
-                })
-            )
-        });
-        let done_key = done.key;
+        let aborted = done
+            .control
+            .iter()
+            .any(|m| matches!(m, ProtocolMessage::BlobMissing { .. }));
+        let content_hash = done.key;
         let control = slave
             .call(move |s| {
                 let mut control = done.control;
@@ -1122,8 +1096,7 @@ impl Outbound {
                     s.note_outbound(msg);
                 }
                 if aborted {
-                    let (transfer_id, ref ck, ref path, want_hash) = done_key;
-                    control.extend(s.on_outbound_fulfill_aborted(transfer_id, ck, path, want_hash)?);
+                    control.extend(s.on_outbound_blob_aborted(content_hash)?);
                 }
                 Ok::<_, SlaveError>(control)
             })
@@ -1139,26 +1112,9 @@ impl Outbound {
         let admission = slave.call(|s| s.tune().fulfill_admission().expect("slave role")).await;
         loop {
             let (sending, any_large) = (self.sending.len(), self.sending.values().any(|&l| l));
-            let Some(mut ask) = self.parked.pop_first_where(|a| admission.admits(sending, any_large, a.size)) else {
+            let Some(ask) = self.parked.pop_first_where(|a| admission.admits(sending, any_large, a.size)) else {
                 return Ok(());
             };
-            let (ck, p) = (ask.job.checkout_id.clone(), ask.job.path.clone());
-            let Some(host) = slave
-                .call(move |s| {
-                    if !s.has_checkout(&ck) {
-                        return Ok(None);
-                    }
-                    match s.bulk_host(&ck, &p) {
-                        Ok(host) => Ok(Some(host)),
-                        Err(SlaveError::UnknownCheckout(_)) => Ok(None),
-                        Err(err) => Err(err),
-                    }
-                })
-                .await?
-            else {
-                continue;
-            };
-            ask.job.host = host;
             self.start_ask(slave, conn, ask.job, ask.size);
         }
     }
@@ -1199,30 +1155,22 @@ mod tests {
         let (walk_tx, _walk_rx) = unbounded_channel();
         let (bulk_tx, _bulk_rx) = unbounded_channel();
         let mut outbound = Outbound::new(urgent_tx, walk_tx, bulk_tx);
-        let key = (
-            TransferId(1),
-            "src".into(),
-            CanonicalPath::parse("/src/a.txt").unwrap(),
-            ContentHash::ZERO,
-        );
+        let key = ContentHash::ZERO;
         assert!(!outbound.suppress_ask(&key));
-        outbound.sending.insert(key.clone(), false);
+        outbound.sending.insert(key, false);
         assert!(outbound.suppress_ask(&key));
         outbound.sending.remove(&key);
         assert!(
             !outbound.suppress_ask(&key),
-            "a send that finished must accept the master's re-ask"
+            "a send that finished must accept a subsequent chunk request"
         );
         outbound.parked.insert(
-            key.clone(),
+            key,
             ParkedAsk {
                 job: FulfillJob {
-                    transfer_id: key.0,
-                    host: PathBuf::from("/tmp/a.txt"),
-                    checkout_id: "src".into(),
-                    path: key.2.clone(),
-                    want_hash: key.3,
-                    signature: Vec::new(),
+                    content_hash: key,
+                    missing: Vec::new(),
+                    sources: vec![PathBuf::from("/tmp/a.txt")],
                 },
                 size: None,
             },
@@ -1234,14 +1182,10 @@ mod tests {
     async fn next_outbound_yields_to_walk_after_urgent_burst() {
         let (urgent_tx, mut urgent_rx) = unbounded_channel();
         let (walk_tx, mut walk_rx) = unbounded_channel();
-        for i in 1..=20 {
+        for i in 1..=20u8 {
             urgent_tx
-                .send(ProtocolMessage::SignatureRequest {
-                    transfer_id: TransferId(i),
-                    checkout_id: "shared".into(),
-                    path: CanonicalPath::parse("/shared/a.bin").unwrap(),
-                    want_hash: ContentHash::ZERO,
-                    signature: Vec::new(),
+                .send(ProtocolMessage::NeedBlob {
+                    content_hash: ContentHash::from_bytes([i; 32]),
                 })
                 .unwrap();
         }

@@ -72,6 +72,7 @@ const TOMBSTONES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("tombston
 const CHANGE_LOG: TableDefinition<&[u8], &[u8]> = TableDefinition::new("change_log");
 const SYNCED_SEQ: TableDefinition<&[u8], &[u8]> = TableDefinition::new("synced_seq");
 const SAVED_PLAN: TableDefinition<&[u8], &[u8]> = TableDefinition::new("saved_plan");
+const CONTENT_INDEX: TableDefinition<&[u8], &[u8]> = TableDefinition::new("content_index");
 
 const MASTER_SEQ_KEY: &[u8] = b"seq";
 const OLDEST_RETAINED_SEQ_KEY: &[u8] = b"oldest_retained_seq";
@@ -168,6 +169,7 @@ impl RedbStorage {
             CHANGE_LOG,
             SYNCED_SEQ,
             SAVED_PLAN,
+            CONTENT_INDEX,
         ] {
             txn.open_table(table)?;
         }
@@ -317,7 +319,7 @@ impl RedbStorage {
 
     pub fn delete_checkout(&self, ck: &CheckoutId) -> Result<(), RedbStoreError> {
         let txn = self.db.begin_write()?;
-        for table in [META, DIR_NODES, CHILDREN, LAST_SYNCED] {
+        for table in [META, DIR_NODES, CHILDREN, LAST_SYNCED, CONTENT_INDEX] {
             delete_checkout_table(&txn, table, ck)?;
         }
         txn.open_table(FSEVENTS_CURSORS)?
@@ -559,6 +561,24 @@ impl RedbStorage {
         txn.commit()?;
         Ok(())
     }
+
+    /// Return all indexed paths under `ck` whose regular file or symlink content has `hash`.
+    pub fn find_paths_by_content_hash(
+        &self,
+        ck: &CheckoutId,
+        hash: ContentHash,
+    ) -> Result<Vec<CanonicalPath>, RedbStoreError> {
+        self.begin_read()?.find_paths_by_content_hash(ck, hash)
+    }
+
+    /// Return the first indexed path under `ck` whose regular file or symlink content has `hash`.
+    pub fn find_path_by_content_hash(
+        &self,
+        ck: &CheckoutId,
+        hash: ContentHash,
+    ) -> Result<Option<CanonicalPath>, RedbStoreError> {
+        self.begin_read()?.find_path_by_content_hash(ck, hash)
+    }
 }
 
 /// Consistent read snapshot backed by a single redb read transaction with cached table handles.
@@ -568,6 +588,7 @@ pub struct RedbReadTxn {
     dir_nodes: OnceCell<redb::ReadOnlyTable<&'static [u8], &'static [u8]>>,
     children: OnceCell<redb::ReadOnlyTable<&'static [u8], &'static [u8]>>,
     last_synced: OnceCell<redb::ReadOnlyTable<&'static [u8], &'static [u8]>>,
+    content_index: OnceCell<redb::ReadOnlyTable<&'static [u8], &'static [u8]>>,
 }
 
 impl RedbReadTxn {
@@ -578,6 +599,7 @@ impl RedbReadTxn {
             dir_nodes: OnceCell::new(),
             children: OnceCell::new(),
             last_synced: OnceCell::new(),
+            content_index: OnceCell::new(),
         }
     }
 
@@ -601,6 +623,61 @@ impl RedbReadTxn {
         &self,
     ) -> Result<&redb::ReadOnlyTable<&'static [u8], &'static [u8]>, RedbStoreError> {
         open_cached_read_table(&self.txn, &self.last_synced, LAST_SYNCED)
+    }
+
+    fn content_index_table(
+        &self,
+    ) -> Result<&redb::ReadOnlyTable<&'static [u8], &'static [u8]>, RedbStoreError> {
+        open_cached_read_table(&self.txn, &self.content_index, CONTENT_INDEX)
+    }
+
+    pub fn find_paths_by_content_hash(
+        &self,
+        ck: &CheckoutId,
+        hash: ContentHash,
+    ) -> Result<Vec<CanonicalPath>, RedbStoreError> {
+        let table = match self.content_index_table() {
+            Ok(t) => t,
+            Err(RedbStoreError::Redb(err))
+                if matches!(err.as_ref(), redb::Error::TableDoesNotExist(_)) =>
+            {
+                return Ok(Vec::new());
+            }
+            Err(err) => return Err(err),
+        };
+        let (start, end) = content_index_range(ck, hash);
+        let mut out = Vec::new();
+        for item in table.range(start.as_slice()..end.as_slice())? {
+            let (k, _) = item?;
+            if let Some(raw_path) = content_index_path_from_key(ck, k.value()) {
+                out.push(CanonicalPath::from_stored(raw_path));
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn find_path_by_content_hash(
+        &self,
+        ck: &CheckoutId,
+        hash: ContentHash,
+    ) -> Result<Option<CanonicalPath>, RedbStoreError> {
+        let table = match self.content_index_table() {
+            Ok(t) => t,
+            Err(RedbStoreError::Redb(err))
+                if matches!(err.as_ref(), redb::Error::TableDoesNotExist(_)) =>
+            {
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        };
+        let (start, end) = content_index_range(ck, hash);
+        for item in table.range(start.as_slice()..end.as_slice())? {
+            let (k, _) = item?;
+            if let Some(raw_path) = content_index_path_from_key(ck, k.value()) {
+                return Ok(Some(CanonicalPath::from_stored(raw_path)));
+            }
+        }
+        Ok(None)
     }
 
     pub fn get_meta(
@@ -726,6 +803,7 @@ pub struct RedbWriteBatch<'txn> {
     entry_seq: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
     tombstones: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
     change_log: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
+    content_index: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
 }
 
 impl<'txn> RedbWriteBatch<'txn> {
@@ -740,6 +818,7 @@ impl<'txn> RedbWriteBatch<'txn> {
             entry_seq: None,
             tombstones: None,
             change_log: None,
+            content_index: None,
         }
     }
 
@@ -813,6 +892,18 @@ impl<'txn> RedbWriteBatch<'txn> {
             self.change_log = Some(self.txn.open_table(CHANGE_LOG)?);
         }
         Ok(self.change_log.as_mut().expect("change_log table opened"))
+    }
+
+    fn content_index_table(
+        &mut self,
+    ) -> Result<&mut redb::Table<'txn, &'static [u8], &'static [u8]>, RedbStoreError> {
+        if self.content_index.is_none() {
+            self.content_index = Some(self.txn.open_table(CONTENT_INDEX)?);
+        }
+        Ok(self
+            .content_index
+            .as_mut()
+            .expect("content_index table opened"))
     }
 
     fn bump_master_seq(&mut self) -> Result<u64, RedbStoreError> {
@@ -931,8 +1022,21 @@ impl<'txn> RedbWriteBatch<'txn> {
         path: &CanonicalPath,
         meta: &FileMetadata,
     ) -> Result<(), RedbStoreError> {
+        let old_hash = get_row_from_table(self.meta_table()?, ck, path, decode_meta)?
+            .and_then(|old| old.content().map(|(_, h)| h));
+        let new_hash = meta.content().map(|(_, h)| h);
         let encoded = encode_meta(meta)?;
         put_row(self.meta_table()?, ck, path, &encoded)?;
+        if old_hash != new_hash {
+            if let Some(old_h) = old_hash {
+                let k = content_index_key(ck, old_h, path);
+                self.content_index_table()?.remove(k.as_slice())?;
+            }
+            if let Some(new_h) = new_hash {
+                let k = content_index_key(ck, new_h, path);
+                self.content_index_table()?.insert(k.as_slice(), &[][..])?;
+            }
+        }
         if let Some(ckey) = child_key_for_path(ck, path) {
             let (mode, node) = match meta {
                 FileMetadata::File(_) | FileMetadata::Symlink(_) => {
@@ -956,7 +1060,13 @@ impl<'txn> RedbWriteBatch<'txn> {
     }
 
     pub fn del_meta(&mut self, ck: &CheckoutId, path: &CanonicalPath) -> Result<(), RedbStoreError> {
+        let old_hash = get_row_from_table(self.meta_table()?, ck, path, decode_meta)?
+            .and_then(|old| old.content().map(|(_, h)| h));
         let existed = remove_key(self.meta_table()?, ck, path)?;
+        if let Some(old_h) = old_hash {
+            let k = content_index_key(ck, old_h, path);
+            self.content_index_table()?.remove(k.as_slice())?;
+        }
         if let Some(ckey) = child_key_for_path(ck, path) {
             self.children_table()?.remove(ckey.as_slice())?;
         }
@@ -971,18 +1081,19 @@ impl<'txn> RedbWriteBatch<'txn> {
         ck: &CheckoutId,
         prefix: &CanonicalPath,
     ) -> Result<(), RedbStoreError> {
-        let deleted_paths = if ck.as_str().is_empty() {
-            collect_prefix(self.meta_table()?, ck, prefix, decode_meta)?
-                .into_iter()
-                .map(|(p, _)| p)
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
+        let deleted_rows = collect_prefix(self.meta_table()?, ck, prefix, decode_meta)?;
         delete_interest_prefix(self.meta_table()?, ck, prefix)?;
         delete_children_prefix(self.children_table()?, ck, prefix)?;
-        for path in deleted_paths {
-            self.record_master_delete(&path)?;
+        for (path, meta) in &deleted_rows {
+            if let Some((_, h)) = meta.content() {
+                let k = content_index_key(ck, h, path);
+                self.content_index_table()?.remove(k.as_slice())?;
+            }
+        }
+        if ck.as_str().is_empty() {
+            for (path, _) in deleted_rows {
+                self.record_master_delete(&path)?;
+            }
         }
         Ok(())
     }
@@ -1194,6 +1305,40 @@ fn storage_key(ck: &CheckoutId, path: &CanonicalPath) -> Vec<u8> {
     key.push(0);
     key.extend_from_slice(path.as_bytes());
     key
+}
+
+fn content_index_key(ck: &CheckoutId, hash: ContentHash, path: &CanonicalPath) -> Vec<u8> {
+    let path = path.as_str();
+    let mut key = Vec::with_capacity(ck.0.len() + 1 + 32 + 1 + path.len());
+    key.extend_from_slice(ck.0.as_bytes());
+    key.push(0);
+    key.extend_from_slice(hash.as_bytes());
+    key.push(0);
+    key.extend_from_slice(path.as_bytes());
+    key
+}
+
+fn content_index_range(ck: &CheckoutId, hash: ContentHash) -> (Vec<u8>, Vec<u8>) {
+    let mut start = Vec::with_capacity(ck.0.len() + 1 + 32 + 1);
+    start.extend_from_slice(ck.0.as_bytes());
+    start.push(0);
+    start.extend_from_slice(hash.as_bytes());
+    start.push(0);
+    let mut end = start.clone();
+    *end.last_mut().expect("non-empty") = 1;
+    (start, end)
+}
+
+fn content_index_path_from_key<'a>(ck: &CheckoutId, key: &'a [u8]) -> Option<&'a str> {
+    let prefix_len = ck.0.len() + 1 + 32 + 1;
+    if key.len() < prefix_len
+        || !key.starts_with(ck.0.as_bytes())
+        || key[ck.0.len()] != 0
+        || key[ck.0.len() + 1 + 32] != 0
+    {
+        return None;
+    }
+    std::str::from_utf8(&key[prefix_len..]).ok()
 }
 
 fn checkout_bound(ck: &CheckoutId, sep: u8) -> Vec<u8> {

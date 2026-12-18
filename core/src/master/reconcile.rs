@@ -65,9 +65,7 @@ impl Master {
             session_id,
             notifies,
         );
-        self.drop_pending(peer);
         if let Some(displaced) = installed.displaced_peer {
-            self.drop_pending(displaced);
             log::info!(
                 "slave {} replaced its session; {} is no longer live",
                 slave.as_str(),

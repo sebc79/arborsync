@@ -14,7 +14,6 @@ anyhow = "1"
 bincode = { version = "2", features = ["serde"] }
 blake3 = "1"
 clap = { version = "4", features = ["derive"] }
-copia = "0.3"
 env_logger = "0.11"
 filetime = "0.2"
 futures-util = { version = "0.3", default-features = false, features = ["io", "std"] }

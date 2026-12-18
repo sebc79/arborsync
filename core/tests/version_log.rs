@@ -103,68 +103,60 @@ fn disk_file_meta(host: &Path) -> FileMetadata {
 /// Pump protocol messages between `master` and `slave` until quiescent, returning all
 /// messages sent by the slave.
 fn pump_pair(
-    sandbox: &SyncSandbox,
+    _sandbox: &SyncSandbox,
     master: &mut TestMaster,
     peer: [u8; 32],
     slave: &mut TestSlave,
     initial: Vec<ProtocolMessage>,
 ) -> Vec<ProtocolMessage> {
+    use arborsync_core::slave::Reply as SlaveReply;
+    use std::collections::VecDeque;
+
     let mut sent_by_slave = Vec::new();
-    let mut to_master = initial;
-    for _ in 0..300 {
-        if to_master.is_empty() {
-            let from_master = master.poll(peer);
-            if from_master.is_empty() {
-                break;
+    let mut to_master: VecDeque<ProtocolMessage> = initial.into();
+    let mut to_slave: VecDeque<ProtocolMessage> = VecDeque::new();
+
+    let handle_slave_reply = |reply: SlaveReply,
+                                  master: &mut TestMaster,
+                                  to_master: &mut VecDeque<ProtocolMessage>,
+                                  to_slave: &mut VecDeque<ProtocolMessage>| {
+        match reply {
+            SlaveReply::Send(ms) => to_master.extend(ms),
+            SlaveReply::Bulk(b) => {
+                match master.apply_bulk(peer, b.header, &b.body).unwrap() {
+                    MasterReply::Send(m) => to_slave.push_back(m),
+                    MasterReply::SendMany(ms) => to_slave.extend(ms),
+                    MasterReply::Quiet | MasterReply::Hangup { .. } | MasterReply::Bulk(_) => {}
+                }
             }
-            for msg in from_master {
-                to_master.extend(slave.send_and_drain(msg));
+            SlaveReply::Hangup { .. } => {}
+        }
+    };
+
+    for _ in 0..300 {
+        if let Some(m) = to_slave.pop_front() {
+            let reply = slave.handle(m).unwrap();
+            handle_slave_reply(reply, master, &mut to_master, &mut to_slave);
+            continue;
+        }
+        if let Some(msg) = to_master.pop_front() {
+            sent_by_slave.push(msg.clone());
+            match master.handle(peer, msg).unwrap() {
+                MasterReply::Send(m) => to_slave.push_back(m),
+                MasterReply::SendMany(ms) => to_slave.extend(ms),
+                MasterReply::Bulk(b) => {
+                    let reply = slave.apply_bulk(b.header, &b.body).unwrap();
+                    handle_slave_reply(reply, master, &mut to_master, &mut to_slave);
+                }
+                MasterReply::Quiet | MasterReply::Hangup { .. } => {}
             }
             continue;
         }
-        let msg = to_master.remove(0);
-        if let ProtocolMessage::FileAnnounce { ref path, .. } = msg {
-            let rel = path.as_str().trim_start_matches("/src/");
-            let local = slave.local("src").join(rel);
-            if let Ok(bytes) = fs::read(&local) {
-                master.offer(&bytes);
-            }
+        let from_master = master.poll(peer);
+        if from_master.is_empty() {
+            break;
         }
-        sent_by_slave.push(msg.clone());
-        let reply = master.handle(peer, msg).unwrap();
-        let replies: Vec<ProtocolMessage> = match reply {
-            MasterReply::Send(m) => vec![m],
-            MasterReply::SendMany(ms) => ms,
-            MasterReply::Bulk(b) => {
-                if let arborsync_core::slave::Reply::Send(more) =
-                    slave.apply_bulk(b.header, &b.body).unwrap()
-                {
-                    to_master.extend(more);
-                }
-                Vec::new()
-            }
-            MasterReply::Quiet | MasterReply::Hangup { .. } => Vec::new(),
-        };
-        for m in replies {
-            if let ProtocolMessage::FileAnnounce { ref path, .. } = m {
-                let rel = path.as_str().trim_start_matches('/');
-                let central = sandbox.central_root().join(rel);
-                if let Ok(bytes) = fs::read(&central) {
-                    slave.offer(&bytes);
-                }
-            } else if let ProtocolMessage::ChangesResponse { ref entries, .. } = m {
-                for e in entries {
-                    if matches!(e.kind, ChangeKind::Present(_)) {
-                        let rel = e.path.as_str().trim_start_matches('/');
-                        let central = sandbox.central_root().join(rel);
-                        if let Ok(bytes) = fs::read(&central) {
-                            slave.offer(&bytes);
-                        }
-                    }
-                }
-            }
-            to_master.extend(slave.send_and_drain(m));
-        }
+        to_slave.extend(from_master);
     }
     sent_by_slave
 }

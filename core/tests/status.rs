@@ -1,5 +1,3 @@
-use std::time::{Duration, Instant};
-
 use arborsync_core::LocalEvent;
 use arborsync_core::hash::{ContentHash, SubtreeRoot};
 use arborsync_core::master::Reply;
@@ -9,32 +7,8 @@ use arborsync_core::protocol::{ProtocolMessage, TransferId, TransferOutcome, Tra
 use arborsync_core::slave::LinkState;
 use arborsync_core::status::{Flow, Health, Queues, classify};
 use arborsync_core::test_support::{
-    ALICE, MTIME, MemoryContent, SyncSandbox, TestMaster, alice_slave, p, subscribe,
-    two_slave_master,
+    ALICE, MTIME, MemoryContent, SyncSandbox, alice_slave, p, subscribe, two_slave_master,
 };
-
-fn ask_alice_for_bytes(master: &mut TestMaster) {
-    let body = b"bytes the master does not hold";
-    match master
-        .handle(
-            ALICE,
-            ProtocolMessage::FileAnnounce {
-                transfer_id: TransferId::NONE,
-                checkout_id: "src".into(),
-                path: p("/src/big.bin"),
-                new: FileMetadata::file(body.len() as u64, MTIME, 0o100644, hash_bytes(body)),
-                basis: None,
-                basis_meta: None,
-                base_seq: None,
-                authoritative: false,
-            },
-        )
-        .unwrap()
-    {
-        Reply::Send(ProtocolMessage::SignatureRequest { .. }) => {}
-        other => panic!("expected SignatureRequest, got {other:?}"),
-    }
-}
 
 fn online() -> LinkState {
     LinkState {
@@ -121,7 +95,7 @@ fn file_announce_cas_accept_is_busy_then_idle() {
     assert!(status.flow.cas_accept >= 1);
     assert_eq!(
         status.lines(5)[0],
-        "status 5s health=busy connected=1 in=1 out=2 cas_ok=1 cas_rej=0 apply_ok=1 apply_fail=0 bulk_in=1 bulk_out=0 bytes_in=5 bytes_out=0 dir_list=0 root=0 local=0 rescan=0 flushed=0 pending=0 outbox=0 writable=true fanout_dropped=0 last_error=-"
+        "status 5s health=busy connected=1 in=2 out=3 cas_ok=1 cas_rej=0 apply_ok=1 apply_fail=0 bulk_in=1 bulk_out=0 bytes_in=41 bytes_out=0 dir_list=0 root=0 local=0 rescan=0 flushed=0 pending=0 outbox=0 writable=true fanout_dropped=0 last_error=-"
     );
 
     let idle = master.take_status();
@@ -245,45 +219,6 @@ fn coalesced_change_notification_reports_single_outbox_entry() {
 }
 
 #[test]
-fn master_waiting_on_slave_bytes_is_stuck_and_reasks_after_interval() {
-    let sandbox = SyncSandbox::new();
-    let mut master = two_slave_master(&sandbox, MemoryContent::new());
-    master
-        .handle(ALICE, subscribe("dev-alice", &[("src", "/src")]))
-        .unwrap();
-    let _handshake = master.take_status();
-    ask_alice_for_bytes(&mut master);
-
-    let status = master.take_status();
-    assert_eq!(
-        status.lines(5)[0],
-        "status 5s health=stuck connected=1 in=1 out=1 cas_ok=0 cas_rej=0 apply_ok=0 apply_fail=0 bulk_in=0 bulk_out=0 bytes_in=0 bytes_out=0 dir_list=0 root=0 local=0 rescan=0 flushed=0 pending=1 outbox=0 writable=true fanout_dropped=0 last_error=-"
-    );
-    assert_eq!(
-        status.lines(5)[1],
-        "status slave=dev-alice health=stuck connected=true checkouts=1 in=1 out=1 cas_ok=0 cas_rej=0 apply_ok=0 apply_fail=0 bulk_in=0 bulk_out=0 bytes_in=0 bytes_out=0 dir_list=0 root=0 local=0 rescan=0 flushed=0 pending=1 outbox=0 writable=true fanout_dropped=0 last_error=-"
-    );
-
-    assert!(
-        master.reask_idle(ALICE, Instant::now()).is_empty(),
-        "the first ask is still inside one reask interval"
-    );
-    let later = Instant::now() + Duration::from_secs(6);
-    let asks = master.reask_idle(ALICE, later);
-    assert!(
-        matches!(
-            asks.as_slice(),
-            [ProtocolMessage::SignatureRequest { path, .. }] if path == &p("/src/big.bin")
-        ),
-        "old pending origin_bytes row with no active bulk must reask, got {asks:?}"
-    );
-    assert!(
-        master.reask_idle(ALICE, later).is_empty(),
-        "the same instant must not ask twice"
-    );
-}
-
-#[test]
 fn slave_dir_list_and_root_report_increment_counters() {
     let sandbox = SyncSandbox::new();
     let mut slave = alice_slave(&sandbox, MemoryContent::new());
@@ -347,8 +282,8 @@ fn slave_waiting_on_master_bytes_reports_pending_and_stuck() {
         .unwrap()
     {
         arborsync_core::slave::Reply::Send(msgs)
-            if matches!(msgs.as_slice(), [ProtocolMessage::SignatureRequest { .. }]) => {}
-        other => panic!("expected SignatureRequest, got {other:?}"),
+            if matches!(msgs.as_slice(), [ProtocolMessage::NeedBlob { .. }]) => {}
+        other => panic!("expected NeedBlob, got {other:?}"),
     }
 
     let status = slave.take_status(online());

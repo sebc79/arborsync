@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use filetime::FileTime;
 use tempfile::TempDir;
 
+use crate::cdc::{FastCdc, encode_chunk_record};
 use crate::config::{
     CheckoutConfig, LoadedMaster, LoadedSlave, MasterConfig, MasterTransport, SlaveAcl,
     SlaveConfig, TransportKind,
@@ -20,8 +21,8 @@ use crate::path::{
     CanonicalPath, EntryName, RESERVED_CONFLICTS, RESERVED_TMP, conflict_sidecar_path,
 };
 use crate::protocol::{
-    BulkEncoding, BulkHeader, CheckoutAck, CheckoutRef, ProtocolMessage, TransferFailure,
-    TransferId, TransferOutcome, TransferResult,
+    BulkHeader, CheckoutAck, CheckoutRef, ProtocolMessage, TransferFailure, TransferId,
+    TransferOutcome, TransferResult,
 };
 use crate::slave::{Reply as SlaveReply, RescanStat, Slave, SlaveError};
 use crate::storage::RedbStorage;
@@ -152,22 +153,6 @@ impl TestMaster {
         }
     }
 
-    pub fn expect_sig_req(
-        &mut self,
-        peer: [u8; 32],
-        msg: ProtocolMessage,
-    ) -> (TransferId, ContentHash, Vec<u8>) {
-        match self.handle(peer, msg).unwrap() {
-            MasterReply::Send(ProtocolMessage::SignatureRequest {
-                transfer_id,
-                want_hash,
-                signature,
-                ..
-            }) => (transfer_id, want_hash, signature),
-            other => panic!("expected SignatureRequest, got {other:?}"),
-        }
-    }
-
     pub fn expect_rename_accept(
         &mut self,
         peer: [u8; 32],
@@ -189,28 +174,37 @@ impl TestMaster {
     }
 
     pub fn handle(&mut self, peer: [u8; 32], msg: ProtocolMessage) -> Result<MasterReply, MasterError> {
-        let reply = self.inner.handle(peer, msg)?;
-        if let MasterReply::Send(ProtocolMessage::SignatureRequest {
-            transfer_id,
-            ref checkout_id,
-            ref path,
-            want_hash,
-            ..
-        }) = reply
-        {
-            if let Some(body) = self.bodies.get(&want_hash) {
-                let header = BulkHeader {
-                    transfer_id,
-                    checkout_id: checkout_id.clone(),
-                    path: path.clone(),
-                    want_hash,
-                    encoding: BulkEncoding::Whole,
-                    size: body.len() as u64,
-                };
-                return self.inner.apply_bulk(peer, header, body);
+        // Upload-then-commit: if `FileAnnounce` carries a non-empty blob known to `self.bodies`,
+        // stage it on master via the real `BlobOffer` -> `NeedChunks` -> `apply_bulk` flow first.
+        if let ProtocolMessage::FileAnnounce { ref new, ref path, .. } = msg {
+            if !new.is_dir() && new.size() > 0 {
+                let want_hash = new.content_hash();
+                if let Some(body) = self.bodies.get(&want_hash).map(|b| b.to_vec()) {
+                    let manifest = FastCdc::default().chunk_bytes(&body);
+                    let offer_reply = self.inner.handle(
+                        peer,
+                        ProtocolMessage::BlobOffer {
+                            content_hash: manifest.content_hash,
+                            size: manifest.size,
+                            chunks: manifest.chunks,
+                            hint_path: Some(path.clone()),
+                        },
+                    )?;
+                    if let MasterReply::Send(ProtocolMessage::NeedChunks {
+                        content_hash,
+                        missing,
+                    }) = offer_reply
+                    {
+                        if let Some(xfer) =
+                            crate::transfer::fulfill_bytes(content_hash, &body, &missing)
+                        {
+                            let _ = self.inner.apply_bulk(peer, xfer.header, &xfer.body)?;
+                        }
+                    }
+                }
             }
         }
-        Ok(reply)
+        self.inner.handle(peer, msg)
     }
 }
 
@@ -262,6 +256,20 @@ impl TestSlave {
         slave_send_and_drain(self, reply)
     }
 
+    /// Acknowledge any `BlobOffer` messages in `msgs` with `BlobReady` so the
+    /// slave releases its upload-then-commit `FileAnnounce`s.
+    pub fn settle_offers(&mut self, msgs: Vec<ProtocolMessage>) -> Vec<ProtocolMessage> {
+        let mut out = Vec::new();
+        for msg in msgs {
+            if let ProtocolMessage::BlobOffer { content_hash, .. } = msg {
+                out.extend(self.send(ProtocolMessage::BlobReady { content_hash }));
+            } else {
+                out.push(msg);
+            }
+        }
+        out
+    }
+
     pub fn seed_remote_file(&mut self, ck: &str, path: &str, bytes: &[u8]) -> FileMetadata {
         self.offer(bytes);
         let meta = file_meta(bytes);
@@ -286,11 +294,19 @@ impl TestSlave {
             .inner
             .note_local("src", LocalEvent::Changed(p(&path_str)))
             .unwrap();
+        let announces = match created.first() {
+            Some(ProtocolMessage::BlobOffer { content_hash, .. }) => {
+                self.send(ProtocolMessage::BlobReady {
+                    content_hash: *content_hash,
+                })
+            }
+            _ => created,
+        };
         let ProtocolMessage::FileAnnounce {
             transfer_id, new, ..
-        } = &created[0]
+        } = &announces[0]
         else {
-            panic!("expected FileAnnounce, got {created:?}");
+            panic!("expected FileAnnounce, got {announces:?}");
         };
         let meta = new.clone();
         self.send(cas_accept(*transfer_id, "src", &path_str, Some(file_node(&meta))));
@@ -320,26 +336,33 @@ impl TestSlave {
         };
         let mut out = Vec::new();
         for item in msgs {
-            if let ProtocolMessage::SignatureRequest {
-                transfer_id,
-                ref checkout_id,
-                ref path,
-                want_hash,
-                ..
-            } = item
-            {
-                if let Some(body) = self.bodies.get(&want_hash) {
-                    let header = BulkHeader {
-                        transfer_id,
-                        checkout_id: checkout_id.clone(),
-                        path: path.clone(),
-                        want_hash,
-                        encoding: BulkEncoding::Whole,
-                        size: body.len() as u64,
-                    };
-                    match self.inner.apply_bulk(header, body)? {
-                        SlaveReply::Send(more) => out.extend(more),
-                        other => return Ok(other),
+            if let ProtocolMessage::NeedBlob { content_hash } = item {
+                if let Some(body) = self.bodies.get(&content_hash).map(|b| b.to_vec()) {
+                    let manifest = FastCdc::default().chunk_bytes(&body);
+                    let manifest_reply = self.inner.handle(ProtocolMessage::BlobManifest {
+                        content_hash: manifest.content_hash,
+                        size: manifest.size,
+                        chunks: manifest.chunks,
+                    })?;
+                    if let SlaveReply::Send(manifest_msgs) = manifest_reply {
+                        for m in manifest_msgs {
+                            if let ProtocolMessage::NeedChunks {
+                                content_hash,
+                                missing,
+                            } = m
+                            {
+                                if let Some(xfer) =
+                                    crate::transfer::fulfill_bytes(content_hash, &body, &missing)
+                                {
+                                    match self.inner.apply_bulk(xfer.header, &xfer.body)? {
+                                        SlaveReply::Send(more) => out.extend(more),
+                                        other => return Ok(other),
+                                    }
+                                }
+                            } else {
+                                out.push(m);
+                            }
+                        }
                     }
                     continue;
                 }
@@ -819,8 +842,7 @@ pub fn msg_transfer_id(msg: &ProtocolMessage) -> TransferId {
     match msg {
         ProtocolMessage::FileAnnounce { transfer_id, .. }
         | ProtocolMessage::Delete { transfer_id, .. }
-        | ProtocolMessage::Rename { transfer_id, .. }
-        | ProtocolMessage::SignatureRequest { transfer_id, .. } => *transfer_id,
+        | ProtocolMessage::Rename { transfer_id, .. } => *transfer_id,
         ProtocolMessage::TransferResult(res) => res.id,
         other => panic!("message has no TransferId: {other:?}"),
     }
@@ -941,65 +963,21 @@ pub fn dir_list_resp(
     }
 }
 
-pub fn sig_req(
-    ck: &str,
-    path: &str,
-    want_hash: ContentHash,
-    signature: Vec<u8>,
-) -> ProtocolMessage {
-    sig_req_id(TransferId::NONE, ck, path, want_hash, signature)
-}
-
-pub fn sig_req_id(
-    transfer_id: TransferId,
-    ck: &str,
-    path: &str,
-    want_hash: ContentHash,
-    signature: Vec<u8>,
-) -> ProtocolMessage {
-    ProtocolMessage::SignatureRequest {
-        transfer_id,
-        checkout_id: ck.into(),
-        path: p(path),
-        want_hash,
-        signature,
+pub fn bulk_chunks_for_bytes(body: &[u8]) -> (BulkHeader, Vec<u8>) {
+    let manifest = FastCdc::default().chunk_bytes(body);
+    let mut wire = Vec::new();
+    let mut offset = 0usize;
+    for cref in &manifest.chunks {
+        let slice = &body[offset..offset + cref.len as usize];
+        offset += cref.len as usize;
+        encode_chunk_record(&mut wire, cref.hash, slice);
     }
-}
-
-pub fn whole_header(ck: &str, path: &str, body: &[u8]) -> BulkHeader {
-    whole_header_id(TransferId::NONE, ck, path, body)
-}
-
-pub fn whole_header_id(id: TransferId, ck: &str, path: &str, body: &[u8]) -> BulkHeader {
-    bulk_header_id(id, ck, path, hash_bytes(body), BulkEncoding::Whole, body.len() as u64)
-}
-
-pub fn bulk_header(
-    ck: &str,
-    path: &str,
-    want_hash: ContentHash,
-    encoding: BulkEncoding,
-    size: u64,
-) -> BulkHeader {
-    bulk_header_id(TransferId::NONE, ck, path, want_hash, encoding, size)
-}
-
-pub fn bulk_header_id(
-    transfer_id: TransferId,
-    ck: &str,
-    path: &str,
-    want_hash: ContentHash,
-    encoding: BulkEncoding,
-    size: u64,
-) -> BulkHeader {
-    BulkHeader {
-        transfer_id,
-        checkout_id: ck.into(),
-        path: p(path),
-        want_hash,
-        encoding,
-        size,
-    }
+    let header = BulkHeader {
+        content_hash: manifest.content_hash,
+        chunk_count: manifest.chunks.len() as u32,
+        size: wire.len() as u64,
+    };
+    (header, wire)
 }
 
 pub fn subscribe_ack(checkouts: &[(&str, &str, SubtreeRoot)]) -> ProtocolMessage {
