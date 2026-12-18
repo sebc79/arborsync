@@ -21,7 +21,7 @@ use super::outbound::{
     PersistedCoverage, RenameHint, StageTarget,
 };
 use super::recovery::OutboundMode;
-use super::{CheckoutFs, Slave, SlaveError, StagedAnnounce, is_reserved};
+use super::{Slave, SlaveError, StagedAnnounce, is_reserved};
 
 /// Deferred local `redb` index mutation queued inside a [`PlannedBatch`].
 ///
@@ -376,8 +376,9 @@ impl Slave {
                 };
                 current_in_progress = Some((id.clone(), path.clone()));
                 let key = (id.clone(), path.clone());
-                let host = self.host_for(&id, &path)?;
-                let verified = done.verify_at(&host);
+                let fs = self.checkout_fs(&id)?;
+                fs.check_path(&path)?;
+                let verified = done.verify_at(fs, &path);
                 match verified {
                     VerifiedHash::Rediscover => {
                         self.finish_rescan_hash(&id, &path, None);
@@ -718,7 +719,7 @@ impl Slave {
             let mut extra_publishing: HashSet<&str> = HashSet::new();
             for walk in &batch.finished_rescans {
                 extra_publishing.insert(walk.checkout_id.as_str());
-                let walk_fs = CheckoutFs::new(&walk.local, &walk.central);
+                let walk_fs = meta::RootedFs::new(&walk.local, &walk.central);
                 let pending_rename_dests = pending_rename_dest_scopes(
                     &self
                         .store

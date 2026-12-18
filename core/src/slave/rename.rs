@@ -7,7 +7,7 @@ use crate::hash::FileNode;
 use crate::index;
 use crate::merkle::file_node;
 use crate::meta::{self, FileMetadata, Observation, PathPresence};
-use crate::path::{CanonicalPath, canonical_to_host, confine_host, strip_central};
+use crate::path::{CanonicalPath, confine_host, strip_central};
 use crate::protocol::{ProtocolMessage, TransferFailure, TransferId};
 use crate::storage::{
     DurableDeleteBasis, DurableOutboundOp, ImmutableRenamePayload, PendingDeleteSpec,
@@ -622,6 +622,7 @@ impl Slave {
         pre_marked: Option<(&str, &HashSet<CanonicalPath>)>,
     ) -> Result<bool, SlaveError> {
         let ck = self.checkout(checkout_id)?.id.clone();
+        let to_fs = meta::RootedFs::at_root(to_host);
         for (entry_path, indexed_meta) in self
             .store
             .range_meta(&ck, from)
@@ -637,11 +638,7 @@ impl Slave {
                 return Ok(false);
             }
             let rel = strip_central(from, &entry_path)?;
-            let child_host = canonical_to_host(to_host, &rel);
-            match meta::inspect_for_hash_confined(to_host, &rel, Some(&indexed_meta), false)
-                .map_err(SlaveError::io(&child_host))?
-                .0
-            {
+            match to_fs.inspect_for_hash_cached(&rel, Some(&indexed_meta))? {
                 meta::Inspected::Ready(live) if live != indexed_meta => return Ok(false),
                 meta::Inspected::Absent
                 | meta::Inspected::Obstructed(_)
@@ -658,14 +655,14 @@ impl Slave {
         from: &CanonicalPath,
         to: &CanonicalPath,
     ) -> Result<bool, SlaveError> {
-        let checkout = self.checkout(checkout_id)?;
-        let from_host = confine_host(&checkout.local, &strip_central(&checkout.central, from)?)?;
-        let to_host = confine_host(&checkout.local, &strip_central(&checkout.central, to)?)?;
-        let to_exists =
-            meta::probe_presence(&to_host).map_err(SlaveError::io(&to_host))? == PathPresence::Here;
-        let from_gone = meta::probe_presence(&from_host).map_err(SlaveError::io(&from_host))?
-            == PathPresence::Gone;
+        let fs = self.checkout_fs(checkout_id)?;
+        let to_exists = fs.probe_presence(to)? == PathPresence::Here;
+        let from_gone = fs.probe_presence(from)? == PathPresence::Gone;
         if to_exists && from_gone {
+            let checkout = self.checkout(checkout_id)?;
+            let from_host =
+                confine_host(&checkout.local, &strip_central(&checkout.central, from)?)?;
+            let to_host = confine_host(&checkout.local, &strip_central(&checkout.central, to)?)?;
             if let Some(parent) = from_host.parent() {
                 fs::create_dir_all(parent).map_err(SlaveError::io(parent))?;
             }

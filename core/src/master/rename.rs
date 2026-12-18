@@ -508,9 +508,7 @@ impl Master {
             };
             return self.rediscover_rename_paths(paths.into_iter().flatten(), unverified);
         }
-        let host_from = canonical_to_host(&self.central_root, &from);
-        let from_present =
-            meta::still_present(&host_from).map_err(MasterError::io(&host_from))?;
+        let from_present = self.central_fs().still_present(&from)?;
         let from_indexed = self.indexed_meta(&from)?;
         if from_indexed.meta().is_none() {
             if from_present {
@@ -523,6 +521,19 @@ impl Master {
         } else {
             from_indexed.cache_hint()
         };
+        match self.central_fs().inspect_target(&to)? {
+            meta::TargetState::Obstructed(obstructing_ancestor) => {
+                return self.rediscover_rename_paths([obstructing_ancestor, from, to], unverified);
+            }
+            meta::TargetState::Missing => {
+                return self.rediscover_rename_paths([from, to], unverified);
+            }
+            meta::TargetState::Unreadable => {
+                unverified.mark(CheckoutId::master(), to);
+                return Ok(HashPlan::default());
+            }
+            meta::TargetState::Present(_) => {}
+        }
         let host_to = canonical_to_host(&self.central_root, &to);
         let found = match meta::collect_for_rescan_status(&host_to, from_cache_hint)
             .map_err(MasterError::io(&host_to))?
@@ -588,6 +599,7 @@ impl Master {
             .store
             .range_meta(&CheckoutId::master(), from)
             .map_err(MasterError::index)?;
+        let to_fs = meta::RootedFs::at_root(to_host);
         for (entry_path, indexed_meta) in indexed {
             if &entry_path == from {
                 continue;
@@ -598,10 +610,7 @@ impl Master {
                 return Ok(false);
             }
             let rel = strip_central(from, &entry_path)?;
-            let child_host = canonical_to_host(to_host, &rel);
-            match meta::inspect_for_hash(&child_host, Some(&indexed_meta))
-                .map_err(MasterError::io(&child_host))?
-            {
+            match to_fs.inspect_for_hash_cached(&rel, Some(&indexed_meta))? {
                 meta::Inspected::Ready(live) => {
                     if live != indexed_meta {
                         return Ok(false);

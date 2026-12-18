@@ -21,7 +21,7 @@ use crate::merkle::file_node;
 use crate::meta::{self, EntryKind, FileMetadata, Observation};
 use crate::path::{
     CanonicalPath, PathError, canonical_to_host, confine_host, conflict_sidecar_path,
-    conflict_sidecar_path_raw, join_central, local_paths_overlap, strip_central,
+    conflict_sidecar_path_raw, local_paths_overlap, strip_central,
 };
 use crate::protocol::{
     CheckoutRef, OperationId, ProtocolMessage, TransferFailure, TransferId, TransferOutcome,
@@ -193,6 +193,15 @@ impl SlaveError {
     }
 }
 
+impl From<meta::RootedFsError> for SlaveError {
+    fn from(err: meta::RootedFsError) -> Self {
+        match err {
+            meta::RootedFsError::Path(err) => Self::Path(err),
+            meta::RootedFsError::Io { path, source } => Self::Io { path, source },
+        }
+    }
+}
+
 pub use crate::rules::{
     DeleteAction, RenameAction, ReplicaAction, decide_incoming, decide_master_won_delete,
     decide_rename,
@@ -231,77 +240,6 @@ impl Checkout {
     pub(super) fn clear_source_runtime(&mut self) {
         self.source_state.clear_runtime();
         self.last_reported_convergence.clear();
-    }
-}
-
-/// Checkout-confined filesystem observation handle that accepts only
-/// [`CanonicalPath`] and validates every parent component via
-/// `symlink_metadata`, preventing `ELOOP` / `ENOTDIR` from intermediate
-/// symlinks or non-directory parents.
-pub(super) struct CheckoutFs<'a> {
-    local: &'a Path,
-    central: &'a CanonicalPath,
-}
-
-impl<'a> CheckoutFs<'a> {
-    pub(super) fn new(local: &'a Path, central: &'a CanonicalPath) -> Self {
-        Self { local, central }
-    }
-
-    fn resolve(&self, path: &CanonicalPath) -> Result<(CanonicalPath, PathBuf), SlaveError> {
-        let relative = strip_central(self.central, path)?;
-        let host = canonical_to_host(self.local, &relative);
-        Ok((relative, host))
-    }
-
-    pub(super) fn probe_presence(
-        &self,
-        path: &CanonicalPath,
-    ) -> Result<meta::PathPresence, SlaveError> {
-        let (relative, host) = self.resolve(path)?;
-        meta::probe_presence_confined(self.local, &relative).map_err(SlaveError::io(&host))
-    }
-
-    pub(super) fn is_live_dir(&self, path: &CanonicalPath) -> Result<bool, SlaveError> {
-        let (relative, host) = self.resolve(path)?;
-        meta::is_live_dir_confined(self.local, &relative).map_err(SlaveError::io(&host))
-    }
-
-    pub(super) fn observe(&self, path: &CanonicalPath) -> Result<Observation, SlaveError> {
-        let (relative, host) = self.resolve(path)?;
-        meta::observe_confined(self.local, &relative).map_err(SlaveError::io(&host))
-    }
-
-    pub(super) fn inspect_target(
-        &self,
-        path: &CanonicalPath,
-    ) -> Result<meta::TargetState, SlaveError> {
-        let (relative, host) = self.resolve(path)?;
-        match meta::inspect_target_confined(self.local, &relative).map_err(SlaveError::io(&host))? {
-            meta::TargetState::Obstructed(rel_anc) => Ok(meta::TargetState::Obstructed(
-                join_central(self.central, rel_anc.as_str())?,
-            )),
-            other => Ok(other),
-        }
-    }
-
-    pub(super) fn inspect_for_hash(
-        &self,
-        path: &CanonicalPath,
-        cached: Option<&FileMetadata>,
-        force_rehash: bool,
-    ) -> Result<(meta::Inspected, bool), SlaveError> {
-        let (relative, host) = self.resolve(path)?;
-        let (inspected, same_stat_forced) =
-            meta::inspect_for_hash_confined(self.local, &relative, cached, force_rehash)
-                .map_err(SlaveError::io(&host))?;
-        let inspected = match inspected {
-            meta::Inspected::Obstructed(rel_anc) => {
-                meta::Inspected::Obstructed(join_central(self.central, rel_anc.as_str())?)
-            }
-            other => other,
-        };
-        Ok((inspected, same_stat_forced))
     }
 }
 
@@ -443,9 +381,9 @@ impl Slave {
         TransferId(id)
     }
 
-    pub(super) fn checkout_fs(&self, checkout_id: &str) -> Result<CheckoutFs<'_>, SlaveError> {
+    pub(super) fn checkout_fs(&self, checkout_id: &str) -> Result<meta::RootedFs<'_>, SlaveError> {
         let checkout = self.checkout(checkout_id)?;
-        Ok(CheckoutFs::new(&checkout.local, &checkout.central))
+        Ok(meta::RootedFs::new(&checkout.local, &checkout.central))
     }
 
     #[cfg(test)]
@@ -2984,7 +2922,7 @@ impl Slave {
         checkout_id: &str,
         path: &CanonicalPath,
     ) -> Result<Observation, SlaveError> {
-        self.checkout_fs(checkout_id)?.observe(path)
+        Ok(self.checkout_fs(checkout_id)?.observe(path)?)
     }
 
     pub(super) fn unreadable_err(

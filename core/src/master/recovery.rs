@@ -12,7 +12,7 @@ use crate::index;
 use crate::merkle::empty_dir_node;
 use crate::meta::{self, EntryKind, FileMetadata, Inspected, Observation, PathPresence};
 use crate::path::{
-    CanonicalPath, canonical_to_host, confine_host, is_reserved_root_entry, join_central,
+    CanonicalPath, confine_host, is_reserved_root_entry, join_central,
 };
 use crate::protocol::{ProtocolMessage, TransferFailure};
 use crate::recovery::{
@@ -1830,14 +1830,12 @@ impl Master {
                 PrefixRootState::Unverifiable => {
                     saw_unverifiable = true;
                 }
-                PrefixRootState::Ready(host) => {
-                    match meta::probe_presence(&host).map_err(MasterError::io(&host))? {
-                        PathPresence::Gone => rows.push((path.clone(), None)),
-                        PathPresence::Here | PathPresence::Unreadable => {
-                            saw_unverifiable = true;
-                        }
+                PrefixRootState::Ready(_) => match self.central_fs().probe_presence(path)? {
+                    PathPresence::Gone => rows.push((path.clone(), None)),
+                    PathPresence::Here | PathPresence::Unreadable => {
+                        saw_unverifiable = true;
                     }
-                }
+                },
             }
         }
 
@@ -1951,7 +1949,6 @@ impl Master {
     }
 
     fn survey_prefix_for_recovery(&mut self, prefix: &CanonicalPath) -> Result<(), MasterError> {
-        let root_host = canonical_to_host(&self.central_root, prefix);
         let ck = CheckoutId::master();
         let (indexed, unverified): (BTreeMap<CanonicalPath, FileMetadata>, HashSet<CanonicalPath>) = {
             let read_txn = self.store.begin_read().map_err(MasterError::index)?;
@@ -1974,8 +1971,9 @@ impl Master {
                 indexed.get(path)
             }
         };
+        let central_fs = meta::RootedFs::at_root(&self.central_root);
         let mut live = BTreeMap::new();
-        if let Some(meta) = collect_path_full(&root_host, hint_for(prefix))? {
+        if let Some(meta) = collect_path_full(central_fs, prefix, hint_for(prefix))? {
             let is_dir = meta.is_dir();
             live.insert(prefix.clone(), meta);
             if is_dir {
@@ -1988,8 +1986,8 @@ impl Master {
                     true,
                     |p, err| MasterError::io(p)(err),
                     MasterError::from,
-                    |child, host_child| {
-                        let Some(meta) = collect_path_full(&host_child, hint_for(&child))?
+                    |child, _host_child| {
+                        let Some(meta) = collect_path_full(central_fs, &child, hint_for(&child))?
                         else {
                             return Ok(false);
                         };
@@ -2003,8 +2001,7 @@ impl Master {
 
         let mut rows: Vec<(CanonicalPath, Option<FileMetadata>)> = Vec::new();
         for path in indexed.keys().filter(|p| !live.contains_key(*p)) {
-            let host = canonical_to_host(&self.central_root, path);
-            if meta::probe_presence(&host).map_err(MasterError::io(&host))? == PathPresence::Gone {
+            if central_fs.probe_presence(path)? == PathPresence::Gone {
                 rows.push((path.clone(), None));
             }
         }
@@ -2427,10 +2424,11 @@ fn resolve_prefix_root(
 }
 
 fn collect_path_full(
-    host: &Path,
+    fs: meta::RootedFs<'_>,
+    path: &CanonicalPath,
     previous: Option<&FileMetadata>,
 ) -> Result<Option<FileMetadata>, MasterError> {
-    match meta::inspect_for_hash(host, previous).map_err(MasterError::io(host))? {
+    match fs.inspect_for_hash_cached(path, previous)? {
         Inspected::Ready(meta) => Ok(Some(meta)),
         Inspected::NeedHash(p) => meta::collect_from_path(&p).map_err(MasterError::io(&p)),
         Inspected::Absent | Inspected::Obstructed(_) | Inspected::Skipped => Ok(None),
@@ -2440,6 +2438,7 @@ fn collect_path_full(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::path::canonical_to_host;
     use crate::protocol::ProtocolMessage;
     use crate::test_support::{ALICE, MemoryContent, SyncSandbox, p, two_slave_master};
 

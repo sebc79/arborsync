@@ -1273,8 +1273,7 @@ impl Slave {
                 if !policy.can_emit_recovery_delete {
                     return Ok(());
                 }
-                let host = self.host_for(checkout_id, &child_path)?;
-                if meta::still_present(&host).map_err(SlaveError::io(&host))? {
+                if self.checkout_fs(checkout_id)?.still_present(&child_path)? {
                     batch.extend_from(self.dispatch_path(
                         checkout_id,
                         child_path,

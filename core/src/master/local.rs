@@ -214,8 +214,7 @@ impl Master {
                     continue;
                 }
                 current_in_progress = Some(path.clone());
-                let host = canonical_to_host(&self.central_root, &path);
-                match done.verify_at(&host) {
+                match done.verify_at(self.central_fs(), &path) {
                     VerifiedHash::Rediscover => {
                         if recheck_seen.insert(path.clone()) {
                             recheck.push_back(path);
@@ -491,8 +490,7 @@ impl Master {
                 {
                     continue;
                 }
-                let host = canonical_to_host(&self.central_root, &path);
-                match meta::inspect_for_hash(&host, None) {
+                match self.central_fs().inspect_for_hash_cached(&path, None) {
                     Ok(Inspected::NeedHash(host)) => {
                         let previous = self.meta(&path)?;
                         need_paths.insert(path.clone());
@@ -519,9 +517,26 @@ impl Master {
                             )?);
                         }
                     }
-                    Ok(Inspected::Absent | Inspected::Obstructed(_)) => {
+                    Ok(Inspected::Absent) => {
                         self.note_removed(&path)?;
                         unverified_batch.clear_prefix(CheckoutId::master(), path);
+                    }
+                    Ok(Inspected::Obstructed(obstructing_ancestor)) => {
+                        self.note_removed(&path)?;
+                        unverified_batch.clear_prefix(CheckoutId::master(), path.clone());
+                        if obstructing_ancestor != path
+                            && obstructing_ancestor.as_str() != "/"
+                            && !obstructing_ancestor.has_reserved_root_name()
+                            && !self.path_under_active_recovery(&obstructing_ancestor)
+                        {
+                            plan.append(self.note_changed_inner(
+                                obstructing_ancestor,
+                                true,
+                                true,
+                                true,
+                                &mut unverified_batch,
+                            )?);
+                        }
                     }
                     Ok(Inspected::Skipped) => {}
                     Err(err) => {
@@ -535,8 +550,10 @@ impl Master {
                         continue;
                     }
                     let indexed = self.indexed_meta(path)?;
-                    let host = canonical_to_host(&self.central_root, path);
-                    match meta::inspect_for_hash(&host, indexed.cache_hint()) {
+                    match self
+                        .central_fs()
+                        .inspect_for_hash_cached(path, indexed.cache_hint())
+                    {
                         Ok(Inspected::NeedHash(_)) => {
                             need.previous = indexed.into_meta();
                         }
@@ -551,7 +568,7 @@ impl Master {
                                 log::warn!("rescan unresolved {}: {err}", path.as_str());
                                 continue;
                             }
-                            return Err(MasterError::io(&host)(err));
+                            return Err(err.into());
                         }
                     }
                 }
@@ -617,8 +634,7 @@ impl Master {
             {
                 continue;
             }
-            let host = canonical_to_host(&self.central_root, path);
-            if meta::probe_presence(&host).map_err(MasterError::io(&host))? != PathPresence::Gone {
+            if self.central_fs().probe_presence(path)? != PathPresence::Gone {
                 continue;
             }
             if self.path_under_active_recovery(path) {
@@ -650,8 +666,7 @@ impl Master {
             if self.path_under_active_recovery(path) {
                 continue;
             }
-            let host = canonical_to_host(&self.central_root, path);
-            match meta::inspect_for_hash(&host, Some(found)).map_err(MasterError::io(&host))? {
+            match self.central_fs().inspect_for_hash_cached(path, Some(found))? {
                 Inspected::Absent | Inspected::Obstructed(_) => {
                     if let Some(previous) = current {
                         if !ancestor_removed(path, &removed_dirs) {
@@ -704,6 +719,7 @@ impl Master {
         for prefix in prefixes {
             let mut live = super::recovery::ObservedTree::new();
             let prev_map = self.recovery.last_observed_for(&prefix);
+            let central_fs = meta::RootedFs::at_root(&self.central_root);
 
             // 1. Entries observed in `walk.ready` under `prefix` (prefix-bounded).
             let mut observe_ready =
@@ -719,10 +735,9 @@ impl Master {
                     // `found` appears new or modified vs `last_observed`. Re-inspect
                     // live disk so a stale off-lock survey cannot invalidate a newer
                     // recovery write.
-                    let host = canonical_to_host(&self.central_root, path);
                     if let Some(p) = prev {
-                        if let Inspected::Ready(cur) = meta::inspect_for_hash(&host, Some(p))
-                            .map_err(MasterError::io(&host))?
+                        if let Inspected::Ready(cur) =
+                            central_fs.inspect_for_hash_cached(path, Some(p))?
                         {
                             if super::recovery::recovery_meta_equivalent(p, &cur) {
                                 live.insert(path.clone(), cur);
@@ -730,13 +745,11 @@ impl Master {
                             }
                         }
                     }
-                    match meta::inspect_for_hash(&host, Some(found))
-                        .map_err(MasterError::io(&host))?
-                    {
+                    match central_fs.inspect_for_hash_cached(path, Some(found))? {
                         Inspected::Ready(cur) => {
                             live.insert(path.clone(), cur);
                         }
-                        Inspected::NeedHash(_) => {
+                        Inspected::NeedHash(host) => {
                             if let Some(cur) =
                                 meta::stat_for_recovery(&host).map_err(MasterError::io(&host))?
                             {
@@ -765,12 +778,11 @@ impl Master {
                     continue;
                 }
                 let prev = prev_map.and_then(|m| m.get(path));
-                let host = canonical_to_host(&self.central_root, path);
-                match meta::inspect_for_hash(&host, prev).map_err(MasterError::io(&host))? {
+                match central_fs.inspect_for_hash_cached(path, prev)? {
                     Inspected::Ready(cur) => {
                         live.insert((*path).clone(), cur);
                     }
-                    Inspected::NeedHash(_) => {
+                    Inspected::NeedHash(host) => {
                         if let Some(cur) =
                             meta::stat_for_recovery(&host).map_err(MasterError::io(&host))?
                         {
@@ -792,10 +804,7 @@ impl Master {
                     {
                         continue;
                     }
-                    let host = canonical_to_host(&self.central_root, path);
-                    if meta::probe_presence(&host).map_err(MasterError::io(&host))?
-                        != PathPresence::Gone
-                    {
+                    if central_fs.probe_presence(path)? != PathPresence::Gone {
                         live.insert(path.clone(), prev_meta.clone());
                     }
                 }
@@ -885,12 +894,11 @@ impl Master {
         if path.has_reserved_root_name() || self.path_under_active_recovery(&path) {
             return Ok(HashPlan::default());
         }
-        let host = canonical_to_host(&self.central_root, &path);
         let indexed = self.indexed_meta(&path)?;
         let force = force_rehash || indexed.needs_verification();
         let (raw_inspected, same_stat_forced) =
-            meta::inspect_for_hash_forced(&host, indexed.meta(), force)
-                .map_err(MasterError::io(&host))?;
+            self.central_fs()
+                .inspect_for_hash(&path, indexed.meta(), force)?;
         if same_stat_forced && !indexed.needs_verification() {
             unverified.mark(CheckoutId::master(), path.clone());
         }
@@ -903,7 +911,7 @@ impl Master {
                         .active_hash_gen
                         .contains_key(&HashKey::Central(path.clone())) =>
             {
-                Inspected::NeedHash(host)
+                Inspected::NeedHash(canonical_to_host(&self.central_root, &path))
             }
             other => other,
         };
@@ -924,10 +932,23 @@ impl Master {
                     Ok(HashPlan::default())
                 }
             }
-            Inspected::Absent | Inspected::Obstructed(_) => {
+            Inspected::Absent => {
                 self.note_removed(&path)?;
                 unverified.clear_prefix(CheckoutId::master(), path);
                 Ok(HashPlan::default())
+            }
+            Inspected::Obstructed(obstructing_ancestor) => {
+                self.note_removed(&path)?;
+                unverified.clear_prefix(CheckoutId::master(), path.clone());
+                if obstructing_ancestor != path
+                    && obstructing_ancestor.as_str() != "/"
+                    && !obstructing_ancestor.has_reserved_root_name()
+                    && !self.path_under_active_recovery(&obstructing_ancestor)
+                {
+                    self.note_changed_inner(obstructing_ancestor, true, true, true, unverified)
+                } else {
+                    Ok(HashPlan::default())
+                }
             }
             Inspected::Skipped => {
                 unverified.mark(CheckoutId::master(), path);
@@ -972,8 +993,8 @@ impl Master {
                     let indexed = self.indexed_meta(&child)?;
                     let force = force_subtree || indexed.needs_verification();
                     let (raw_inspected, same_stat_forced) =
-                        meta::inspect_for_hash_forced(&host_child, indexed.meta(), force)
-                            .map_err(MasterError::io(&host_child))?;
+                        self.central_fs()
+                            .inspect_for_hash(&child, indexed.meta(), force)?;
                     if same_stat_forced && !indexed.needs_verification() {
                         unverified.mark(CheckoutId::master(), child.clone());
                     }
@@ -1046,10 +1067,7 @@ impl Master {
                         {
                             continue;
                         }
-                        let host = canonical_to_host(&self.central_root, &child);
-                        if meta::probe_presence(&host).map_err(MasterError::io(&host))?
-                            != PathPresence::Gone
-                        {
+                        if self.central_fs().probe_presence(&child)? != PathPresence::Gone {
                             continue;
                         }
                         if let Some(previous) = self.meta(&child)? {
@@ -1112,7 +1130,8 @@ pub fn survey_central(root: &Path, store: &RedbStorage) -> Result<CentralWalk, M
     let root_indexed = read_txn
         .get_indexed_meta(&ck, &root_path)
         .map_err(MasterError::index)?;
-    match meta::inspect_for_hash(root, root_indexed.cache_hint()).map_err(MasterError::io(root))? {
+    let fs = meta::RootedFs::at_root(root);
+    match fs.inspect_for_hash_cached(&root_path, root_indexed.cache_hint())? {
         Inspected::Ready(found) => {
             ready.insert(
                 root_path.clone(),
@@ -1140,13 +1159,11 @@ pub fn survey_central(root: &Path, store: &RedbStorage) -> Result<CentralWalk, M
         true,
         |p, err| MasterError::io(p)(err),
         MasterError::from,
-        |child, host_child| {
+        |child, _host_child| {
             let indexed = read_txn
                 .get_indexed_meta(&ck, &child)
                 .map_err(MasterError::index)?;
-            match meta::inspect_for_hash(&host_child, indexed.cache_hint())
-                .map_err(MasterError::io(&host_child))?
-            {
+            match fs.inspect_for_hash_cached(&child, indexed.cache_hint())? {
                 Inspected::Ready(found) => {
                     let is_dir = found.is_dir();
                     ready.insert(

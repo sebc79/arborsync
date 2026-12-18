@@ -60,6 +60,7 @@ struct OpenDir {
 pub struct RescanStat {
     walk_id: u64,
     checkout_id: String,
+    local_root: PathBuf,
     child: CanonicalPath,
     rel_child: CanonicalPath,
     host: PathBuf,
@@ -87,7 +88,12 @@ impl RescanStat {
         } else {
             self.prior.as_ref()
         };
-        let result = meta::inspect_for_hash(&self.host, hint);
+        let result = meta::RootedFs::at_root(&self.local_root)
+            .inspect_for_hash_cached(&self.rel_child, hint)
+            .map_err(|err| match err {
+                meta::RootedFsError::Io { source, .. } => source,
+                meta::RootedFsError::Path(path_err) => io::Error::other(path_err),
+            });
         RescanStated { stat: self, result }
     }
 }
@@ -312,6 +318,7 @@ impl RescanWalk {
                     needs.push(RescanStat {
                         walk_id: self.id,
                         checkout_id: self.checkout_id.clone(),
+                        local_root: self.local.clone(),
                         child,
                         rel_child,
                         host: host_child,

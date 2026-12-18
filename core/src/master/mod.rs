@@ -129,6 +129,15 @@ impl MasterError {
     }
 }
 
+impl From<meta::RootedFsError> for MasterError {
+    fn from(err: meta::RootedFsError) -> Self {
+        match err {
+            meta::RootedFsError::Path(err) => Self::BadHostName(err),
+            meta::RootedFsError::Io { path, source } => Self::Io { path, source },
+        }
+    }
+}
+
 pub use crate::rules::{CasDecision, decide_cas};
 
 enum Fanout {
@@ -272,6 +281,10 @@ impl Master {
         let generation = self.next_hash_gen;
         self.next_hash_gen = self.next_hash_gen.wrapping_add(1).max(1);
         generation
+    }
+
+    pub(super) fn central_fs(&self) -> meta::RootedFs<'_> {
+        meta::RootedFs::at_root(&self.central_root)
     }
 
     pub(super) fn invalidate_hash_for_write(&mut self, path: &CanonicalPath, is_dir: bool) {
@@ -1265,10 +1278,8 @@ impl Master {
                             ),
                         )));
                     }
-                    let host = canonical_to_host(&self.central_root, &path);
                     if !has_indexed_children
-                        && meta::probe_presence(&host).map_err(MasterError::io(&host))?
-                            == meta::PathPresence::Gone
+                        && self.central_fs().probe_presence(&path)? == meta::PathPresence::Gone
                     {
                         self.invalidate_hash_prefix(&path);
                         self.clear_unresolved_prefix(&path)?;
