@@ -175,7 +175,7 @@ pub(super) struct WidenParentGuard {
     orig_mode: u32,
 }
 
-fn fchmod_fd_or_proc(fd: RawFd, mode: u32) -> io::Result<()> {
+pub(crate) fn fchmod_fd_or_proc(fd: RawFd, mode: u32) -> io::Result<()> {
     let mode_t = (mode & 0o7777) as libc::mode_t;
     if unsafe { libc::fchmod(fd, mode_t) } == 0 {
         return Ok(());
@@ -238,6 +238,83 @@ pub(super) fn widen_parent(path: &Path) -> Result<Option<WidenParentGuard>, Appl
         .map(WidenParentGuard::widen_if_needed)
         .transpose()
         .map(Option::flatten)
+}
+
+/// Widen an existing directory at `dir` beneath the pinned `root` handle to
+/// owner `rwx` (`| 0o700`) via descriptor-relative syscalls, returning the
+/// pinned directory descriptor and original permission mode ONLY when widening
+/// was actually required (returning `Ok(None)` for already-writable directories
+/// or absent paths).
+pub(crate) fn widen_dir_in_root(
+    root: &meta::RootHandle,
+    dir: &CanonicalPath,
+) -> Result<Option<(OwnedFd, u32)>, ApplyError> {
+    verify_live_root(root)?;
+    if dir.is_root() {
+        let st = meta::fstat_fd(root.as_raw_fd()).map_err(at(root.display_root()))?;
+        if !st.is_dir() {
+            return Err(at(root.display_root())(io::Error::from_raw_os_error(
+                libc::ENOTDIR,
+            )));
+        }
+        let orig_mode = st.mode() & 0o7777;
+        if (orig_mode & 0o700) == 0o700 {
+            return Ok(None);
+        }
+        let dup = dup_fd_cloexec(root.as_raw_fd()).map_err(at(root.display_root()))?;
+        fchmod_fd_or_proc(dup.as_raw_fd(), orig_mode | 0o700).map_err(at(root.display_root()))?;
+        return Ok(Some((dup, orig_mode)));
+    }
+
+    let display = canonical_to_host(root.display_root(), dir);
+    let (parent_fd, leaf) = match open_parent_for_mutation(root, dir)? {
+        MutationParent::Entry { parent_fd, leaf } => (parent_fd, leaf),
+        MutationParent::Missing => return Ok(None),
+        MutationParent::NonDirAncestor => {
+            return Err(at(&display)(io::Error::from_raw_os_error(libc::ENOTDIR)));
+        }
+    };
+    let st = match meta::fstatat_nofollow(parent_fd.as_raw_fd(), &leaf) {
+        Ok(st) => st,
+        Err(err) if meta::is_absent_err(&err) => return Ok(None),
+        Err(err) => return Err(at(&display)(err)),
+    };
+    if st.is_symlink() {
+        return Err(ApplyError::EscapesRoot);
+    }
+    if !st.is_dir() {
+        return Err(at(&display)(io::Error::from_raw_os_error(libc::ENOTDIR)));
+    }
+    let orig_mode = st.mode() & 0o7777;
+    if (orig_mode & 0o700) == 0o700 {
+        return Ok(None);
+    }
+    let dir_fd = match meta::open_dir_traverse_at(parent_fd.as_raw_fd(), &leaf) {
+        Ok(fd) => {
+            let opened_st = meta::fstat_fd(fd.as_raw_fd()).map_err(at(&display))?;
+            if !opened_st.is_dir() || opened_st.dev() != st.dev() || opened_st.ino() != st.ino() {
+                return Err(at(&display)(io::Error::other(
+                    "directory changed concurrently before widening",
+                )));
+            }
+            fchmod_fd_or_proc(fd.as_raw_fd(), orig_mode | 0o700).map_err(at(&display))?;
+            fd
+        }
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            chmod_child_nofollow(parent_fd.as_raw_fd(), &leaf, orig_mode | 0o700, &display)?;
+            let fd = meta::open_dir_traverse_at(parent_fd.as_raw_fd(), &leaf)
+                .map_err(at(&display))?;
+            let opened_st = meta::fstat_fd(fd.as_raw_fd()).map_err(at(&display))?;
+            if !opened_st.is_dir() || opened_st.dev() != st.dev() || opened_st.ino() != st.ino() {
+                return Err(at(&display)(io::Error::other(
+                    "directory changed concurrently while widening",
+                )));
+            }
+            fd
+        }
+        Err(err) => return Err(map_dir_open_err(&display, err)),
+    };
+    Ok(Some((dir_fd, orig_mode)))
 }
 
 pub(super) fn kind_from_metadata(md: &fs::Metadata) -> io::Result<EntryKind> {

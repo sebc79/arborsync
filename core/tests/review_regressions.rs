@@ -24968,3 +24968,730 @@ fn durable_settlement_requeues_op_when_settlement_fails_before_commit() {
     }
 }
 
+/// Round 32 Finding 1 (Critical, E2E — 128 KiB):
+/// Tampering with a staged whole-file bulk transfer inside `.arborsync-tmp`
+/// AFTER `BulkStage::finish` (which produces `VerifiedContent`) and BEFORE
+/// `finish_apply_bulk` MUST NEVER install replacement bytes into the live tree:
+/// - Variant A (in-place overwrite preserving inode): MUST fail with an error /
+///   rejected outcome, leaving the target uninstalled and unindexed.
+/// - Variant B (unlink + rename replacement file of equal 128 KiB size): MUST
+///   install ONLY the original verified 128 KiB bytes from the pinned open FD,
+///   never the replacement bytes.
+#[test]
+fn tampered_bulk_stage_file_cannot_install_replacement_bytes() {
+    use std::io::Write;
+    use arborsync_core::slave::ApplyBulkPlan;
+
+    let valid_128k: Vec<u8> = (0..(128 * 1024))
+        .map(|i| ((i * 31 + 7) % 251) as u8)
+        .collect();
+    let tampered_128k: Vec<u8> = (0..(128 * 1024))
+        .map(|i| ((i * 17 + 3) % 241) as u8)
+        .collect();
+    assert_eq!(valid_128k.len(), tampered_128k.len());
+    assert_ne!(valid_128k, tampered_128k);
+
+    // Variant A: in-place overwrite preserving inode via `fs::write`.
+    {
+        let s = SyncSandbox::new();
+        let mut a = alice_slave(&s, MemoryContent::new());
+        let local = a.local("src");
+
+        let req = a.send(announce("src", "/src/big_a.bin", file_meta(&valid_128k), None));
+        let tid = match &req[..] {
+            [ProtocolMessage::SignatureRequest { transfer_id, .. }] => *transfer_id,
+            other => panic!("expected SignatureRequest, got {other:?}"),
+        };
+        let job = match a
+            .prepare_apply_bulk(whole_header_id(tid, "src", "/src/big_a.bin", &valid_128k))
+            .unwrap()
+        {
+            ApplyBulkPlan::Reconstruct(job) => job,
+            ApplyBulkPlan::Done(reply) => panic!("expected Reconstruct job, got {reply:?}"),
+        };
+        let mut stage = job.open_stage().unwrap();
+        let stage_path = stage.path().to_path_buf();
+        stage.write_all(&valid_128k).unwrap();
+        let outcome = job.complete_whole(stage);
+
+        // Overwrite the staging file in place (same inode, same 128 KiB length).
+        fs::write(&stage_path, &tampered_128k).unwrap();
+
+        let res = a.finish_apply_bulk(outcome);
+        match res {
+            Err(_) => {}
+            Ok(arborsync_core::slave::Reply::Send(msgs)) => {
+                assert!(
+                    msgs.iter().any(|m| matches!(
+                        m,
+                        ProtocolMessage::TransferResult(TransferResult {
+                            outcome: TransferOutcome::Failed(_),
+                            ..
+                        }) | ProtocolMessage::Error { .. }
+                    )),
+                    "in-place tampered stage must fail or report failure, got {msgs:?}"
+                );
+            }
+            Ok(other) => panic!("unexpected reply for in-place tampered stage: {other:?}"),
+        }
+        assert!(
+            !local.join("big_a.bin").exists(),
+            "tampered 128 KiB file must NEVER be installed into live checkout"
+        );
+        assert!(
+            a.meta("src", &p("/src/big_a.bin")).unwrap().is_none(),
+            "tampered 128 KiB file must NEVER be committed to Slave index"
+        );
+    }
+
+    // Variant B: unlink + rename replacement file of equal 128 KiB size.
+    {
+        let s = SyncSandbox::new();
+        let mut a = alice_slave(&s, MemoryContent::new());
+        let local = a.local("src");
+
+        let req = a.send(announce("src", "/src/big_b.bin", file_meta(&valid_128k), None));
+        let tid = match &req[..] {
+            [ProtocolMessage::SignatureRequest { transfer_id, .. }] => *transfer_id,
+            other => panic!("expected SignatureRequest, got {other:?}"),
+        };
+        let job = match a
+            .prepare_apply_bulk(whole_header_id(tid, "src", "/src/big_b.bin", &valid_128k))
+            .unwrap()
+        {
+            ApplyBulkPlan::Reconstruct(job) => job,
+            ApplyBulkPlan::Done(reply) => panic!("expected Reconstruct job, got {reply:?}"),
+        };
+        let mut stage = job.open_stage().unwrap();
+        let stage_path = stage.path().to_path_buf();
+        stage.write_all(&valid_128k).unwrap();
+        let outcome = job.complete_whole(stage);
+
+        // Replace staging pathname with a brand-new 128 KiB inode via atomic rename.
+        let evil_src = stage_path.parent().unwrap().join("evil-replacement.tmp");
+        fs::write(&evil_src, &tampered_128k).unwrap();
+        fs::rename(&evil_src, &stage_path).unwrap();
+
+        let _ = a.finish_apply_bulk(outcome).unwrap();
+        let installed = fs::read(local.join("big_b.bin")).unwrap();
+        assert_eq!(
+            installed, valid_128k,
+            "pinned open FD must publish ONLY the verified 128 KiB bytes, never tampered replacement"
+        );
+        assert_eq!(
+            a.meta("src", &p("/src/big_b.bin"))
+                .unwrap()
+                .expect("verified file should be indexed")
+                .content_hash(),
+            hash_bytes(&valid_128k)
+        );
+        let _ = fs::remove_file(&stage_path);
+    }
+}
+
+/// Round 32 Finding 2 (Critical, E2E):
+/// `RestoreContext::execute` MUST pre-materialize and verify all source file
+/// and symlink bytes into destination `.arborsync-tmp` via the pinned
+/// `source_handle` BEFORE allocating `Replacing` or executing any destructive
+/// central deletes:
+/// - Variant A: mutating a 128 KiB source file to equal-sized replacement bytes
+///   after `collect` fails closed without deleting `central/src/obsolete.txt`
+///   or allocating `Replacing`.
+/// - Variant B: moving `source` aside and symlinking an outside replacement
+///   directory after `collect` fails closed without deleting
+///   `central/src/obsolete.txt` or installing outside bytes.
+/// - Variant C: an intact `restore_prefix` with a 128 KiB file and symlink
+///   installs exact verified bytes, removes `obsolete.txt`, and seals cleanly.
+#[test]
+fn restore_pre_materializes_verified_source_and_rejects_source_tampering() {
+    use arborsync_core::recovery::MasterRecoveryMark;
+    use arborsync_core::restore::{RestoreSession, plan_prefix, restore_prefix};
+
+    let valid_128k: Vec<u8> = (0..(128 * 1024))
+        .map(|i| ((i * 29 + 11) % 251) as u8)
+        .collect();
+    let tampered_128k: Vec<u8> = (0..(128 * 1024))
+        .map(|i| ((i * 13 + 5) % 239) as u8)
+        .collect();
+    assert_eq!(valid_128k.len(), tampered_128k.len());
+    assert_ne!(valid_128k, tampered_128k);
+
+    let base = tempfile::tempdir().unwrap();
+    let central = base.path().join("central");
+    let source = base.path().join("source");
+    fs::create_dir_all(central.join("src")).unwrap();
+    fs::write(central.join("src/obsolete.txt"), b"obsolete-must-survive").unwrap();
+    fs::write(central.join("src/keep.txt"), b"keep-bytes").unwrap();
+
+    fs::create_dir_all(&source).unwrap();
+    fs::write(source.join("big.bin"), &valid_128k).unwrap();
+    fs::write(source.join("keep.txt"), b"keep-bytes").unwrap();
+    std::os::unix::fs::symlink("keep.txt", source.join("link.txt")).unwrap();
+
+    let store = mem_store();
+    let prefix = p("/src");
+
+    // Variant A: source file mutated in place to equal-sized tampered bytes after collect.
+    {
+        let session = RestoreSession::collect(&central, &source, &prefix).unwrap();
+        fs::write(source.join("big.bin"), &tampered_128k).unwrap();
+        let err = session
+            .execute(&store)
+            .expect_err("tampered 128 KiB source file must fail pre-materialization");
+        assert!(!err.to_string().is_empty());
+        assert_eq!(
+            fs::read(central.join("src/obsolete.txt")).unwrap(),
+            b"obsolete-must-survive",
+            "central/src/obsolete.txt must NOT be deleted when pre-materialization fails"
+        );
+        assert!(
+            !central.join("src/big.bin").exists(),
+            "tampered bytes must NEVER be installed into central"
+        );
+        assert!(
+            store.recovery_mark(&prefix).unwrap().is_none(),
+            "Replacing mark must NOT be allocated before source pre-materialization succeeds"
+        );
+        fs::write(source.join("big.bin"), &valid_128k).unwrap();
+    }
+
+    // Variant B: source directory moved aside and replaced with symlink to outside dir.
+    {
+        let outside = base.path().join("outside-source");
+        let moved = base.path().join("source-moved");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("big.bin"), &tampered_128k).unwrap();
+        fs::write(outside.join("keep.txt"), b"outside-keep").unwrap();
+        std::os::unix::fs::symlink("evil", outside.join("link.txt")).unwrap();
+
+        let session = RestoreSession::collect(&central, &source, &prefix).unwrap();
+        fs::rename(&source, &moved).unwrap();
+        std::os::unix::fs::symlink(&outside, &source).unwrap();
+
+        let err = session
+            .execute(&store)
+            .expect_err("swapped source root must fail live-root verification before deletes");
+        assert!(!err.to_string().is_empty());
+        assert_eq!(
+            fs::read(central.join("src/obsolete.txt")).unwrap(),
+            b"obsolete-must-survive",
+            "central/src/obsolete.txt must survive swapped source root"
+        );
+        assert!(!central.join("src/big.bin").exists());
+        assert!(store.recovery_mark(&prefix).unwrap().is_none());
+
+        fs::remove_file(&source).unwrap();
+        fs::rename(&moved, &source).unwrap();
+    }
+
+    // Variant C: intact source restores 128 KiB file + symlink and seals cleanly.
+    let outcome = restore_prefix(&store, &central, &source, &prefix).unwrap();
+    assert!(!outcome.already_matched);
+    assert_eq!(outcome.generation, 1);
+    assert!(!central.join("src/obsolete.txt").exists());
+    assert_eq!(fs::read(central.join("src/big.bin")).unwrap(), valid_128k);
+    assert_eq!(
+        fs::read_link(central.join("src/link.txt")).unwrap(),
+        std::path::Path::new("keep.txt")
+    );
+    assert!(matches!(
+        store.recovery_mark(&prefix).unwrap(),
+        Some(MasterRecoveryMark::Sealed(s)) if s.seq == 1
+    ));
+    assert_eq!(plan_prefix(&central, &source, &prefix).unwrap(), Vec::new());
+}
+
+/// Round 32 Finding 3 (High, E2E):
+/// After `prepare_apply_bulk` returns an `ApplyBulkJob`, moving the root
+/// directory aside and substituting either a fresh directory or a symlink to an
+/// outside directory MUST cause `job.open_stage()` to fail with `Err(...)`
+/// without creating `.arborsync-tmp` in the replacement or outside directory
+/// (tested on BOTH Slave and Master).
+#[test]
+fn detached_root_after_prepare_apply_bulk_refuses_open_stage_without_creating_tmp() {
+    use arborsync_core::path::RESERVED_TMP;
+
+    let payload = b"bulk-payload-bytes";
+
+    // 1. Slave: fresh replacement directory at checkout path.
+    {
+        let s = SyncSandbox::new();
+        let mut a = alice_slave(&s, MemoryContent::new());
+        let local = a.local("src");
+
+        let req = a.send(announce("src", "/src/f", file_meta(payload), None));
+        let tid = match &req[..] {
+            [ProtocolMessage::SignatureRequest { transfer_id, .. }] => *transfer_id,
+            other => panic!("expected SignatureRequest, got {other:?}"),
+        };
+        let job = match a
+            .prepare_apply_bulk(whole_header_id(tid, "src", "/src/f", payload))
+            .unwrap()
+        {
+            arborsync_core::slave::ApplyBulkPlan::Reconstruct(job) => job,
+            arborsync_core::slave::ApplyBulkPlan::Done(reply) => {
+                panic!("expected Reconstruct job, got {reply:?}")
+            }
+        };
+
+        let saved = local.parent().unwrap().join("src_saved_dir");
+        fs::rename(&local, &saved).unwrap();
+        fs::create_dir_all(&local).unwrap();
+
+        assert!(
+            job.open_stage().is_err(),
+            "Slave ApplyBulkJob::open_stage must fail when checkout root is replaced by new dir"
+        );
+        assert!(
+            !local.join(RESERVED_TMP).exists(),
+            "Slave open_stage must NOT create .arborsync-tmp in replacement checkout dir"
+        );
+    }
+
+    // 2. Slave: symlink to outside directory at checkout path.
+    {
+        let s = SyncSandbox::new();
+        let mut a = alice_slave(&s, MemoryContent::new());
+        let local = a.local("src");
+        let outside_dir = tempfile::tempdir().unwrap();
+        let outside = outside_dir.path();
+
+        let req = a.send(announce("src", "/src/f_sym", file_meta(payload), None));
+        let tid = match &req[..] {
+            [ProtocolMessage::SignatureRequest { transfer_id, .. }] => *transfer_id,
+            other => panic!("expected SignatureRequest, got {other:?}"),
+        };
+        let job = match a
+            .prepare_apply_bulk(whole_header_id(tid, "src", "/src/f_sym", payload))
+            .unwrap()
+        {
+            arborsync_core::slave::ApplyBulkPlan::Reconstruct(job) => job,
+            arborsync_core::slave::ApplyBulkPlan::Done(reply) => {
+                panic!("expected Reconstruct job, got {reply:?}")
+            }
+        };
+
+        let saved = local.parent().unwrap().join("src_saved_sym");
+        fs::rename(&local, &saved).unwrap();
+        std::os::unix::fs::symlink(outside, &local).unwrap();
+
+        assert!(
+            job.open_stage().is_err(),
+            "Slave ApplyBulkJob::open_stage must fail when checkout root is replaced by symlink"
+        );
+        assert!(
+            !outside.join(RESERVED_TMP).exists(),
+            "Slave open_stage must NOT create .arborsync-tmp in outside symlink target"
+        );
+    }
+
+    // 3. Master: fresh replacement directory at central root path.
+    {
+        let s = SyncSandbox::new();
+        let mut m = two_slave_master(&s, MemoryContent::new());
+        m.sub_alice();
+        let central = s.central_root();
+
+        let (tid, _, _) = m.expect_sig_req(ALICE, announce("src", "/src/f", file_meta(payload), None));
+        let job = match m
+            .prepare_apply_bulk(ALICE, whole_header_id(tid, "src", "/src/f", payload))
+            .unwrap()
+        {
+            arborsync_core::master::ApplyBulkPlan::Reconstruct(job) => job,
+            arborsync_core::master::ApplyBulkPlan::Done(reply) => {
+                panic!("expected Reconstruct job, got {reply:?}")
+            }
+        };
+
+        let saved = central.parent().unwrap().join("central_saved_dir");
+        fs::rename(&central, &saved).unwrap();
+        fs::create_dir_all(&central).unwrap();
+
+        assert!(
+            job.open_stage().is_err(),
+            "Master ApplyBulkJob::open_stage must fail when central root is replaced"
+        );
+        assert!(
+            !central.join(RESERVED_TMP).exists(),
+            "Master open_stage must NOT create .arborsync-tmp in replacement central dir"
+        );
+    }
+}
+
+/// Round 32 Finding 4 (Medium, E2E):
+/// `restore_prefix` MUST cleanly replace an existing central regular file with
+/// a nested source directory tree (both in normal directories and inside a
+/// read-only `0o555` parent directory, as well as under a read-only `0o555`
+/// strict ancestor above `prefix`), without raising a false `NotADirectory`
+/// obstruction during directory widening.
+#[test]
+fn restore_replaces_central_regular_file_with_nested_source_directory() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use arborsync_core::recovery::MasterRecoveryMark;
+    use arborsync_core::restore::{plan_prefix, restore_prefix};
+
+    // 1. Standard central regular file `/src/a` replaced by source `/src/a/b/leaf.txt`.
+    {
+        let base = tempfile::tempdir().unwrap();
+        let central = base.path().join("central");
+        let source = base.path().join("source");
+        fs::create_dir_all(central.join("src")).unwrap();
+        fs::write(central.join("src/a"), b"old-file").unwrap();
+
+        fs::create_dir_all(source.join("a/b")).unwrap();
+        fs::write(source.join("a/b/leaf.txt"), b"nested-data").unwrap();
+
+        let store = mem_store();
+        let prefix = p("/src");
+        let plan = plan_prefix(&central, &source, &prefix).unwrap();
+        assert!(!plan.is_empty());
+
+        let outcome = restore_prefix(&store, &central, &source, &prefix).unwrap();
+        assert_eq!(outcome.generation, 1);
+        assert_eq!(
+            fs::read(central.join("src/a/b/leaf.txt")).unwrap(),
+            b"nested-data"
+        );
+        assert!(matches!(
+            store.recovery_mark(&prefix).unwrap(),
+            Some(MasterRecoveryMark::Sealed(s)) if s.seq == 1
+        ));
+        assert_eq!(plan_prefix(&central, &source, &prefix).unwrap(), Vec::new());
+    }
+
+    // 2. Read-only `0o555` parent directory `/src/ro` on central containing regular
+    //    file `/src/ro/a`, replaced by source `/src/ro/a/b/leaf.txt` (also `0o555`).
+    {
+        let base = tempfile::tempdir().unwrap();
+        let central = base.path().join("central");
+        let source = base.path().join("source");
+        fs::create_dir_all(central.join("src/ro")).unwrap();
+        fs::write(central.join("src/ro/a"), b"old-file-in-ro").unwrap();
+        fs::set_permissions(central.join("src/ro"), fs::Permissions::from_mode(0o555)).unwrap();
+
+        fs::create_dir_all(source.join("ro/a/b")).unwrap();
+        fs::write(source.join("ro/a/b/leaf.txt"), b"nested-in-ro").unwrap();
+        fs::set_permissions(source.join("ro/a/b"), fs::Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(source.join("ro/a"), fs::Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(source.join("ro"), fs::Permissions::from_mode(0o555)).unwrap();
+
+        let store = mem_store();
+        let prefix = p("/src");
+        let outcome = restore_prefix(&store, &central, &source, &prefix).unwrap();
+        assert_eq!(outcome.generation, 1);
+        assert_eq!(
+            fs::read(central.join("src/ro/a/b/leaf.txt")).unwrap(),
+            b"nested-in-ro"
+        );
+        assert_eq!(
+            fs::symlink_metadata(central.join("src/ro")).unwrap().mode() & 0o777,
+            0o555
+        );
+        assert_eq!(
+            fs::symlink_metadata(central.join("src/ro/a")).unwrap().mode() & 0o777,
+            0o555
+        );
+        assert_eq!(
+            fs::symlink_metadata(central.join("src/ro/a/b")).unwrap().mode() & 0o777,
+            0o555
+        );
+
+        // Restore writable perms before tempdir cleanup.
+        for dir in [
+            source.join("ro"),
+            source.join("ro/a"),
+            source.join("ro/a/b"),
+            central.join("src/ro"),
+            central.join("src/ro/a"),
+            central.join("src/ro/a/b"),
+        ] {
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    // 3. Read-only `0o555` strict ancestor `/anc` ABOVE prefix `/anc/sub` must be
+    //    widened during restore and restored back to `0o555` via pinned FD.
+    {
+        let base = tempfile::tempdir().unwrap();
+        let central = base.path().join("central");
+        let source = base.path().join("source");
+        fs::create_dir_all(central.join("anc")).unwrap();
+        fs::set_permissions(central.join("anc"), fs::Permissions::from_mode(0o555)).unwrap();
+
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("file.txt"), b"under-ro-ancestor").unwrap();
+
+        let store = mem_store();
+        let prefix = p("/anc/sub");
+        let outcome = restore_prefix(&store, &central, &source, &prefix).unwrap();
+        assert_eq!(outcome.generation, 1);
+        assert_eq!(
+            fs::read(central.join("anc/sub/file.txt")).unwrap(),
+            b"under-ro-ancestor"
+        );
+        assert_eq!(
+            fs::symlink_metadata(central.join("anc")).unwrap().mode() & 0o777,
+            0o555,
+            "strict ancestor above prefix must be restored to its original 0o555 mode"
+        );
+        let _ = fs::set_permissions(central.join("anc"), fs::Permissions::from_mode(0o755));
+    }
+}
+
+/// Round 32 Finding 5 (Medium, E2E):
+/// Restoring 110 sibling directories (`d000`..`d109`, each containing
+/// `file.txt`) exercises BOTH `DirSyncBatch`'s 16-FD cap AND `RestoreContext`'s
+/// pre-staging `release_fd()` cap simultaneously, completing cleanly with all
+/// 110 files restored and indexed and zero leaked file descriptors.
+#[test]
+fn restore_many_sibling_dirs_succeeds_with_bounded_fds() {
+    use arborsync_core::CheckoutId;
+    use arborsync_core::restore::{plan_prefix, restore_prefix};
+
+    fn count_open_fds() -> Option<usize> {
+        for dir in ["/dev/fd", "/proc/self/fd"] {
+            if let Ok(entries) = fs::read_dir(dir) {
+                return Some(entries.count());
+            }
+        }
+        None
+    }
+
+    let base = tempfile::tempdir().unwrap();
+    let central = base.path().join("central");
+    let source = base.path().join("source");
+    fs::create_dir_all(&central).unwrap();
+    fs::create_dir_all(&source).unwrap();
+
+    const COUNT: usize = 110;
+    for i in 0..COUNT {
+        let dir = source.join(format!("d{i:03}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("file.txt"), format!("payload-{i:03}")).unwrap();
+    }
+
+    let store = mem_store();
+    let prefix = p("/src");
+    let fds_before = count_open_fds();
+
+    let outcome = restore_prefix(&store, &central, &source, &prefix).unwrap();
+    assert!(!outcome.already_matched);
+    assert_eq!(outcome.generation, 1);
+
+    let fds_after = count_open_fds();
+    if let (Some(before), Some(after)) = (fds_before, fds_after) {
+        assert!(
+            after <= before + 16,
+            "open FD count must remain bounded after restoring {COUNT} sibling dirs (before={before}, after={after})"
+        );
+    }
+
+    let ck = CheckoutId::master();
+    for i in 0..COUNT {
+        let rel = format!("/src/d{i:03}/file.txt");
+        let want = format!("payload-{i:03}");
+        assert_eq!(
+            fs::read(central.join(format!("src/d{i:03}/file.txt"))).unwrap(),
+            want.as_bytes()
+        );
+        let meta = store
+            .get_meta(&ck, &p(&rel))
+            .unwrap()
+            .expect("restored file must be indexed");
+        assert_eq!(meta.content_hash(), hash_bytes(want.as_bytes()));
+    }
+    assert_eq!(plan_prefix(&central, &source, &prefix).unwrap(), Vec::new());
+}
+
+/// Round 32 Finding 6 (Structural, E2E):
+/// Durable outbound `Delete` and `Rename` transfers settled through
+/// `with_durable_settlement` properly requeue on scoped pre-commit errors (e.g.
+/// `InvalidRename` while checkout root is detached), retire cleanly once the
+/// root is restored (emitting fallback deletes/announces), and ignore duplicate
+/// `TransferResult` deliveries without double-settling.
+#[test]
+fn settling_durable_transfer_rejects_duplicate_and_scoped_error_requeues() {
+    use arborsync_core::hash::SubtreeRoot;
+
+    // 1. Durable Rename + InvalidRename: detached checkout root triggers scoped
+    //    error requeue; restoring root replays op_id; InvalidRename retires
+    //    cleanly and a duplicate InvalidRename is a safe no-op.
+    {
+        let s = SyncSandbox::new();
+        let store = mem_store();
+        let local = s.add_checkout("dev-alice", "src");
+        let mut a = s.open_slave_with_store(
+            "dev-alice",
+            &[("src", "/src", &local)],
+            store.clone(),
+            MemoryContent::new(),
+        );
+        let ck = arborsync_core::CheckoutId::new("src");
+        let _ = a.subscribe();
+        let _ = a.send(ProtocolMessage::SubscribeAck {
+            checkouts: Vec::new(),
+        });
+        let _ = a.finish_crawl().unwrap();
+
+        let _ = a.seed_remote_file("src", "/src/a", b"rename-body");
+        fs::rename(local.join("a"), local.join("b")).unwrap();
+        let ren_msgs = a
+            .note_local(
+                "src",
+                LocalEvent::Renamed {
+                    from: p("/src/a"),
+                    to: p("/src/b"),
+                },
+            )
+            .unwrap();
+        let (tid1, op_id) = ren_msgs
+            .iter()
+            .find_map(|m| match m {
+                ProtocolMessage::Rename {
+                    transfer_id,
+                    op_id: Some(op_id),
+                    from,
+                    to,
+                    ..
+                } if from == &p("/src/a") && to == &p("/src/b") => Some((*transfer_id, *op_id)),
+                _ => None,
+            })
+            .expect("expected durable Rename(/src/a -> /src/b)");
+
+        // Detach checkout root so InvalidRename's pre-commit `probe_presence` fails
+        // inside `with_durable_settlement` and requeues the op.
+        let saved = local.parent().unwrap().join("src_saved_inv_ren");
+        fs::rename(&local, &saved).unwrap();
+        fs::create_dir_all(&local).unwrap();
+
+        let inv_err = a.handle(ProtocolMessage::transfer_failed(
+            tid1,
+            "src",
+            p("/src/a"),
+            TransferFailure::InvalidRename,
+        ));
+        assert!(
+            inv_err.is_err(),
+            "InvalidRename must fail and requeue when checkout root is detached, got {inv_err:?}"
+        );
+        assert_eq!(
+            store.list_pending_outbound(&ck).unwrap().len(),
+            1,
+            "PendingRename must remain in PENDING_OUTBOUND after scoped settlement error"
+        );
+
+        // Restore checkout root and trigger RootAck -> exact same `op_id` replays.
+        fs::remove_dir_all(&local).unwrap();
+        fs::rename(&saved, &local).unwrap();
+        let replayed =
+            a.send_and_drain(root_ack("src", "/src", false, SubtreeRoot::from_bytes([0x77; 32])));
+        let tid2 = replayed
+            .iter()
+            .find_map(|m| match m {
+                ProtocolMessage::Rename {
+                    transfer_id,
+                    op_id: Some(id),
+                    from,
+                    to,
+                    ..
+                } if *id == op_id && from == &p("/src/a") && to == &p("/src/b") => {
+                    Some(*transfer_id)
+                }
+                _ => None,
+            })
+            .expect("expected Rename with original op_id to replay after requeue");
+
+        // Now deliver InvalidRename on live checkout -> retires Rename and falls back
+        // to Delete(/src/a) + FileAnnounce(/src/b) (after draining the hash job for /src/b).
+        let fallback_msgs = a.send_and_drain(ProtocolMessage::transfer_failed(
+            tid2,
+            "src",
+            p("/src/a"),
+            TransferFailure::InvalidRename,
+        ));
+        assert!(
+            fallback_msgs.iter().any(|m| matches!(
+                m,
+                ProtocolMessage::Delete { path, .. } if path == &p("/src/a")
+            )),
+            "InvalidRename retirement should emit fallback Delete(/src/a), got {fallback_msgs:?}"
+        );
+        assert!(
+            fallback_msgs.iter().any(|m| matches!(
+                m,
+                ProtocolMessage::FileAnnounce { path, .. } if path == &p("/src/b")
+            )),
+            "InvalidRename retirement should emit fallback FileAnnounce(/src/b), got {fallback_msgs:?}"
+        );
+
+        // Delivering a duplicate InvalidRename for the same transfer_id must be a no-op.
+        let dup_msgs = a.send(ProtocolMessage::transfer_failed(
+            tid2,
+            "src",
+            p("/src/a"),
+            TransferFailure::InvalidRename,
+        ));
+        assert!(
+            dup_msgs.is_empty(),
+            "duplicate TransferResult for settled Rename must be ignored, got {dup_msgs:?}"
+        );
+    }
+
+    // 2. Durable Delete acceptance settles cleanly and ignores duplicate Accepted.
+    {
+        let s = SyncSandbox::new();
+        let store = mem_store();
+        let local = s.add_checkout("dev-alice", "src");
+        let mut a = s.open_slave_with_store(
+            "dev-alice",
+            &[("src", "/src", &local)],
+            store.clone(),
+            MemoryContent::new(),
+        );
+        let ck = arborsync_core::CheckoutId::new("src");
+        let _ = a.subscribe();
+        let _ = a.send(ProtocolMessage::SubscribeAck {
+            checkouts: Vec::new(),
+        });
+        let _ = a.finish_crawl().unwrap();
+
+        let _ = a.seed_remote_file("src", "/src/d", b"delete-me");
+        fs::remove_file(local.join("d")).unwrap();
+        let del_msgs = a.note_local("src", LocalEvent::Removed(p("/src/d"))).unwrap();
+        let tid = del_msgs
+            .iter()
+            .find_map(|m| match m {
+                ProtocolMessage::Delete {
+                    transfer_id,
+                    op_id: Some(_),
+                    path,
+                    ..
+                } if path == &p("/src/d") => Some(*transfer_id),
+                _ => None,
+            })
+            .expect("expected durable Delete(/src/d)");
+
+        let _ = a.send(ProtocolMessage::TransferResult(TransferResult {
+            id: tid,
+            checkout_id: "src".into(),
+            path: p("/src/d"),
+            outcome: TransferOutcome::Accepted(None),
+        }));
+        assert!(
+            store.list_pending_outbound(&ck).unwrap().is_empty(),
+            "accepted Delete must be removed from PENDING_OUTBOUND"
+        );
+
+        let dup = a.send(ProtocolMessage::TransferResult(TransferResult {
+            id: tid,
+            checkout_id: "src".into(),
+            path: p("/src/d"),
+            outcome: TransferOutcome::Accepted(None),
+        }));
+        assert!(
+            dup.is_empty(),
+            "duplicate Accepted for settled Delete must be ignored, got {dup:?}"
+        );
+    }
+}
+

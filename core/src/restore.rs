@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
-use std::os::unix::fs::PermissionsExt;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
@@ -11,8 +11,7 @@ use crate::index::{self, LastSynced, LeafChange};
 use crate::merkle::file_node;
 use crate::meta::{self, FileMetadata};
 use crate::path::{
-    CanonicalPath, PathError, canonical_to_host, confine_host, local_paths_overlap,
-    resolve_existing_ancestor, strip_central,
+    CanonicalPath, PathError, canonical_to_host, local_paths_overlap, resolve_existing_ancestor,
 };
 use crate::recovery::{EpochId, MasterRecoveryMark, SealedEpoch, unix_now};
 use crate::storage::{CheckoutId, RedbStorage, RedbStoreError};
@@ -77,6 +76,15 @@ pub enum RestoreError {
     },
 }
 
+impl From<meta::RootedFsError> for RestoreError {
+    fn from(err: meta::RootedFsError) -> Self {
+        match err {
+            meta::RootedFsError::Io { path, source } => io_at(&path, source),
+            meta::RootedFsError::Path(err) => Self::Path(err),
+        }
+    }
+}
+
 fn io_at(path: &Path, source: io::Error) -> RestoreError {
     RestoreError::Io {
         path: path.to_path_buf(),
@@ -84,13 +92,22 @@ fn io_at(path: &Path, source: io::Error) -> RestoreError {
     }
 }
 
+/// Maximum number of pre-staged [`apply::VerifiedContent`] entries allowed to
+/// keep their open file descriptor pinned simultaneously during a restore.
+/// Entries beyond this cap call [`apply::VerifiedContent::release_fd`] so
+/// large restores stay strictly bounded under tight FD limits while still
+/// re-verifying `(dev, ino)` and BLAKE3 via `openat` before publishing.
+const MAX_PINNED_PRESTAGE_FDS: usize = 16;
+
 /// Compare `source` with the central tree under `prefix`. `source` is that prefix.
 pub fn plan_prefix(
     central_root: &Path,
     source: &Path,
     prefix: &CanonicalPath,
 ) -> Result<Vec<RestoreChange>, RestoreError> {
-    Ok(RestoreContext::collect(central_root, source, prefix)?.diff())
+    Ok(RestoreContext::collect(central_root, source, prefix)?
+        .plan()
+        .changes)
 }
 
 /// What `restore` would change that a slave holding `source` would otherwise pull.
@@ -99,26 +116,7 @@ pub fn pretend_lines(
     source: &Path,
     prefix: &CanonicalPath,
 ) -> Result<Vec<String>, RestoreError> {
-    let ctx = RestoreContext::collect(central_root, source, prefix)?;
-    let paths: BTreeSet<&CanonicalPath> = ctx
-        .source_manifest
-        .keys()
-        .chain(ctx.central_manifest.keys())
-        .collect();
-    Ok(paths
-        .into_iter()
-        .filter_map(|path| {
-            match (ctx.source_manifest.get(path), ctx.central_manifest.get(path)) {
-                (None, Some(_)) => Some(format!("delete {}", path.as_str())),
-                (Some(src), Some(live))
-                    if !(src.is_dir() && live.is_dir()) && file_node(src) != file_node(live) =>
-                {
-                    Some(format!("replace {}", path.as_str()))
-                }
-                _ => None,
-            }
-        })
-        .collect())
+    Ok(RestoreContext::collect(central_root, source, prefix)?.pretend_lines())
 }
 
 fn require_source_dir(source: &Path) -> Result<(), RestoreError> {
@@ -271,11 +269,111 @@ impl CompleteManifest {
     }
 }
 
+/// Typed restore execution plan derived solely from verified complete
+/// manifests of `source` and `central`.
+///
+/// Separates existing central directories that genuinely require temporary
+/// owner-write widening (`existing_dirs_to_widen`) from newly materialized
+/// subtrees beneath scheduled replacements (e.g. replacing a central regular
+/// file `/src/a` with a source directory `/src/a/b/leaf.txt`), preventing false
+/// `NotADirectory` obstructions during widening.
+struct RestorePlan {
+    changes: Vec<RestoreChange>,
+    deletes: Vec<CanonicalPath>,
+    writes: Vec<CanonicalPath>,
+    existing_dirs_to_widen: Vec<CanonicalPath>,
+    copied: u64,
+    replaced: u64,
+    deleted: u64,
+}
+
+impl RestorePlan {
+    fn build(
+        prefix: &CanonicalPath,
+        source_manifest: &CompleteManifest,
+        central_manifest: &CompleteManifest,
+    ) -> Self {
+        let mut changes: Vec<RestoreChange> = source_manifest
+            .iter()
+            .filter_map(|(path, meta)| match central_manifest.get(path) {
+                None => Some(RestoreChange {
+                    path: path.clone(),
+                    action: RestoreAction::Copy,
+                }),
+                Some(live) if live != meta => Some(RestoreChange {
+                    path: path.clone(),
+                    action: RestoreAction::Replace,
+                }),
+                Some(_) => None,
+            })
+            .chain(
+                central_manifest
+                    .keys()
+                    .filter(|path| !source_manifest.contains_key(path))
+                    .map(|path| RestoreChange {
+                        path: path.clone(),
+                        action: RestoreAction::Delete,
+                    }),
+            )
+            .collect();
+        changes.sort_by(|left, right| left.path.cmp(&right.path));
+
+        let mut copied = 0u64;
+        let mut replaced = 0u64;
+        let mut deleted = 0u64;
+        let mut deletes = Vec::new();
+        let mut writes = Vec::new();
+        for change in &changes {
+            match change.action {
+                RestoreAction::Copy => {
+                    copied += 1;
+                    writes.push(change.path.clone());
+                }
+                RestoreAction::Replace => {
+                    replaced += 1;
+                    writes.push(change.path.clone());
+                }
+                RestoreAction::Delete => {
+                    deleted += 1;
+                    deletes.push(change.path.clone());
+                }
+            }
+        }
+        deletes.sort_by(|a, b| b.depth().cmp(&a.depth()).then_with(|| a.cmp(b)));
+        writes.sort_by(|a, b| a.depth().cmp(&b.depth()).then_with(|| a.cmp(b)));
+
+        let mut existing_dirs_to_widen: Vec<CanonicalPath> = central_manifest
+            .iter()
+            .filter_map(|(path, meta)| match meta {
+                FileMetadata::Dir(dir_meta)
+                    if prefix.covers(path) && (dir_meta.mode() & 0o700) != 0o700 =>
+                {
+                    Some(path.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        existing_dirs_to_widen.sort_by(|a, b| a.depth().cmp(&b.depth()).then_with(|| a.cmp(b)));
+
+        Self {
+            changes,
+            deletes,
+            writes,
+            existing_dirs_to_widen,
+            copied,
+            replaced,
+            deleted,
+        }
+    }
+}
+
 /// Anchored restore session context holding pinned [`meta::RootHandle`]s for
 /// `source` and `central_root` (when `central_root` already exists) along with
 /// their complete manifests collected strictly through those handles.
 struct RestoreContext {
-    _source_handle: meta::RootHandle,
+    central_root: PathBuf,
+    prefix: CanonicalPath,
+    source_handle: meta::RootHandle,
     central_handle: Option<meta::RootHandle>,
     source_manifest: CompleteManifest,
     central_manifest: CompleteManifest,
@@ -305,40 +403,178 @@ impl RestoreContext {
         };
 
         Ok(Self {
-            _source_handle: source_handle,
+            central_root: central_root.to_path_buf(),
+            prefix: prefix.clone(),
+            source_handle,
             central_handle,
             source_manifest,
             central_manifest,
         })
     }
 
-    fn diff(&self) -> Vec<RestoreChange> {
-        let mut changes: Vec<RestoreChange> = self
+    fn plan(&self) -> RestorePlan {
+        RestorePlan::build(&self.prefix, &self.source_manifest, &self.central_manifest)
+    }
+
+    fn pretend_lines(&self) -> Vec<String> {
+        let paths: BTreeSet<&CanonicalPath> = self
             .source_manifest
-            .iter()
-            .filter_map(|(path, meta)| match self.central_manifest.get(path) {
-                None => Some(RestoreChange {
-                    path: path.clone(),
-                    action: RestoreAction::Copy,
-                }),
-                Some(live) if live != meta => Some(RestoreChange {
-                    path: path.clone(),
-                    action: RestoreAction::Replace,
-                }),
-                Some(_) => None,
-            })
-            .chain(
-                self.central_manifest
-                    .keys()
-                    .filter(|path| !self.source_manifest.contains_key(path))
-                    .map(|path| RestoreChange {
-                        path: path.clone(),
-                        action: RestoreAction::Delete,
-                    }),
-            )
+            .keys()
+            .chain(self.central_manifest.keys())
             .collect();
-        changes.sort_by(|left, right| left.path.cmp(&right.path));
-        changes
+        paths
+            .into_iter()
+            .filter_map(|path| {
+                match (
+                    self.source_manifest.get(path),
+                    self.central_manifest.get(path),
+                ) {
+                    (None, Some(_)) => Some(format!("delete {}", path.as_str())),
+                    (Some(src), Some(live))
+                        if !(src.is_dir() && live.is_dir())
+                            && file_node(src) != file_node(live) =>
+                    {
+                        Some(format!("replace {}", path.as_str()))
+                    }
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    fn execute(self, store: &RedbStorage) -> Result<RestoreOutcome, RestoreError> {
+        let plan = self.plan();
+        let walk_node = index::manifest_dir_node(&self.prefix, self.source_manifest.entries());
+        let mark = store.recovery_mark(&self.prefix)?;
+        let indexed_node = store.get_dir_node(&CheckoutId::master(), &self.prefix)?;
+
+        if let Some(MasterRecoveryMark::Sealed(sealed)) = &mark {
+            if sealed.sealed_root == Some(walk_node.into())
+                && plan.changes.is_empty()
+                && indexed_node == Some(walk_node)
+            {
+                return Ok(RestoreOutcome {
+                    prefix: self.prefix,
+                    generation: sealed.seq,
+                    copied: plan.copied,
+                    replaced: plan.replaced,
+                    deleted: plan.deleted,
+                    already_matched: true,
+                });
+            }
+        }
+
+        let central_handle = match self.central_handle {
+            Some(handle) => {
+                handle
+                    .verify_live_root()
+                    .map_err(|err| io_at(handle.display_root(), err))?;
+                handle
+            }
+            None => {
+                fs::create_dir_all(&self.central_root)
+                    .map_err(|err| io_at(&self.central_root, err))?;
+                apply::prepare_root_with_store(&self.central_root, apply::RootRole::Master, store)?;
+                meta::RootHandle::open(&self.central_root)
+                    .map_err(|err| io_at(&self.central_root, err))?
+            }
+        };
+
+        // Pre-materialize and verify ALL required source content into
+        // destination `.arborsync-tmp` via the pinned `source_handle` BEFORE
+        // allocating `Replacing` or running any destructive central deletes.
+        let source_fs = meta::RootedFs::from_handle(&self.source_handle, &self.prefix);
+        source_fs.ensure_live_root()?;
+        let mut pre_staged: BTreeMap<CanonicalPath, apply::VerifiedContent> = BTreeMap::new();
+        let has_content_writes = plan.writes.iter().any(|path| {
+            self.source_manifest
+                .get(path)
+                .is_some_and(|meta| !meta.is_dir())
+        });
+        if has_content_writes {
+            let (tmp_dir_fd, tmp_dir_dev, tmp_dir_ino, tmp_dir_display) =
+                apply::open_shared_tmp_dir(&central_handle)?;
+            for path in &plan.writes {
+                let meta = self
+                    .source_manifest
+                    .get(path)
+                    .expect("write change exists in source manifest");
+                if meta.is_dir() {
+                    continue;
+                }
+                let source_target = source_fs.target(path)?;
+                let mut verified = apply::VerifiedContent::stage_from_rooted_source(
+                    &source_target,
+                    &tmp_dir_fd,
+                    tmp_dir_dev,
+                    tmp_dir_ino,
+                    &tmp_dir_display,
+                    meta,
+                )?;
+                if pre_staged.len() >= MAX_PINNED_PRESTAGE_FDS {
+                    verified.release_fd();
+                }
+                pre_staged.insert(path.clone(), verified);
+            }
+        }
+
+        let (generation, epoch_id) = match mark {
+            Some(MasterRecoveryMark::Replacing { seq, epoch_id }) => (seq, epoch_id),
+            _ => {
+                let epoch_id = EpochId::random();
+                let allocated = store.allocate_recovery_mark(&self.prefix, |seq| {
+                    MasterRecoveryMark::Replacing { seq, epoch_id }
+                })?;
+                (allocated.seq(), epoch_id)
+            }
+        };
+
+        let committed = apply_disk(
+            &central_handle,
+            &self.prefix,
+            &plan,
+            &self.source_manifest,
+            &mut pre_staged,
+        )?;
+        let central_fs = meta::RootedFs::at_handle(&central_handle);
+        commit_manifest(store, central_fs, &self.prefix, &committed)?;
+        let sealed_root = index::subtree_root_opt(store, &CheckoutId::master(), &self.prefix)?;
+        let sealed = SealedEpoch {
+            seq: generation,
+            epoch_id,
+            sealed_root,
+            sealed_at_unix: unix_now(),
+        };
+        store.seal_recovery_epoch(&self.prefix, &sealed, None)?;
+        Ok(RestoreOutcome {
+            prefix: self.prefix,
+            generation,
+            copied: plan.copied,
+            replaced: plan.replaced,
+            deleted: plan.deleted,
+            already_matched: false,
+        })
+    }
+}
+
+/// Test-only handle exposing the collect -> execute boundary of
+/// [`RestoreContext`] so integration tests can deterministically exercise
+/// post-collect source tampering or root swaps.
+#[cfg(any(test, feature = "test-support"))]
+pub struct RestoreSession(RestoreContext);
+
+#[cfg(any(test, feature = "test-support"))]
+impl RestoreSession {
+    pub fn collect(
+        central_root: &Path,
+        source: &Path,
+        prefix: &CanonicalPath,
+    ) -> Result<Self, RestoreError> {
+        Ok(Self(RestoreContext::collect(central_root, source, prefix)?))
+    }
+
+    pub fn execute(self, store: &RedbStorage) -> Result<RestoreOutcome, RestoreError> {
+        self.0.execute(store)
     }
 }
 
@@ -361,136 +597,94 @@ pub fn restore_prefix(
         });
     }
 
-    let ctx = RestoreContext::collect(central_root, source, prefix)?;
-    let changes = ctx.diff();
-    let manifest = &ctx.source_manifest;
-    let count = |action| changes.iter().filter(|c| c.action == action).count() as u64;
-    let (copied, replaced, deleted) = (
-        count(RestoreAction::Copy),
-        count(RestoreAction::Replace),
-        count(RestoreAction::Delete),
-    );
-    let walk_node = index::manifest_dir_node(prefix, manifest.entries());
-    let mark = store.recovery_mark(prefix)?;
-    let indexed_node = store.get_dir_node(&CheckoutId::master(), prefix)?;
-
-    if let Some(MasterRecoveryMark::Sealed(sealed)) = &mark {
-        if sealed.sealed_root == Some(walk_node.into())
-            && changes.is_empty()
-            && indexed_node == Some(walk_node)
-        {
-            return Ok(RestoreOutcome {
-                prefix: prefix.clone(),
-                generation: sealed.seq,
-                copied,
-                replaced,
-                deleted,
-                already_matched: true,
-            });
-        }
-    }
-
-    let (generation, epoch_id) = match mark {
-        Some(MasterRecoveryMark::Replacing { seq, epoch_id }) => (seq, epoch_id),
-        _ => {
-            let epoch_id = EpochId::random();
-            let allocated = store
-                .allocate_recovery_mark(prefix, |seq| MasterRecoveryMark::Replacing {
-                    seq,
-                    epoch_id,
-                })?;
-            (allocated.seq(), epoch_id)
-        }
-    };
-    let committed = apply_disk(
-        central_root,
-        ctx.central_handle.as_ref(),
-        source,
-        prefix,
-        &changes,
-        manifest,
-    )?;
-    commit_manifest(store, central_root, prefix, &committed)?;
-    let sealed_root = index::subtree_root_opt(store, &CheckoutId::master(), prefix)?;
-    let sealed = SealedEpoch {
-        seq: generation,
-        epoch_id,
-        sealed_root,
-        sealed_at_unix: unix_now(),
-    };
-    store.seal_recovery_epoch(prefix, &sealed, None)?;
-    Ok(RestoreOutcome {
-        prefix: prefix.clone(),
-        generation,
-        copied,
-        replaced,
-        deleted,
-        already_matched: false,
-    })
+    RestoreContext::collect(central_root, source, prefix)?.execute(store)
 }
 
-struct WidenGuard(Vec<(PathBuf, u32)>);
+struct WidenGuard(Vec<(OwnedFd, u32)>);
+
+impl WidenGuard {
+    fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    fn disarm(&mut self) {
+        self.0.clear();
+    }
+
+    fn widen_dir(
+        &mut self,
+        central_handle: &meta::RootHandle,
+        dir: &CanonicalPath,
+    ) -> Result<(), RestoreError> {
+        if let Some((fd, orig_mode)) = apply::widen_dir_in_root(central_handle, dir)? {
+            self.0.push((fd, orig_mode));
+        }
+        Ok(())
+    }
+}
 
 impl Drop for WidenGuard {
     fn drop(&mut self) {
-        for (path, orig_mode) in self.0.drain(..).rev() {
-            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(orig_mode));
+        for (fd, orig_mode) in self.0.drain(..).rev() {
+            let _ = apply::fchmod_fd_or_proc(fd.as_raw_fd(), orig_mode);
         }
     }
 }
 
-fn widen_readonly_dirs(
-    central_handle: Option<&meta::RootHandle>,
+fn widen_prefix_ancestors(
+    central_handle: &meta::RootHandle,
     prefix: &CanonicalPath,
-    changes: &[RestoreChange],
-    manifest: &CompleteManifest,
 ) -> Result<WidenGuard, RestoreError> {
-    let Some(central_handle) = central_handle else {
-        return Ok(WidenGuard(Vec::new()));
-    };
     let central_fs = meta::RootedFs::at_handle(central_handle);
-    let mut dirs = BTreeSet::from([prefix.clone()]);
-    for path in changes.iter().map(|c| &c.path).chain(manifest.keys()) {
-        if manifest.get(path).is_none_or(FileMetadata::is_dir) {
-            dirs.insert(path.clone());
-        }
-        dirs.extend(path.ancestors().filter(|anc| prefix.covers(anc)));
-    }
-    let mut ordered: Vec<CanonicalPath> = dirs.into_iter().collect();
-    ordered.sort_by(|a, b| a.depth().cmp(&b.depth()).then_with(|| a.cmp(b)));
-
-    let mut guard = WidenGuard(Vec::new());
-    for dir in ordered {
-        let host = central_fs.display_path(&dir)?;
-        match central_fs.inspect_target(&dir) {
-            Ok(meta::TargetState::Present(st)) if st.is_dir() => {
-                let mode = st.mode() & 0o7777;
-                if (mode & 0o700) != 0o700 {
-                    fs::set_permissions(&host, fs::Permissions::from_mode(mode | 0o700))
-                        .map_err(|err| io_at(&host, err))?;
-                    guard.0.push((host, mode));
+    let mut ancestors: Vec<CanonicalPath> = prefix.ancestors().collect();
+    ancestors.reverse();
+    let mut guard = WidenGuard::new();
+    for anc in ancestors {
+        let host = central_fs.display_path(&anc)?;
+        match central_fs.inspect_target(&anc)? {
+            meta::TargetState::Present(st) if st.is_dir() => {
+                if (st.mode() & 0o700) != 0o700 {
+                    guard.widen_dir(central_handle, &anc)?;
                 }
             }
-            Ok(meta::TargetState::Present(_) | meta::TargetState::Missing) => {}
-            Ok(meta::TargetState::Obstructed(anc)) => {
-                let anc_host = central_fs.display_path(&anc)?;
+            meta::TargetState::Missing => break,
+            meta::TargetState::Present(_) => {
                 return Err(io_at(
-                    &anc_host,
+                    &host,
                     io::Error::new(
                         io::ErrorKind::NotADirectory,
-                        format!("restore path obstructed at {}", anc.as_str()),
+                        format!("restore ancestor obstructed at {}", anc.as_str()),
                     ),
                 ));
             }
-            Ok(meta::TargetState::Unreadable) => {
+            meta::TargetState::Obstructed(obs) => {
+                let obs_host = central_fs.display_path(&obs)?;
+                return Err(io_at(
+                    &obs_host,
+                    io::Error::new(
+                        io::ErrorKind::NotADirectory,
+                        format!("restore ancestor obstructed at {}", obs.as_str()),
+                    ),
+                ));
+            }
+            meta::TargetState::Unreadable => {
                 return Err(io_at(
                     &host,
                     io::Error::new(io::ErrorKind::PermissionDenied, "permission denied"),
                 ));
             }
-            Err(meta::RootedFsError::Io { path, source }) => return Err(io_at(&path, source)),
-            Err(meta::RootedFsError::Path(err)) => return Err(RestoreError::from(err)),
         }
+    }
+    Ok(guard)
+}
+
+fn widen_readonly_dirs(
+    central_handle: &meta::RootHandle,
+    existing_dirs: &[CanonicalPath],
+) -> Result<WidenGuard, RestoreError> {
+    let mut guard = WidenGuard::new();
+    for dir in existing_dirs {
+        guard.widen_dir(central_handle, dir)?;
     }
     Ok(guard)
 }
@@ -517,31 +711,20 @@ fn commit_disposable_reclaim(
 }
 
 fn apply_disk(
-    central_root: &Path,
-    central_handle: Option<&meta::RootHandle>,
-    source: &Path,
+    central_handle: &meta::RootHandle,
     prefix: &CanonicalPath,
-    changes: &[RestoreChange],
+    plan: &RestorePlan,
     manifest: &CompleteManifest,
+    pre_staged: &mut BTreeMap<CanonicalPath, apply::VerifiedContent>,
 ) -> Result<BTreeMap<CanonicalPath, FileMetadata>, RestoreError> {
-    let mut widen_guard = widen_readonly_dirs(central_handle, prefix, changes, manifest)?;
-    let pinned_central = match central_handle {
-        Some(handle) => handle.clone(),
-        None => {
-            fs::create_dir_all(central_root).map_err(|err| io_at(central_root, err))?;
-            meta::RootHandle::open(central_root).map_err(|err| io_at(central_root, err))?
-        }
-    };
-    let central_fs = meta::RootedFs::at_handle(&pinned_central);
+    let ancestor_widen_guard = widen_prefix_ancestors(central_handle, prefix)?;
+    let mut subtree_widen_guard =
+        widen_readonly_dirs(central_handle, &plan.existing_dirs_to_widen)?;
+    let central_fs = meta::RootedFs::at_handle(central_handle);
+    let central_root = central_fs.root();
     let mut dirty_dirs = apply::DirSyncBatch::default();
 
-    let mut deletes: Vec<&CanonicalPath> = changes
-        .iter()
-        .filter(|c| c.action == RestoreAction::Delete)
-        .map(|c| &c.path)
-        .collect();
-    deletes.sort_by_key(|p| std::cmp::Reverse(p.depth()));
-    for path in deletes {
+    for path in &plan.deletes {
         let target = central_fs.target(path)?;
         if let apply::TxOutcome::Ready(validated) = apply::PreparedMutation::execute(
             &target,
@@ -553,15 +736,10 @@ fn apply_disk(
         }
     }
 
-    let mut writes: Vec<&CanonicalPath> = changes
-        .iter()
-        .filter(|c| c.action != RestoreAction::Delete)
-        .map(|c| &c.path)
-        .collect();
-    writes.sort_by_key(|p| p.depth());
-    for path in writes {
+    for path in &plan.writes {
         let meta = manifest.get(path).expect("write change exists in manifest");
-        install(central_fs, source, prefix, path, meta, &mut dirty_dirs)?;
+        let verified = pre_staged.remove(path);
+        install(central_fs, path, meta, verified, &mut dirty_dirs)?;
     }
     dirty_dirs.sync_all()?;
 
@@ -571,8 +749,7 @@ fn apply_disk(
         if let Some(dir_meta) = meta.as_dir() {
             dirs.push((path, meta, dir_meta));
         } else {
-            let host = confine_host(central_root, path)?;
-            let live = meta::refresh_disk_meta(&host, meta).map_err(|err| io_at(&host, err))?;
+            let live = central_fs.refresh_disk_meta(path, meta)?;
             committed.insert(path.clone(), live);
         }
     }
@@ -587,26 +764,24 @@ fn apply_disk(
         )? {
             commit_disposable_reclaim(validated, central_root, path)?;
         }
-        let host = confine_host(central_root, path)?;
-        let live = meta::refresh_disk_meta(&host, meta).map_err(|err| io_at(&host, err))?;
+        let live = central_fs.refresh_disk_meta(path, meta)?;
         committed.insert(path.clone(), live);
     }
-    widen_guard.0.clear();
+    subtree_widen_guard.disarm();
     dirty_dirs.sync_all()?;
+    drop(ancestor_widen_guard);
     Ok(committed)
 }
 
 fn install(
     central_fs: meta::RootedFs<'_>,
-    source: &Path,
-    prefix: &CanonicalPath,
     path: &CanonicalPath,
     meta: &FileMetadata,
+    verified: Option<apply::VerifiedContent>,
     dirty_dirs: &mut apply::DirSyncBatch,
 ) -> Result<(), RestoreError> {
     let central_root = central_fs.root();
     let target = central_fs.target(path)?;
-    let src_host = canonical_to_host(source, &strip_central(prefix, path)?);
     match *meta {
         FileMetadata::Dir(dir) => {
             let writable = dir.with_mode((dir.mode() & 0o7777) | 0o700);
@@ -620,10 +795,11 @@ fn install(
             }
         }
         FileMetadata::File(file_meta) => {
+            let verified = verified.expect("regular file write must be pre-staged");
             if let apply::TxOutcome::Ready(validated) = apply::PreparedMutation::execute(
                 &target,
                 apply::Mutation::ForceInstall(apply::PreparedEntry::File(
-                    apply::FileSource::HostFile(&src_host),
+                    apply::FileSource::Verified(verified),
                     file_meta,
                 )),
                 apply::DisplacedDisposition::DisposableTrash,
@@ -633,11 +809,11 @@ fn install(
             }
         }
         FileMetadata::Symlink(sym_meta) => {
-            let link_target = fs::read_link(&src_host).map_err(|err| io_at(&src_host, err))?;
+            let verified = verified.expect("symlink write must be pre-staged");
             if let apply::TxOutcome::Ready(validated) = apply::PreparedMutation::execute(
                 &target,
                 apply::Mutation::ForceInstall(apply::PreparedEntry::Symlink(
-                    apply::SymlinkSource::Target(link_target.as_os_str()),
+                    apply::SymlinkSource::Verified(verified),
                     sym_meta,
                 )),
                 apply::DisplacedDisposition::DisposableTrash,
@@ -652,7 +828,7 @@ fn install(
 
 fn commit_manifest(
     store: &RedbStorage,
-    central_root: &Path,
+    central_fs: meta::RootedFs<'_>,
     prefix: &CanonicalPath,
     manifest: &BTreeMap<CanonicalPath, FileMetadata>,
 ) -> Result<(), RestoreError> {
@@ -666,16 +842,31 @@ fn commit_manifest(
         if store.get_meta(&ck, &dir)?.is_some() {
             continue;
         }
-        let host = confine_host(central_root, &dir)?;
-        let Some(found) = meta::collect_dir_metadata(&host).map_err(|err| io_at(&host, err))?
-        else {
-            return Err(io_at(
-                &host,
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "restore ancestor directory is missing or not a directory",
-                ),
-            ));
+        let host = central_fs.display_path(&dir)?;
+        let found = match central_fs.inspect_target(&dir)? {
+            meta::TargetState::Present(st) if st.is_dir() => {
+                meta::DirMetadata::new(st.mtime_ns(), st.mode())
+            }
+            meta::TargetState::Present(_)
+            | meta::TargetState::Missing
+            | meta::TargetState::Obstructed(_) => {
+                return Err(io_at(
+                    &host,
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "restore ancestor directory is missing or not a directory",
+                    ),
+                ));
+            }
+            meta::TargetState::Unreadable => {
+                return Err(io_at(
+                    &host,
+                    io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "restore ancestor directory is unreadable",
+                    ),
+                ));
+            }
         };
         rows.push((dir, Some(found.into_file_metadata())));
     }
@@ -1129,7 +1320,9 @@ mod tests {
         manifest.insert(prefix("/src/unchanged.txt"), unchanged.clone());
         manifest.insert(prefix("/src/changed.txt"), new_changed.clone());
 
-        commit_manifest(&store, tmp.path(), &prefix("/src"), &manifest).unwrap();
+        let tmp_handle = meta::RootHandle::open(tmp.path()).unwrap();
+        let tmp_fs = meta::RootedFs::at_handle(&tmp_handle);
+        commit_manifest(&store, tmp_fs, &prefix("/src"), &manifest).unwrap();
 
         assert_eq!(
             store.get_last_synced(&ck, &prefix("/src/unchanged.txt")).unwrap(),
@@ -1162,7 +1355,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        commit_manifest(&store, tmp.path(), &prefix("/src"), &manifest).unwrap();
+        commit_manifest(&store, tmp_fs, &prefix("/src"), &manifest).unwrap();
         assert_eq!(
             store.get_dir_node(&ck, &prefix("/src")).unwrap(),
             Some(index::manifest_dir_node(&prefix("/src"), &manifest))
@@ -1211,22 +1404,43 @@ mod tests {
 
         let central_handle = meta::RootHandle::open(&central).unwrap();
         let central_fs = meta::RootedFs::at_handle(&central_handle);
+        let source_handle = meta::RootHandle::open(&source).unwrap();
+        let src_prefix = prefix("/src");
+        let source_fs = meta::RootedFs::from_handle(&source_handle, &src_prefix);
+        let (tmp_dir_fd, tmp_dir_dev, tmp_dir_ino, tmp_dir_display) =
+            apply::open_shared_tmp_dir(&central_handle).unwrap();
+        let replace_verified = apply::VerifiedContent::stage_from_rooted_source(
+            &source_fs.target(&prefix("/src/replace.txt")).unwrap(),
+            &tmp_dir_fd,
+            tmp_dir_dev,
+            tmp_dir_ino,
+            &tmp_dir_display,
+            &replace_meta,
+        )
+        .unwrap();
+        let fifo_verified = apply::VerifiedContent::stage_from_rooted_source(
+            &source_fs.target(&prefix("/src/was_fifo.txt")).unwrap(),
+            &tmp_dir_fd,
+            tmp_dir_dev,
+            tmp_dir_ino,
+            &tmp_dir_display,
+            &fifo_meta,
+        )
+        .unwrap();
         let mut dirty_dirs = apply::DirSyncBatch::default();
         install(
             central_fs,
-            &source,
-            &prefix("/src"),
             &prefix("/src/replace.txt"),
             &replace_meta,
+            Some(replace_verified),
             &mut dirty_dirs,
         )
         .unwrap();
         install(
             central_fs,
-            &source,
-            &prefix("/src"),
             &prefix("/src/was_fifo.txt"),
             &fifo_meta,
+            Some(fifo_verified),
             &mut dirty_dirs,
         )
         .unwrap();
@@ -1367,15 +1581,17 @@ mod tests {
         let ck = CheckoutId::master();
 
         // Missing ancestor `/a` for prefix `/a/b` must error instead of fabricating Dir(0, 0o40755).
+        let central_handle = meta::RootHandle::open(&central).unwrap();
+        let central_fs = meta::RootedFs::at_handle(&central_handle);
         let manifest = BTreeMap::new();
-        let missing_err = commit_manifest(&store, &central, &prefix("/a/b"), &manifest)
+        let missing_err = commit_manifest(&store, central_fs, &prefix("/a/b"), &manifest)
             .expect_err("missing ancestor must fail rather than fabricate directory metadata");
         assert!(matches!(missing_err, RestoreError::Io { .. }));
         assert_eq!(store.get_meta(&ck, &prefix("/a")).unwrap(), None);
 
         // Regular file occupying ancestor `/a` must also error rather than fabricate a directory.
         fs::write(central.join("a"), b"not-a-dir").unwrap();
-        let file_err = commit_manifest(&store, &central, &prefix("/a/b"), &manifest)
+        let file_err = commit_manifest(&store, central_fs, &prefix("/a/b"), &manifest)
             .expect_err("regular file ancestor must fail rather than fabricate directory metadata");
         assert!(matches!(file_err, RestoreError::Io { .. }));
         assert_eq!(store.get_meta(&ck, &prefix("/a")).unwrap(), None);

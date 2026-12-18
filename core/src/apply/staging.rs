@@ -1,7 +1,6 @@
 use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileExt;
 use std::os::unix::io::{AsRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
@@ -16,8 +15,8 @@ use crate::protocol::{BulkEncoding, BulkHeader, TransferId};
 
 use super::filesystem::{
     apply_mode_and_mtime_fd, chmod_child_nofollow, hash_open_file_counted, open_new_at_nofollow,
-    open_new_at_nofollow_rdwr, open_nofollow_nonblock, open_tmp_dir_fd, remove_child_tree_at,
-    set_symlink_mtime_at, unique_tmp_name,
+    open_new_at_nofollow_rdwr, open_tmp_dir_fd, remove_child_tree_at, set_symlink_mtime_at,
+    unique_tmp_name,
 };
 use super::{ApplyError, FileSource, SymlinkSource, at, verify_live_root};
 
@@ -750,7 +749,6 @@ impl VerifiedContent {
     /// descriptor-anchored [`RootedTempFile`] and stat identity. Installation
     /// will re-open via `openat(tmp_dir_fd, name)`, verify `(dev, ino)` + stat
     /// continuity, and re-verify BLAKE3.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn release_fd(&mut self) {
         if let VerifiedBacking::File(vtf) = &mut self.backing {
             vtf.file = None;
@@ -759,7 +757,6 @@ impl VerifiedContent {
 
     /// Stage and hash a regular file or symlink directly from a confined
     /// [`meta::RootedTarget`] into a shared destination temp directory.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn stage_from_rooted_source(
         source_target: &meta::RootedTarget,
         dest_tmp_dir: &Arc<OwnedFd>,
@@ -1201,19 +1198,6 @@ pub(super) fn stage_prepared(
                         }
                     }
                 }
-                FileSource::HostFile(src_host) => {
-                    let mut src = open_nofollow_nonblock(src_host).map_err(at(src_host))?;
-                    let name_str = unique_tmp_name("");
-                    let c_name = meta::c_string_from_bytes(name_str.as_bytes())
-                        .map_err(|_| ApplyError::EscapesRoot)?;
-                    let display = tmp_dir_display.join(&name_str);
-                    let mut file = open_new_at_nofollow(tmp_dir_fd.as_raw_fd(), &c_name, &display)?;
-                    let staged = StagedEntry::new(tmp_dir_fd, c_name, display.clone());
-                    io::copy(&mut src, &mut file).map_err(at(&display))?;
-                    file.sync_all().map_err(at(&display))?;
-                    apply_mode_and_mtime_fd(file.as_raw_fd(), &display, &file_meta)?;
-                    Ok(staged)
-                }
             }
         }
         StageableEntry::Symlink(source, meta) => {
@@ -1229,7 +1213,6 @@ pub(super) fn stage_prepared(
                     verify_size_and_hash(verified.len, verified.hash, size, content_hash)?;
                     verified.into_bytes()?
                 }
-                SymlinkSource::Target(link_target) => link_target.as_bytes().to_vec(),
             };
             let name_str = unique_tmp_name("sym-");
             let c_name =
@@ -1277,6 +1260,7 @@ pub(super) fn stage_prepared(
 #[cfg(test)]
 mod tests {
     use std::fs::{self, OpenOptions};
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{MetadataExt, symlink};
 
     use super::*;

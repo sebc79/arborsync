@@ -6,7 +6,6 @@ mod sidecar;
 mod staging;
 mod transaction;
 
-use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -28,8 +27,9 @@ pub(crate) use displacement::write_test_displaced_record_v2;
 
 pub use filesystem::remove_trash;
 pub(crate) use filesystem::{
-    DirSyncBatch, StableStatObservation, StatSnapshot, observe_path_once_stable_with_stat,
-    open_nofollow_nonblock, rename_in_root, walk_raw_dir_tree,
+    DirSyncBatch, StableStatObservation, StatSnapshot, fchmod_fd_or_proc,
+    observe_path_once_stable_with_stat, open_nofollow_nonblock, rename_in_root, walk_raw_dir_tree,
+    widen_dir_in_root,
 };
 #[cfg(test)]
 pub(crate) use filesystem::file_time;
@@ -46,9 +46,7 @@ pub(crate) use sidecar::write_sidecar_hashed;
 pub use staging::{
     ApplyBulkJob, ApplyBulkOutcome, ApplyBulkPlan, BulkJobId, BulkStage, VerifiedContent,
 };
-pub(crate) use staging::{ActiveJobGuard, MAX_INLINE_SYMLINK, PendingGen};
-#[allow(unused_imports)]
-pub(crate) use staging::open_shared_tmp_dir;
+pub(crate) use staging::{ActiveJobGuard, MAX_INLINE_SYMLINK, PendingGen, open_shared_tmp_dir};
 #[cfg(test)]
 pub(crate) use staging::ApplyBulkOutcomeKind;
 
@@ -166,13 +164,11 @@ pub(crate) enum LiveSource<'a> {
 pub(crate) enum FileSource<'a> {
     Bytes(&'a [u8]),
     Verified(VerifiedContent),
-    HostFile(&'a Path),
 }
 
 pub(crate) enum SymlinkSource<'a> {
     Bytes(&'a [u8]),
     Verified(VerifiedContent),
-    Target(&'a OsStr),
 }
 
 /// Prepared target entry for a filesystem mutation.
