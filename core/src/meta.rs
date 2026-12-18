@@ -1,5 +1,7 @@
+use std::ffi::{CStr, CString};
 use std::fs;
 use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -9,7 +11,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::hash::ContentHash;
-use crate::path::{CanonicalPath, PathError, canonical_to_host, join_central, strip_central};
+use crate::path::{
+    CanonicalPath, PathError, canonical_to_host, is_reserved_root_entry, join_central,
+    strip_central,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -545,10 +550,87 @@ pub enum RootedFsError {
     },
 }
 
-/// Rooted, confinement-checked filesystem observation handle that accepts only
-/// [`CanonicalPath`] and validates every parent component via
-/// `symlink_metadata`, preventing `ELOOP` / `ENOTDIR` from intermediate
-/// symlinks or non-directory parents.
+/// Owned rooted filesystem target that crosses asynchronous worker
+/// boundaries without carrying a raw unconfined host path.
+///
+/// Every filesystem operation on a [`RootedTarget`] resolves `relative`
+/// component-by-component beneath `root` via `openat(..., O_NOFOLLOW | O_DIRECTORY)`,
+/// preventing intermediate symlink swaps from escaping `root`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RootedTarget {
+    root: PathBuf,
+    relative: CanonicalPath,
+}
+
+impl RootedTarget {
+    pub fn new(root: PathBuf, relative: CanonicalPath) -> Self {
+        Self { root, relative }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn relative(&self) -> &CanonicalPath {
+        &self.relative
+    }
+
+    pub fn display_path(&self) -> PathBuf {
+        canonical_to_host(&self.root, &self.relative)
+    }
+
+    /// Collect this rooted target along with a [`HashSnapshot`] of the exact
+    /// inode and kernel metadata read, resolving every ancestor component
+    /// beneath `root` with `openat(..., O_NOFOLLOW | O_DIRECTORY)` so
+    /// intermediate symlink swaps can never escape `root`.
+    pub fn collect_for_hash(
+        &self,
+    ) -> Result<(Collected, Option<HashSnapshot>), (io::Error, Option<HashSnapshot>)> {
+        match open_parent_confined(&self.root, &self.relative) {
+            Ok(ConfinedParentOutcome::Missing | ConfinedParentOutcome::Obstructed(_)) => {
+                Ok((Collected::Absent, None))
+            }
+            Ok(ConfinedParentOutcome::Unreadable) => {
+                log::warn!(
+                    "skipping {}: permission denied",
+                    self.display_path().display()
+                );
+                Ok((Collected::Skipped, None))
+            }
+            Ok(ConfinedParentOutcome::Root) => collect_for_hash_host(&self.root),
+            Ok(ConfinedParentOutcome::Entry { parent_fd, leaf }) => {
+                let display_path = self.display_path();
+                collect_entry_at(parent_fd.as_raw_fd(), &leaf, &display_path)
+            }
+            Err(err) => Err((err, None)),
+        }
+    }
+
+    /// Lightweight `fstatat`-based observation for recovery survey delta
+    /// tracking, confined beneath `root`.
+    pub(crate) fn stat_for_recovery(&self) -> Result<Option<FileMetadata>, io::Error> {
+        match open_parent_confined(&self.root, &self.relative)? {
+            ConfinedParentOutcome::Missing | ConfinedParentOutcome::Obstructed(_) => Ok(None),
+            ConfinedParentOutcome::Unreadable => {
+                log::warn!(
+                    "skipping {}: permission denied",
+                    self.display_path().display()
+                );
+                Ok(None)
+            }
+            ConfinedParentOutcome::Root => stat_for_recovery_host(&self.root),
+            ConfinedParentOutcome::Entry { parent_fd, leaf } => {
+                let display_path = self.display_path();
+                stat_for_recovery_at(parent_fd.as_raw_fd(), &leaf, &display_path)
+            }
+        }
+    }
+}
+
+/// Rooted, kernel-enforced descriptor-relative filesystem observation handle
+/// that accepts only [`CanonicalPath`] and walks every parent component via
+/// `openat(..., O_RDONLY | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC)`, eliminating
+/// intermediate symlink escapes, `ELOOP`/`ENOTDIR`, and host-path TOCTOU.
 #[derive(Clone, Copy, Debug)]
 pub struct RootedFs<'a> {
     root: &'a Path,
@@ -581,6 +663,14 @@ impl<'a> RootedFs<'a> {
             strip_central(prefix, path)?;
         }
         Ok(())
+    }
+
+    pub fn target(&self, path: &CanonicalPath) -> Result<RootedTarget, PathError> {
+        let relative = match self.central_prefix {
+            Some(prefix) => strip_central(prefix, path)?,
+            None => path.clone(),
+        };
+        Ok(RootedTarget::new(self.root.to_path_buf(), relative))
     }
 
     fn resolve(&self, path: &CanonicalPath) -> Result<(CanonicalPath, PathBuf), RootedFsError> {
@@ -673,6 +763,83 @@ impl<'a> RootedFs<'a> {
             .map(|(inspected, _)| inspected)
     }
 
+    /// Confined directory listing using `openat(..., O_NOFOLLOW | O_DIRECTORY)`
+    /// + `fdopendir` + `readdir`.
+    ///
+    /// Returns `Ok(None)` when a descendant directory is missing, obstructed by
+    /// a symlink or non-directory, or unreadable (`PermissionDenied`, logged).
+    /// Root-level errors (e.g. `ENOENT` / `ENOTDIR` / `EACCES` opening `self.root`
+    /// itself) are propagated as `Err(RootedFsError::Io { .. })`.
+    pub fn read_dir_names(
+        &self,
+        dir: &CanonicalPath,
+        skip_reserved_at_root: bool,
+    ) -> Result<Option<Vec<String>>, RootedFsError> {
+        let (relative, host) = self.resolve(dir)?;
+        let dir_fd = match open_dir_confined(self.root, &relative).map_err(|source| {
+            RootedFsError::Io {
+                path: host.clone(),
+                source,
+            }
+        })? {
+            ConfinedDirOutcome::Dir(fd) => fd,
+            ConfinedDirOutcome::Missing | ConfinedDirOutcome::Obstructed(_) => return Ok(None),
+            ConfinedDirOutcome::Unreadable => {
+                log::warn!("skipping {}: permission denied", host.display());
+                return Ok(None);
+            }
+        };
+        let skip_reserved = skip_reserved_at_root && relative.is_root();
+        read_dir_names_owned_fd(dir_fd, &host, skip_reserved)
+            .map(Some)
+            .map_err(|source| RootedFsError::Io { path: host, source })
+    }
+
+    /// Confined `collect_for_rescan_status` reusing `previous`'s hash when
+    /// kind, size, and mtime match, and otherwise collecting directly through
+    /// the confined [`RootedTarget`].
+    pub(crate) fn collect_for_rescan_status(
+        &self,
+        path: &CanonicalPath,
+        previous: Option<&FileMetadata>,
+    ) -> Result<Collected, RootedFsError> {
+        match self.inspect_for_hash_cached(path, previous)? {
+            Inspected::Ready(meta) => Ok(Collected::Present(meta)),
+            Inspected::Absent | Inspected::Obstructed(_) => Ok(Collected::Absent),
+            Inspected::Skipped => Ok(Collected::Skipped),
+            Inspected::NeedHash(target) => target
+                .collect_for_hash()
+                .map(|(collected, _)| collected)
+                .map_err(|(source, _)| RootedFsError::Io {
+                    path: target.display_path(),
+                    source,
+                }),
+        }
+    }
+
+    /// Confined readability probe for a regular file target. Returns `Ok(false)`
+    /// iff opening the entry with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` fails
+    /// with `PermissionDenied`.
+    pub(crate) fn check_regular_readable(&self, path: &CanonicalPath) -> Result<bool, RootedFsError> {
+        let (relative, host) = self.resolve(path)?;
+        match open_parent_confined(self.root, &relative)
+            .map_err(|source| RootedFsError::Io { path: host.clone(), source })?
+        {
+            ConfinedParentOutcome::Unreadable => Ok(false),
+            ConfinedParentOutcome::Missing | ConfinedParentOutcome::Obstructed(_) => Ok(true),
+            ConfinedParentOutcome::Root => match open_regular_nofollow(self.root) {
+                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => Ok(false),
+                _ => Ok(true),
+            },
+            ConfinedParentOutcome::Entry { parent_fd, leaf } => {
+                match open_regular_at_nofollow(parent_fd.as_raw_fd(), &leaf) {
+                    Err(err) if err.kind() == io::ErrorKind::PermissionDenied => Ok(false),
+                    _ => Ok(true),
+                }
+            }
+        }
+    }
+
     pub(crate) fn verify_snapshot(
         &self,
         path: &CanonicalPath,
@@ -683,18 +850,7 @@ impl<'a> RootedFs<'a> {
             return Ok(false);
         }
         let (relative, host) = self.resolve(path)?;
-        let md = match inspect_target_confined(self.root, &relative).map_err(|source| {
-            RootedFsError::Io {
-                path: host.clone(),
-                source,
-            }
-        })? {
-            TargetState::Present(md) => md,
-            TargetState::Missing | TargetState::Obstructed(_) | TargetState::Unreadable => {
-                return Ok(false);
-            }
-        };
-        snap.verify_fresh_metadata(&host, &md, expected)
+        verify_snapshot_confined(self.root, &relative, &host, snap, expected)
             .map_err(|source| RootedFsError::Io { path: host, source })
     }
 }
@@ -705,14 +861,376 @@ pub(crate) fn is_absent_err(err: &io::Error) -> bool {
         || err.raw_os_error() == Some(libc::ENOTDIR)
 }
 
+/// Platform-normalized POSIX `stat` snapshot obtained from `fstatat`, `fstat`,
+/// or `fs::Metadata`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EntryStat {
+    dev: u64,
+    ino: u64,
+    mode: u32,
+    nlink: u64,
+    size: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+impl EntryStat {
+    #[allow(clippy::unnecessary_cast)]
+    fn from_libc(st: &libc::stat) -> Self {
+        Self {
+            dev: st.st_dev as u64,
+            ino: st.st_ino as u64,
+            mode: st.st_mode as u32,
+            nlink: st.st_nlink as u64,
+            size: u64::try_from(st.st_size).unwrap_or(0),
+            mtime: st.st_mtime as i64,
+            mtime_nsec: st.st_mtime_nsec as i64,
+            ctime: st.st_ctime as i64,
+            ctime_nsec: st.st_ctime_nsec as i64,
+        }
+    }
+
+    fn from_metadata(md: &fs::Metadata) -> Self {
+        Self {
+            dev: md.dev(),
+            ino: md.ino(),
+            mode: md.mode(),
+            nlink: md.nlink(),
+            size: md.len(),
+            mtime: md.mtime(),
+            mtime_nsec: md.mtime_nsec(),
+            ctime: md.ctime(),
+            ctime_nsec: md.ctime_nsec(),
+        }
+    }
+
+    #[allow(clippy::unnecessary_cast)]
+    pub const fn is_file(&self) -> bool {
+        (self.mode & (libc::S_IFMT as u32)) == (libc::S_IFREG as u32)
+    }
+
+    #[allow(clippy::unnecessary_cast)]
+    pub const fn is_dir(&self) -> bool {
+        (self.mode & (libc::S_IFMT as u32)) == (libc::S_IFDIR as u32)
+    }
+
+    #[allow(clippy::unnecessary_cast)]
+    pub const fn is_symlink(&self) -> bool {
+        (self.mode & (libc::S_IFMT as u32)) == (libc::S_IFLNK as u32)
+    }
+
+    pub const fn kind(&self) -> Option<EntryKind> {
+        if self.is_file() {
+            Some(EntryKind::File)
+        } else if self.is_dir() {
+            Some(EntryKind::Dir)
+        } else if self.is_symlink() {
+            Some(EntryKind::Symlink)
+        } else {
+            None
+        }
+    }
+
+    pub const fn len(&self) -> u64 {
+        self.size
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.size == 0
+    }
+
+    pub const fn dev(&self) -> u64 {
+        self.dev
+    }
+
+    pub const fn ino(&self) -> u64 {
+        self.ino
+    }
+
+    pub const fn mode(&self) -> u32 {
+        self.mode
+    }
+
+    pub const fn nlink(&self) -> u64 {
+        self.nlink
+    }
+
+    pub fn mtime_ns(&self) -> i64 {
+        mtime_ns_from_parts(self.mtime, self.mtime_nsec)
+    }
+
+    pub const fn ctime(&self) -> i64 {
+        self.ctime
+    }
+
+    pub const fn ctime_nsec(&self) -> i64 {
+        self.ctime_nsec
+    }
+}
+
+fn clear_errno() {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "openbsd",
+        target_os = "netbsd",
+    ))]
+    unsafe {
+        *libc::__error() = 0;
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    unsafe {
+        *libc::__errno_location() = 0;
+    }
+}
+
+struct DirStream(*mut libc::DIR);
+
+impl Drop for DirStream {
+    fn drop(&mut self) {
+        unsafe {
+            libc::closedir(self.0);
+        }
+    }
+}
+
+fn c_string_from_bytes(bytes: &[u8]) -> io::Result<CString> {
+    CString::new(bytes).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path component contains interior NUL byte",
+        )
+    })
+}
+
+fn open_root_dir(root: &Path) -> io::Result<OwnedFd> {
+    let c_root = c_string_from_bytes(root.as_os_str().as_bytes())?;
+    // Do NOT pass O_NOFOLLOW on `root` itself: configured roots may traverse
+    // host symlinks such as `/var` -> `/private/var` on macOS or a configured
+    // symlink root.
+    let fd = unsafe {
+        libc::open(
+            c_root.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn fstat_fd(fd: RawFd) -> io::Result<EntryStat> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(EntryStat::from_libc(&st))
+}
+
+fn fstatat_nofollow(parent_fd: RawFd, leaf: &CStr) -> io::Result<EntryStat> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe {
+        libc::fstatat(
+            parent_fd,
+            leaf.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(EntryStat::from_libc(&st))
+}
+
+fn readlinkat_confined(parent_fd: RawFd, leaf: &CStr, size_hint: u64) -> io::Result<Vec<u8>> {
+    let mut cap = usize::try_from(size_hint).unwrap_or(256).clamp(64, 4096) + 1;
+    loop {
+        let mut buf = vec![0u8; cap];
+        let n = unsafe {
+            libc::readlinkat(
+                parent_fd,
+                leaf.as_ptr(),
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+            )
+        };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let n = n as usize;
+        if n < buf.len() {
+            buf.truncate(n);
+            return Ok(buf);
+        }
+        cap = cap.checked_mul(2).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::OutOfMemory, "symlink target too large")
+        })?;
+    }
+}
+
+fn open_regular_at_nofollow(parent_fd: RawFd, leaf: &CStr) -> io::Result<(fs::File, EntryStat)> {
+    let fd = unsafe {
+        libc::openat(
+            parent_fd,
+            leaf.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let file = unsafe { fs::File::from_raw_fd(fd) };
+    let st = fstat_fd(file.as_raw_fd())?;
+    if !st.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok((file, st))
+}
+
+fn read_dir_names_owned_fd(
+    dir_fd: OwnedFd,
+    display_path: &Path,
+    skip_reserved: bool,
+) -> io::Result<Vec<String>> {
+    let raw_fd = dir_fd.into_raw_fd();
+    let dir_ptr = unsafe { libc::fdopendir(raw_fd) };
+    if dir_ptr.is_null() {
+        let err = io::Error::last_os_error();
+        unsafe {
+            libc::close(raw_fd);
+        }
+        return Err(err);
+    }
+    let stream = DirStream(dir_ptr);
+    let mut names = Vec::new();
+    loop {
+        clear_errno();
+        let entry = unsafe { libc::readdir(stream.0) };
+        if entry.is_null() {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error().unwrap_or(0) != 0 {
+                return Err(err);
+            }
+            break;
+        }
+        let c_name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+        if matches!(c_name.to_bytes(), b"." | b"..") {
+            continue;
+        }
+        let Ok(name) = c_name.to_str() else {
+            log::warn!("skipping non-UTF-8 name under {}", display_path.display());
+            continue;
+        };
+        if skip_reserved && is_reserved_root_entry(name) {
+            continue;
+        }
+        names.push(name.to_string());
+    }
+    Ok(names)
+}
+
+enum ConfinedDirOutcome {
+    Dir(OwnedFd),
+    Missing,
+    Obstructed(CanonicalPath),
+    Unreadable,
+}
+
+fn open_dir_confined(root: &Path, relative: &CanonicalPath) -> io::Result<ConfinedDirOutcome> {
+    let mut cur_fd = open_root_dir(root)?;
+    let rel = relative.as_str().trim_start_matches('/');
+    if rel.is_empty() {
+        return Ok(ConfinedDirOutcome::Dir(cur_fd));
+    }
+    let mut anc_rel = String::with_capacity(relative.as_str().len());
+    for part in rel.split('/').filter(|part| !part.is_empty()) {
+        anc_rel.push('/');
+        anc_rel.push_str(part);
+        let c_comp = c_string_from_bytes(part.as_bytes())?;
+        let next_fd = unsafe {
+            libc::openat(
+                cur_fd.as_raw_fd(),
+                c_comp.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if next_fd >= 0 {
+            cur_fd = unsafe { OwnedFd::from_raw_fd(next_fd) };
+            continue;
+        }
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::ENOENT) => return Ok(ConfinedDirOutcome::Missing),
+            Some(libc::ELOOP | libc::ENOTDIR | libc::EMLINK) => {
+                let obstructed = CanonicalPath::parse(&anc_rel)
+                    .expect("prefix of valid CanonicalPath is canonical");
+                return Ok(ConfinedDirOutcome::Obstructed(obstructed));
+            }
+            Some(libc::EACCES | libc::EPERM) => {
+                if let Ok(st) = fstatat_nofollow(cur_fd.as_raw_fd(), &c_comp) {
+                    if !st.is_dir() {
+                        let obstructed = CanonicalPath::parse(&anc_rel)
+                            .expect("prefix of valid CanonicalPath is canonical");
+                        return Ok(ConfinedDirOutcome::Obstructed(obstructed));
+                    }
+                }
+                return Ok(ConfinedDirOutcome::Unreadable);
+            }
+            _ => return Err(err),
+        }
+    }
+    Ok(ConfinedDirOutcome::Dir(cur_fd))
+}
+
+enum ConfinedParentOutcome {
+    Root,
+    Entry { parent_fd: OwnedFd, leaf: CString },
+    Missing,
+    Obstructed(CanonicalPath),
+    Unreadable,
+}
+
+fn open_parent_confined(root: &Path, relative: &CanonicalPath) -> io::Result<ConfinedParentOutcome> {
+    if relative.is_root() {
+        return Ok(ConfinedParentOutcome::Root);
+    }
+    let parent_rel = relative
+        .parent()
+        .expect("non-root CanonicalPath has a parent");
+    let leaf = c_string_from_bytes(relative.name().as_bytes())?;
+    match open_dir_confined(root, &parent_rel) {
+        Ok(ConfinedDirOutcome::Dir(parent_fd)) => {
+            Ok(ConfinedParentOutcome::Entry { parent_fd, leaf })
+        }
+        Ok(ConfinedDirOutcome::Missing) => Ok(ConfinedParentOutcome::Missing),
+        Ok(ConfinedDirOutcome::Obstructed(anc)) => Ok(ConfinedParentOutcome::Obstructed(anc)),
+        Ok(ConfinedDirOutcome::Unreadable) => Ok(ConfinedParentOutcome::Unreadable),
+        Err(err) if is_absent_err(&err) => Ok(ConfinedParentOutcome::Missing),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            Ok(ConfinedParentOutcome::Unreadable)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 /// Confined classification of a checkout-relative target path obtained by
-/// walking each parent component via `lstat` without following intermediate
-/// symlinks (eliminating `ELOOP` and `ENOTDIR`).
+/// walking each parent component via `openat(..., O_NOFOLLOW | O_DIRECTORY)`
+/// and `fstatat(..., AT_SYMLINK_NOFOLLOW)` (eliminating `ELOOP`, `ENOTDIR`,
+/// and host-path TOCTOU).
 #[derive(Debug)]
 pub enum TargetState {
     /// Every parent component is a real directory and the final component
-    /// exists with this `lstat` metadata.
-    Present(fs::Metadata),
+    /// exists with this `fstatat`/`lstat` snapshot.
+    Present(EntryStat),
     /// Either the final component or a parent directory does not exist,
     /// with no non-directory obstruction along the existing prefix.
     Missing,
@@ -725,71 +1243,36 @@ pub enum TargetState {
 }
 
 /// Inspect `relative` beneath `root` by walking each parent component via
-/// `symlink_metadata` without following intermediate symlinks (eliminating
-/// `ELOOP` and `ENOTDIR`).
-///
-/// If a strict ancestor component exists as a non-directory (regular file,
-/// symlink, self-referential symlink loop `d -> d`, FIFO, etc.), stops
-/// immediately and returns `Ok(TargetState::Obstructed(anc_rel))` where
-/// `anc_rel` is the root-relative canonical path of that obstructing
-/// ancestor. Only the final component may be a non-directory (including a
-/// dangling or self-referential symlink), which returns
-/// `Ok(TargetState::Present(md))`.
+/// `openat(..., O_RDONLY | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC)` and stating
+/// the final component via `fstatat(..., AT_SYMLINK_NOFOLLOW)`.
 fn inspect_target_confined(root: &Path, relative: &CanonicalPath) -> io::Result<TargetState> {
-    let rel = relative.as_str().trim_start_matches('/');
-    if rel.is_empty() {
-        return match fs::symlink_metadata(root) {
-            Ok(md) => Ok(TargetState::Present(md)),
+    match open_parent_confined(root, relative)? {
+        ConfinedParentOutcome::Missing => Ok(TargetState::Missing),
+        ConfinedParentOutcome::Obstructed(anc) => Ok(TargetState::Obstructed(anc)),
+        ConfinedParentOutcome::Unreadable => Ok(TargetState::Unreadable),
+        ConfinedParentOutcome::Root => match fs::symlink_metadata(root) {
+            Ok(md) => Ok(TargetState::Present(EntryStat::from_metadata(&md))),
             Err(err) if is_absent_err(&err) => Ok(TargetState::Missing),
             Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
                 Ok(TargetState::Unreadable)
             }
             Err(err) => Err(err),
-        };
-    }
-    let mut current = root.to_path_buf();
-    let mut anc_rel = String::with_capacity(relative.as_str().len());
-    let mut parts = rel.split('/').filter(|part| !part.is_empty()).peekable();
-    while let Some(part) = parts.next() {
-        current.push(part);
-        anc_rel.push('/');
-        anc_rel.push_str(part);
-        let is_last = parts.peek().is_none();
-        match fs::symlink_metadata(&current) {
-            Ok(md) => {
-                if is_last {
-                    return Ok(TargetState::Present(md));
+        },
+        ConfinedParentOutcome::Entry { parent_fd, leaf } => {
+            match fstatat_nofollow(parent_fd.as_raw_fd(), &leaf) {
+                Ok(st) => Ok(TargetState::Present(st)),
+                Err(err) if is_absent_err(&err) => Ok(TargetState::Missing),
+                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                    Ok(TargetState::Unreadable)
                 }
-                if !md.file_type().is_dir() {
-                    let obstructed = CanonicalPath::parse(&anc_rel)
-                        .expect("prefix of valid CanonicalPath is canonical");
-                    return Ok(TargetState::Obstructed(obstructed));
-                }
+                Err(err) => Err(err),
             }
-            Err(err) if is_absent_err(&err) => return Ok(TargetState::Missing),
-            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-                return Ok(TargetState::Unreadable);
-            }
-            Err(err) => return Err(err),
         }
-    }
-    match fs::symlink_metadata(root) {
-        Ok(md) => Ok(TargetState::Present(md)),
-        Err(err) if is_absent_err(&err) => Ok(TargetState::Missing),
-        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => Ok(TargetState::Unreadable),
-        Err(err) => Err(err),
     }
 }
 
 /// Probe whether `relative` exists beneath `root` by validating each parent
 /// component one step at a time via [`inspect_target_confined`].
-///
-/// If any parent component is absent or is not a directory (regular file,
-/// symlink, self-referential symlink loop `d -> d`, FIFO, etc.), stops
-/// traversal immediately and returns `PathPresence::Gone` so intermediate
-/// symlinks or non-directories never produce `ELOOP` or `ENOTDIR`. Only the
-/// final component may be a symlink (including a dangling or self-referential
-/// symlink), which returns `PathPresence::Here`.
 fn probe_presence_confined(root: &Path, relative: &CanonicalPath) -> io::Result<PathPresence> {
     match inspect_target_confined(root, relative)? {
         TargetState::Present(_) => Ok(PathPresence::Here),
@@ -801,52 +1284,36 @@ fn probe_presence_confined(root: &Path, relative: &CanonicalPath) -> io::Result<
 /// Return `true` iff every parent component of `relative` beneath `root` is a
 /// real directory and the final component itself is a real directory (via
 /// [`inspect_target_confined`], never following symlinks).
-///
-/// Any missing, permission-denied, or non-directory component (including
-/// regular files and self-referential symlink loops `d -> d`) returns
-/// `Ok(false)` without ever producing `ELOOP` or `ENOTDIR`.
 fn is_live_dir_confined(root: &Path, relative: &CanonicalPath) -> io::Result<bool> {
     match inspect_target_confined(root, relative)? {
-        TargetState::Present(md) => Ok(md.file_type().is_dir()),
+        TargetState::Present(st) => Ok(st.is_dir()),
         TargetState::Missing | TargetState::Obstructed(_) | TargetState::Unreadable => Ok(false),
     }
 }
 
-/// Fully observe `relative` beneath `root` after validating every parent
-/// component one step at a time via `symlink_metadata`.
-///
-/// If any parent component is absent or not a real directory (regular file,
-/// symlink, self-referential symlink loop `d -> d`, FIFO, etc.), stops
-/// traversal immediately and returns `Ok(Observation::Absent)` without ever
-/// producing `ELOOP` or `ENOTDIR`. If any parent component returns
-/// `PermissionDenied`, returns `Ok(Observation::Unreadable)`. Only when every
-/// parent is a real directory does this delegate to [`observe_path`].
+/// Fully observe `relative` beneath `root` using descriptor-relative confined
+/// traversal (`openat(..., O_NOFOLLOW | O_DIRECTORY)` + `fstatat`/`openat`/`readlinkat`).
 fn observe_confined(root: &Path, relative: &CanonicalPath) -> io::Result<Observation> {
-    let rel = relative.as_str().trim_start_matches('/');
-    if rel.is_empty() {
-        return observe_path(root);
-    }
-    let mut current = root.to_path_buf();
-    let mut parts = rel.split('/').filter(|part| !part.is_empty()).peekable();
-    while let Some(part) = parts.next() {
-        current.push(part);
-        if parts.peek().is_none() {
-            return observe_path(&current);
+    match open_parent_confined(root, relative)? {
+        ConfinedParentOutcome::Missing | ConfinedParentOutcome::Obstructed(_) => {
+            Ok(Observation::Absent)
         }
-        match fs::symlink_metadata(&current) {
-            Ok(md) => {
-                if !md.file_type().is_dir() {
-                    return Ok(Observation::Absent);
+        ConfinedParentOutcome::Unreadable => Ok(Observation::Unreadable),
+        ConfinedParentOutcome::Root => observe_path(root),
+        ConfinedParentOutcome::Entry { parent_fd, leaf } => {
+            let display_path = canonical_to_host(root, relative);
+            match collect_entry_at(parent_fd.as_raw_fd(), &leaf, &display_path)
+                .map_err(|(err, _)| err)?
+                .0
+            {
+                Collected::Present(meta) => {
+                    Ok(Observation::Present(VerifiedMetadata::from_disk(meta)))
                 }
+                Collected::Absent => Ok(Observation::Absent),
+                Collected::Skipped => Ok(Observation::Unreadable),
             }
-            Err(err) if is_absent_err(&err) => return Ok(Observation::Absent),
-            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-                return Ok(Observation::Unreadable);
-            }
-            Err(err) => return Err(err),
         }
     }
-    observe_path(root)
 }
 
 pub fn hash_bytes(bytes: &[u8]) -> ContentHash {
@@ -901,62 +1368,68 @@ pub struct HashSnapshot {
     stale: bool,
 }
 
-pub(crate) fn entry_kind(md: &fs::Metadata) -> Option<EntryKind> {
-    let ft = md.file_type();
-    if ft.is_file() {
-        Some(EntryKind::File)
-    } else if ft.is_dir() {
-        Some(EntryKind::Dir)
-    } else if ft.is_symlink() {
-        Some(EntryKind::Symlink)
-    } else {
-        None
-    }
+pub(crate) fn entry_kind(st: &EntryStat) -> Option<EntryKind> {
+    st.kind()
 }
 
-fn regular_stat_stable(before: &fs::Metadata, after: &fs::Metadata) -> bool {
+fn regular_stat_stable(before: &EntryStat, after: &EntryStat) -> bool {
     before.dev() == after.dev()
         && before.ino() == after.ino()
         && before.len() == after.len()
-        && mtime_ns(before) == mtime_ns(after)
+        && before.mtime_ns() == after.mtime_ns()
         && (before.mode() & PERM_BITS) == (after.mode() & PERM_BITS)
         && (before.ctime(), before.ctime_nsec()) == (after.ctime(), after.ctime_nsec())
 }
 
-fn symlink_stat_stable(before: &fs::Metadata, after: &fs::Metadata) -> bool {
-    after.file_type().is_symlink()
+fn symlink_stat_stable(before: &EntryStat, after: &EntryStat) -> bool {
+    after.is_symlink()
         && before.dev() == after.dev()
         && before.ino() == after.ino()
         && before.len() == after.len()
-        && mtime_ns(before) == mtime_ns(after)
+        && before.mtime_ns() == after.mtime_ns()
         && (before.ctime(), before.ctime_nsec()) == (after.ctime(), after.ctime_nsec())
 }
 
 impl HashSnapshot {
+    fn from_stat_with_racy(
+        st: &EntryStat,
+        kind: EntryKind,
+        ctime_racy: bool,
+        stale: bool,
+    ) -> Self {
+        let ctime = (st.ctime(), st.ctime_nsec());
+        Self {
+            dev: st.dev(),
+            ino: st.ino(),
+            kind,
+            size: st.len(),
+            mtime_ns: st.mtime_ns(),
+            mode: st.mode() & PERM_BITS,
+            ctime,
+            nlink: st.nlink(),
+            ctime_racy,
+            stale,
+        }
+    }
+
+    fn from_stat(st: &EntryStat, kind: EntryKind, stale: bool) -> Self {
+        let ctime_racy = is_ctime_racy(st.ctime(), st.ctime_nsec());
+        Self::from_stat_with_racy(st, kind, ctime_racy, stale)
+    }
+
+    #[cfg(test)]
     fn from_metadata_with_racy(
         md: &fs::Metadata,
         kind: EntryKind,
         ctime_racy: bool,
         stale: bool,
     ) -> Self {
-        let ctime = (md.ctime(), md.ctime_nsec());
-        Self {
-            dev: md.dev(),
-            ino: md.ino(),
-            kind,
-            size: md.len(),
-            mtime_ns: mtime_ns(md),
-            mode: md.mode() & PERM_BITS,
-            ctime,
-            nlink: md.nlink(),
-            ctime_racy,
-            stale,
-        }
+        Self::from_stat_with_racy(&EntryStat::from_metadata(md), kind, ctime_racy, stale)
     }
 
+    #[cfg(test)]
     fn from_metadata(md: &fs::Metadata, kind: EntryKind, stale: bool) -> Self {
-        let ctime_racy = is_ctime_racy(md.ctime(), md.ctime_nsec());
-        Self::from_metadata_with_racy(md, kind, ctime_racy, stale)
+        Self::from_stat(&EntryStat::from_metadata(md), kind, stale)
     }
 
     #[cfg(test)]
@@ -969,38 +1442,38 @@ impl HashSnapshot {
             return Ok(false);
         }
         let md = match fs::symlink_metadata(host) {
-            Ok(md) => md,
+            Ok(md) => EntryStat::from_metadata(&md),
             Err(err) if is_absent_err(&err) || err.kind() == io::ErrorKind::PermissionDenied => {
                 return Ok(false);
             }
             Err(err) => return Err(err),
         };
-        self.verify_fresh_metadata(host, &md, expected)
+        self.verify_fresh_stat(&md, expected, || collect_from_path_with_snapshot(host))
     }
 
-    fn verify_fresh_metadata(
+    fn verify_fresh_stat(
         &self,
-        host: &Path,
-        md: &fs::Metadata,
+        st: &EntryStat,
         expected: &FileMetadata,
+        recollect: impl FnOnce() -> io::Result<(Collected, Option<HashSnapshot>)>,
     ) -> io::Result<bool> {
-        if md.dev() != self.dev || md.ino() != self.ino || entry_kind(md) != Some(self.kind) {
+        if st.dev() != self.dev || st.ino() != self.ino || st.kind() != Some(self.kind) {
             return Ok(false);
         }
         match self.kind {
             EntryKind::Dir => {
-                Ok((md.mode() & PERM_BITS) == self.mode && mtime_ns(md) == self.mtime_ns)
+                Ok((st.mode() & PERM_BITS) == self.mode && st.mtime_ns() == self.mtime_ns)
             }
             EntryKind::Symlink => {
-                if md.len() != self.size || mtime_ns(md) != self.mtime_ns {
+                if st.len() != self.size || st.mtime_ns() != self.mtime_ns {
                     return Ok(false);
                 }
-                if (md.ctime(), md.ctime_nsec()) != self.ctime
-                    || md.nlink() != self.nlink
+                if (st.ctime(), st.ctime_nsec()) != self.ctime
+                    || st.nlink() != self.nlink
                     || self.ctime_racy
                 {
                     return Ok(matches!(
-                        collect_from_path_with_snapshot(host)?,
+                        recollect()?,
                         (Collected::Present(ref live), Some(ref snap))
                             if !snap.stale && live == expected
                     ));
@@ -1008,19 +1481,19 @@ impl HashSnapshot {
                 Ok(true)
             }
             EntryKind::File => {
-                if md.len() != self.size
-                    || mtime_ns(md) != self.mtime_ns
-                    || (md.mode() & PERM_BITS) != self.mode
+                if st.len() != self.size
+                    || st.mtime_ns() != self.mtime_ns
+                    || (st.mode() & PERM_BITS) != self.mode
                 {
                     return Ok(false);
                 }
-                if (md.ctime(), md.ctime_nsec()) != self.ctime || md.nlink() != self.nlink {
+                if (st.ctime(), st.ctime_nsec()) != self.ctime || st.nlink() != self.nlink {
                     return Ok(false);
                 }
                 if self.ctime_racy {
-                    if md.len() <= COARSE_CTIME_REVERIFY_MAX_LEN {
+                    if st.len() <= COARSE_CTIME_REVERIFY_MAX_LEN {
                         return Ok(matches!(
-                            collect_from_path_with_snapshot(host)?,
+                            recollect()?,
                             (Collected::Present(ref live), Some(ref snap))
                                 if !snap.stale && live == expected
                         ));
@@ -1034,25 +1507,66 @@ impl HashSnapshot {
         }
     }
 
-    pub(crate) fn still_same_unreadable_entry(&self, md: &fs::Metadata) -> bool {
+    pub(crate) fn still_same_unreadable_entry(&self, st: &EntryStat) -> bool {
         !self.stale
-            && md.dev() == self.dev
-            && md.ino() == self.ino
-            && entry_kind(md) == Some(self.kind)
-            && (md.mode() & PERM_BITS) == self.mode
-            && (md.ctime(), md.ctime_nsec()) == self.ctime
+            && st.dev() == self.dev
+            && st.ino() == self.ino
+            && st.kind() == Some(self.kind)
+            && (st.mode() & PERM_BITS) == self.mode
+            && (st.ctime(), st.ctime_nsec()) == self.ctime
     }
 
-    pub(crate) fn still_same_failing_entry(&self, md: &fs::Metadata) -> bool {
+    pub(crate) fn still_same_failing_entry(&self, st: &EntryStat) -> bool {
         !self.stale
-            && md.dev() == self.dev
-            && md.ino() == self.ino
-            && entry_kind(md) == Some(self.kind)
-            && md.len() == self.size
-            && mtime_ns(md) == self.mtime_ns
-            && (md.mode() & PERM_BITS) == self.mode
-            && (md.ctime(), md.ctime_nsec()) == self.ctime
-            && md.nlink() == self.nlink
+            && st.dev() == self.dev
+            && st.ino() == self.ino
+            && st.kind() == Some(self.kind)
+            && st.len() == self.size
+            && st.mtime_ns() == self.mtime_ns
+            && (st.mode() & PERM_BITS) == self.mode
+            && (st.ctime(), st.ctime_nsec()) == self.ctime
+            && st.nlink() == self.nlink
+    }
+}
+
+fn verify_snapshot_confined(
+    root: &Path,
+    relative: &CanonicalPath,
+    display_path: &Path,
+    snap: &HashSnapshot,
+    expected: &FileMetadata,
+) -> io::Result<bool> {
+    match open_parent_confined(root, relative)? {
+        ConfinedParentOutcome::Missing
+        | ConfinedParentOutcome::Obstructed(_)
+        | ConfinedParentOutcome::Unreadable => Ok(false),
+        ConfinedParentOutcome::Root => {
+            let st = match fs::symlink_metadata(root) {
+                Ok(md) => EntryStat::from_metadata(&md),
+                Err(err)
+                    if is_absent_err(&err) || err.kind() == io::ErrorKind::PermissionDenied =>
+                {
+                    return Ok(false);
+                }
+                Err(err) => return Err(err),
+            };
+            snap.verify_fresh_stat(&st, expected, || collect_from_path_with_snapshot(root))
+        }
+        ConfinedParentOutcome::Entry { parent_fd, leaf } => {
+            let st = match fstatat_nofollow(parent_fd.as_raw_fd(), &leaf) {
+                Ok(st) => st,
+                Err(err)
+                    if is_absent_err(&err) || err.kind() == io::ErrorKind::PermissionDenied =>
+                {
+                    return Ok(false);
+                }
+                Err(err) => return Err(err),
+            };
+            snap.verify_fresh_stat(&st, expected, || {
+                collect_entry_at(parent_fd.as_raw_fd(), &leaf, display_path)
+                    .map_err(|(err, _)| err)
+            })
+        }
     }
 }
 
@@ -1268,23 +1782,250 @@ pub fn collect_from_path_status(host: &Path) -> Result<Collected, io::Error> {
     Ok(collect_from_path_with_snapshot(host)?.0)
 }
 
-/// Collect `host` along with a [`HashSnapshot`] of the exact inode and kernel
-/// metadata read. Regular files and symlinks are checked for stat stability
-/// across the read and retried up to `MAX_COLLECT_RETRIES`; if still unstable
-/// on the final attempt, the returned snapshot is marked `stale: true` so
-/// commit-time verification rejects the torn read and schedules an off-actor
-/// retry.
-///
-/// Whenever `lstat` (or `fstat`) succeeded before a `PermissionDenied` skip or
-/// unexpected I/O error, the captured [`HashSnapshot`] is preserved on the
-/// returned `Skipped` / `Err` payload so commit-time freshness checks can
-/// detect whether the unreadable or failing entry subsequently changed.
-pub(crate) fn collect_for_hash(
+/// Collect `(parent_fd, leaf)` along with a [`HashSnapshot`] using only
+/// descriptor-relative syscalls (`fstatat`, `openat`, `readlinkat`, `fstat`).
+fn collect_entry_at(
+    parent_fd: RawFd,
+    leaf: &CStr,
+    display_path: &Path,
+) -> Result<(Collected, Option<HashSnapshot>), (io::Error, Option<HashSnapshot>)> {
+    for attempt in 0..=MAX_COLLECT_RETRIES {
+        let st = match fstatat_nofollow(parent_fd, leaf) {
+            Ok(st) => st,
+            Err(err) if is_absent_err(&err) => return Ok((Collected::Absent, None)),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                log::warn!("skipping {}: permission denied", display_path.display());
+                return Ok((Collected::Skipped, None));
+            }
+            Err(err) => return Err((err, None)),
+        };
+
+        if st.is_symlink() {
+            let before_racy = is_ctime_racy(st.ctime(), st.ctime_nsec());
+            let link_mtime_ns = st.mtime_ns();
+            match readlinkat_confined(parent_fd, leaf, st.len()) {
+                Ok(bytes) => {
+                    let meta = FileMetadata::symlink(
+                        bytes.len() as u64,
+                        link_mtime_ns,
+                        SYMLINK_MODE,
+                        hash_bytes(&bytes),
+                    );
+                    let st_after = match fstatat_nofollow(parent_fd, leaf) {
+                        Ok(after) => after,
+                        Err(err) if is_absent_err(&err) => return Ok((Collected::Absent, None)),
+                        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                            log::warn!("skipping {}: permission denied", display_path.display());
+                            return Ok((Collected::Skipped, None));
+                        }
+                        Err(err) => return Err((err, None)),
+                    };
+                    let after_racy =
+                        before_racy || is_ctime_racy(st_after.ctime(), st_after.ctime_nsec());
+                    if !symlink_stat_stable(&st, &st_after) {
+                        if attempt < MAX_COLLECT_RETRIES {
+                            continue;
+                        }
+                        return Ok((
+                            Collected::Present(meta),
+                            Some(HashSnapshot::from_stat_with_racy(
+                                &st_after,
+                                EntryKind::Symlink,
+                                after_racy,
+                                true,
+                            )),
+                        ));
+                    }
+                    return Ok((
+                        Collected::Present(meta),
+                        Some(HashSnapshot::from_stat_with_racy(
+                            &st_after,
+                            EntryKind::Symlink,
+                            after_racy,
+                            false,
+                        )),
+                    ));
+                }
+                Err(err) if is_absent_err(&err) => return Ok((Collected::Absent, None)),
+                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                    log::warn!("skipping {}: permission denied", display_path.display());
+                    return Ok((
+                        Collected::Skipped,
+                        Some(HashSnapshot::from_stat_with_racy(
+                            &st,
+                            EntryKind::Symlink,
+                            before_racy,
+                            false,
+                        )),
+                    ));
+                }
+                Err(err) if err.raw_os_error() == Some(libc::EINVAL) => {
+                    if attempt < MAX_COLLECT_RETRIES {
+                        continue;
+                    }
+                    log::warn!(
+                        "skipping {}: path type changed repeatedly during collect",
+                        display_path.display()
+                    );
+                    return Ok((Collected::Skipped, None));
+                }
+                Err(err) => {
+                    return Err((
+                        err,
+                        Some(HashSnapshot::from_stat_with_racy(
+                            &st,
+                            EntryKind::Symlink,
+                            before_racy,
+                            false,
+                        )),
+                    ));
+                }
+            }
+        }
+        if st.is_dir() {
+            return Ok((
+                Collected::Present(FileMetadata::directory(st.mtime_ns(), st.mode())),
+                Some(HashSnapshot::from_stat(&st, EntryKind::Dir, false)),
+            ));
+        }
+        if !st.is_file() {
+            log::warn!("skipping special file {}", display_path.display());
+            return Ok((Collected::Skipped, None));
+        }
+
+        let (mut file, fst_before) = match open_regular_at_nofollow(parent_fd, leaf) {
+            Ok(pair) => pair,
+            Err(err) if is_absent_err(&err) => return Ok((Collected::Absent, None)),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                log::warn!("skipping {}: permission denied", display_path.display());
+                return Ok((
+                    Collected::Skipped,
+                    Some(HashSnapshot::from_stat(&st, EntryKind::File, false)),
+                ));
+            }
+            Err(err)
+                if err.kind() == io::ErrorKind::InvalidInput
+                    || matches!(
+                        err.raw_os_error(),
+                        Some(libc::ELOOP | libc::ENXIO | libc::EOPNOTSUPP | libc::EMLINK)
+                    ) =>
+            {
+                if attempt < MAX_COLLECT_RETRIES {
+                    continue;
+                }
+                log::warn!(
+                    "skipping {}: path type changed repeatedly during collect",
+                    display_path.display()
+                );
+                return Ok((Collected::Skipped, None));
+            }
+            Err(err) => {
+                return Err((
+                    err,
+                    Some(HashSnapshot::from_stat(&st, EntryKind::File, false)),
+                ));
+            }
+        };
+        let before_racy = is_ctime_racy(fst_before.ctime(), fst_before.ctime_nsec());
+        let content_hash = match hash_open_file(&mut file) {
+            Ok(hash) => hash,
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                log::warn!("skipping {}: permission denied", display_path.display());
+                return Ok((
+                    Collected::Skipped,
+                    Some(HashSnapshot::from_stat_with_racy(
+                        &fst_before,
+                        EntryKind::File,
+                        before_racy,
+                        false,
+                    )),
+                ));
+            }
+            Err(err) => {
+                return Err((
+                    err,
+                    Some(HashSnapshot::from_stat_with_racy(
+                        &fst_before,
+                        EntryKind::File,
+                        before_racy,
+                        false,
+                    )),
+                ));
+            }
+        };
+        let fst_after = match fstat_fd(file.as_raw_fd()) {
+            Ok(after) => after,
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                log::warn!("skipping {}: permission denied", display_path.display());
+                return Ok((
+                    Collected::Skipped,
+                    Some(HashSnapshot::from_stat_with_racy(
+                        &fst_before,
+                        EntryKind::File,
+                        before_racy,
+                        false,
+                    )),
+                ));
+            }
+            Err(err) => {
+                return Err((
+                    err,
+                    Some(HashSnapshot::from_stat_with_racy(
+                        &fst_before,
+                        EntryKind::File,
+                        before_racy,
+                        false,
+                    )),
+                ));
+            }
+        };
+        let meta = FileMetadata::file(
+            fst_after.len(),
+            fst_after.mtime_ns(),
+            fst_after.mode(),
+            content_hash,
+        );
+        let after_racy = before_racy || is_ctime_racy(fst_after.ctime(), fst_after.ctime_nsec());
+        if !regular_stat_stable(&fst_before, &fst_after) {
+            if attempt < MAX_COLLECT_RETRIES {
+                continue;
+            }
+            return Ok((
+                Collected::Present(meta),
+                Some(HashSnapshot::from_stat_with_racy(
+                    &fst_after,
+                    EntryKind::File,
+                    after_racy,
+                    true,
+                )),
+            ));
+        }
+        return Ok((
+            Collected::Present(meta),
+            Some(HashSnapshot::from_stat_with_racy(
+                &fst_after,
+                EntryKind::File,
+                after_racy,
+                false,
+            )),
+        ));
+    }
+    log::warn!(
+        "skipping {}: exceeded retry bound during collect",
+        display_path.display()
+    );
+    Ok((Collected::Skipped, None))
+}
+
+/// Private host-path collector used only for standalone host paths (e.g., root
+/// inspection or public `collect_from_path*` APIs). Asynchronous hash workers
+/// must go through [`RootedTarget::collect_for_hash`].
+fn collect_for_hash_host(
     host: &Path,
 ) -> Result<(Collected, Option<HashSnapshot>), (io::Error, Option<HashSnapshot>)> {
     for attempt in 0..=MAX_COLLECT_RETRIES {
-        let md = match fs::symlink_metadata(host) {
-            Ok(md) => md,
+        let st = match fs::symlink_metadata(host) {
+            Ok(md) => EntryStat::from_metadata(&md),
             Err(err) if is_absent_err(&err) => return Ok((Collected::Absent, None)),
             Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
                 log::warn!("skipping {}: permission denied", host.display());
@@ -1292,11 +2033,10 @@ pub(crate) fn collect_for_hash(
             }
             Err(err) => return Err((err, None)),
         };
-        let ft = md.file_type();
 
-        if ft.is_symlink() {
-            let before_racy = is_ctime_racy(md.ctime(), md.ctime_nsec());
-            let link_mtime_ns = mtime_ns(&md);
+        if st.is_symlink() {
+            let before_racy = is_ctime_racy(st.ctime(), st.ctime_nsec());
+            let link_mtime_ns = st.mtime_ns();
             match fs::read_link(host) {
                 Ok(target) => {
                     let bytes = target.as_os_str().as_bytes();
@@ -1306,8 +2046,8 @@ pub(crate) fn collect_for_hash(
                         SYMLINK_MODE,
                         hash_bytes(bytes),
                     );
-                    let md_after = match fs::symlink_metadata(host) {
-                        Ok(after) => after,
+                    let st_after = match fs::symlink_metadata(host) {
+                        Ok(after) => EntryStat::from_metadata(&after),
                         Err(err) if is_absent_err(&err) => return Ok((Collected::Absent, None)),
                         Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
                             log::warn!("skipping {}: permission denied", host.display());
@@ -1316,15 +2056,15 @@ pub(crate) fn collect_for_hash(
                         Err(err) => return Err((err, None)),
                     };
                     let after_racy =
-                        before_racy || is_ctime_racy(md_after.ctime(), md_after.ctime_nsec());
-                    if !symlink_stat_stable(&md, &md_after) {
+                        before_racy || is_ctime_racy(st_after.ctime(), st_after.ctime_nsec());
+                    if !symlink_stat_stable(&st, &st_after) {
                         if attempt < MAX_COLLECT_RETRIES {
                             continue;
                         }
                         return Ok((
                             Collected::Present(meta),
-                            Some(HashSnapshot::from_metadata_with_racy(
-                                &md_after,
+                            Some(HashSnapshot::from_stat_with_racy(
+                                &st_after,
                                 EntryKind::Symlink,
                                 after_racy,
                                 true,
@@ -1333,8 +2073,8 @@ pub(crate) fn collect_for_hash(
                     }
                     return Ok((
                         Collected::Present(meta),
-                        Some(HashSnapshot::from_metadata_with_racy(
-                            &md_after,
+                        Some(HashSnapshot::from_stat_with_racy(
+                            &st_after,
                             EntryKind::Symlink,
                             after_racy,
                             false,
@@ -1346,8 +2086,8 @@ pub(crate) fn collect_for_hash(
                     log::warn!("skipping {}: permission denied", host.display());
                     return Ok((
                         Collected::Skipped,
-                        Some(HashSnapshot::from_metadata_with_racy(
-                            &md,
+                        Some(HashSnapshot::from_stat_with_racy(
+                            &st,
                             EntryKind::Symlink,
                             before_racy,
                             false,
@@ -1367,8 +2107,8 @@ pub(crate) fn collect_for_hash(
                 Err(err) => {
                     return Err((
                         err,
-                        Some(HashSnapshot::from_metadata_with_racy(
-                            &md,
+                        Some(HashSnapshot::from_stat_with_racy(
+                            &st,
                             EntryKind::Symlink,
                             before_racy,
                             false,
@@ -1377,32 +2117,32 @@ pub(crate) fn collect_for_hash(
                 }
             }
         }
-        if ft.is_dir() {
+        if st.is_dir() {
             return Ok((
-                Collected::Present(FileMetadata::directory(mtime_ns(&md), md.mode())),
-                Some(HashSnapshot::from_metadata(&md, EntryKind::Dir, false)),
+                Collected::Present(FileMetadata::directory(st.mtime_ns(), st.mode())),
+                Some(HashSnapshot::from_stat(&st, EntryKind::Dir, false)),
             ));
         }
-        if !ft.is_file() {
+        if !st.is_file() {
             log::warn!("skipping special file {}", host.display());
             return Ok((Collected::Skipped, None));
         }
 
         let (mut file, fmd_before) = match open_regular_nofollow(host) {
-            Ok(pair) => pair,
+            Ok((f, md)) => (f, EntryStat::from_metadata(&md)),
             Err(err) if is_absent_err(&err) => return Ok((Collected::Absent, None)),
             Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
                 log::warn!("skipping {}: permission denied", host.display());
                 return Ok((
                     Collected::Skipped,
-                    Some(HashSnapshot::from_metadata(&md, EntryKind::File, false)),
+                    Some(HashSnapshot::from_stat(&st, EntryKind::File, false)),
                 ));
             }
             Err(err)
                 if err.kind() == io::ErrorKind::InvalidInput
                     || matches!(
                         err.raw_os_error(),
-                        Some(libc::ELOOP | libc::ENXIO | libc::EOPNOTSUPP)
+                        Some(libc::ELOOP | libc::ENXIO | libc::EOPNOTSUPP | libc::EMLINK)
                     ) =>
             {
                 if attempt < MAX_COLLECT_RETRIES {
@@ -1417,7 +2157,7 @@ pub(crate) fn collect_for_hash(
             Err(err) => {
                 return Err((
                     err,
-                    Some(HashSnapshot::from_metadata(&md, EntryKind::File, false)),
+                    Some(HashSnapshot::from_stat(&st, EntryKind::File, false)),
                 ));
             }
         };
@@ -1428,7 +2168,7 @@ pub(crate) fn collect_for_hash(
                 log::warn!("skipping {}: permission denied", host.display());
                 return Ok((
                     Collected::Skipped,
-                    Some(HashSnapshot::from_metadata_with_racy(
+                    Some(HashSnapshot::from_stat_with_racy(
                         &fmd_before,
                         EntryKind::File,
                         before_racy,
@@ -1439,7 +2179,7 @@ pub(crate) fn collect_for_hash(
             Err(err) => {
                 return Err((
                     err,
-                    Some(HashSnapshot::from_metadata_with_racy(
+                    Some(HashSnapshot::from_stat_with_racy(
                         &fmd_before,
                         EntryKind::File,
                         before_racy,
@@ -1449,12 +2189,12 @@ pub(crate) fn collect_for_hash(
             }
         };
         let fmd_after = match file.metadata() {
-            Ok(after) => after,
+            Ok(after) => EntryStat::from_metadata(&after),
             Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
                 log::warn!("skipping {}: permission denied", host.display());
                 return Ok((
                     Collected::Skipped,
-                    Some(HashSnapshot::from_metadata_with_racy(
+                    Some(HashSnapshot::from_stat_with_racy(
                         &fmd_before,
                         EntryKind::File,
                         before_racy,
@@ -1465,7 +2205,7 @@ pub(crate) fn collect_for_hash(
             Err(err) => {
                 return Err((
                     err,
-                    Some(HashSnapshot::from_metadata_with_racy(
+                    Some(HashSnapshot::from_stat_with_racy(
                         &fmd_before,
                         EntryKind::File,
                         before_racy,
@@ -1476,7 +2216,7 @@ pub(crate) fn collect_for_hash(
         };
         let meta = FileMetadata::file(
             fmd_after.len(),
-            mtime_ns(&fmd_after),
+            fmd_after.mtime_ns(),
             fmd_after.mode(),
             content_hash,
         );
@@ -1487,7 +2227,7 @@ pub(crate) fn collect_for_hash(
             }
             return Ok((
                 Collected::Present(meta),
-                Some(HashSnapshot::from_metadata_with_racy(
+                Some(HashSnapshot::from_stat_with_racy(
                     &fmd_after,
                     EntryKind::File,
                     after_racy,
@@ -1497,7 +2237,7 @@ pub(crate) fn collect_for_hash(
         }
         return Ok((
             Collected::Present(meta),
-            Some(HashSnapshot::from_metadata_with_racy(
+            Some(HashSnapshot::from_stat_with_racy(
                 &fmd_after,
                 EntryKind::File,
                 after_racy,
@@ -1515,13 +2255,13 @@ pub(crate) fn collect_for_hash(
 pub(crate) fn collect_from_path_with_snapshot(
     host: &Path,
 ) -> Result<(Collected, Option<HashSnapshot>), io::Error> {
-    collect_for_hash(host).map_err(|(err, _)| err)
+    collect_for_hash_host(host).map_err(|(err, _)| err)
 }
 
 #[derive(Debug)]
 pub enum Inspected {
     Ready(FileMetadata),
-    NeedHash(PathBuf),
+    NeedHash(RootedTarget),
     Absent,
     /// A strict ancestor component exists as a non-directory (regular file,
     /// symlink, symlink loop, etc.), obstructing traversal at this canonical path.
@@ -1529,39 +2269,48 @@ pub enum Inspected {
     Skipped,
 }
 
-fn inspect_metadata_for_hash(
-    host: &Path,
-    md: &fs::Metadata,
+fn inspect_stat_for_hash(
+    root: &Path,
+    relative: &CanonicalPath,
+    display_path: &Path,
+    parent_and_leaf: Option<(RawFd, &CStr)>,
+    st: &EntryStat,
     previous: Option<&FileMetadata>,
     force_rehash: bool,
 ) -> Result<(Inspected, bool), io::Error> {
-    let mode = md.mode();
-    let file_mtime_ns = mtime_ns(md);
-    let ft = md.file_type();
-    if ft.is_dir() {
+    let mode = st.mode();
+    let file_mtime_ns = st.mtime_ns();
+    if st.is_dir() {
         return Ok((
             Inspected::Ready(FileMetadata::directory(file_mtime_ns, mode)),
             false,
         ));
     }
-    if ft.is_symlink() {
-        let inspected = match fs::read_link(host) {
-            Ok(target) => {
-                let bytes = target.as_os_str().as_bytes();
-                Inspected::Ready(FileMetadata::symlink(
-                    bytes.len() as u64,
-                    file_mtime_ns,
-                    SYMLINK_MODE,
-                    hash_bytes(bytes),
-                ))
-            }
+    if st.is_symlink() {
+        let link_bytes = match parent_and_leaf {
+            Some((parent_fd, leaf)) => readlinkat_confined(parent_fd, leaf, st.len()),
+            None => fs::read_link(display_path).map(|t| t.as_os_str().as_bytes().to_vec()),
+        };
+        let inspected = match link_bytes {
+            Ok(bytes) => Inspected::Ready(FileMetadata::symlink(
+                bytes.len() as u64,
+                file_mtime_ns,
+                SYMLINK_MODE,
+                hash_bytes(&bytes),
+            )),
             Err(err) if is_absent_err(&err) => Inspected::Absent,
             Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-                log::warn!("skipping {}: permission denied", host.display());
+                log::warn!("skipping {}: permission denied", display_path.display());
                 Inspected::Skipped
             }
             Err(err) if err.raw_os_error() == Some(libc::EINVAL) => {
-                match collect_from_path_status(host)? {
+                let collected = match parent_and_leaf {
+                    Some((parent_fd, leaf)) => collect_entry_at(parent_fd, leaf, display_path)
+                        .map_err(|(e, _)| e)?
+                        .0,
+                    None => collect_from_path_status(display_path)?,
+                };
+                match collected {
                     Collected::Present(meta) => Inspected::Ready(meta),
                     Collected::Absent => Inspected::Absent,
                     Collected::Skipped => Inspected::Skipped,
@@ -1571,11 +2320,11 @@ fn inspect_metadata_for_hash(
         };
         return Ok((inspected, false));
     }
-    if !ft.is_file() {
-        log::warn!("skipping special file {}", host.display());
+    if !st.is_file() {
+        log::warn!("skipping special file {}", display_path.display());
         return Ok((Inspected::Skipped, false));
     }
-    let size = md.len();
+    let size = st.len();
     if let Some(FileMetadata::File(prev)) = previous {
         if prev.size() == size && prev.mtime_ns() == file_mtime_ns {
             if !force_rehash {
@@ -1584,10 +2333,16 @@ fn inspect_metadata_for_hash(
                     false,
                 ));
             }
-            return Ok((Inspected::NeedHash(host.to_path_buf()), true));
+            return Ok((
+                Inspected::NeedHash(RootedTarget::new(root.to_path_buf(), relative.clone())),
+                true,
+            ));
         }
     }
-    Ok((Inspected::NeedHash(host.to_path_buf()), false))
+    Ok((
+        Inspected::NeedHash(RootedTarget::new(root.to_path_buf(), relative.clone())),
+        false,
+    ))
 }
 
 /// Stat, directory, and symlink. A regular file whose mtime, size, and kind
@@ -1601,21 +2356,13 @@ fn inspect_for_hash(
     inspect_for_hash_forced(host, previous, false).map(|(inspected, _)| inspected)
 }
 
-/// Like [`inspect_for_hash`], with an explicit `force_rehash` flag that
-/// performs at most one `lstat` syscall and returns `(inspected, same_stat_forced)`.
-///
-/// When `force_rehash` is `true` and `host` is a regular file whose `(size, mtime_ns)`
-/// still matches `previous`, returns `(Inspected::NeedHash(_), true)` so callers
-/// know a crash or session reset before hash completion would otherwise allow a
-/// subsequent rescan to reuse `previous`'s stale cached hash unless persisted in
-/// `UNVERIFIED_HASHES`.
 fn inspect_for_hash_forced(
     host: &Path,
     previous: Option<&FileMetadata>,
     force_rehash: bool,
 ) -> Result<(Inspected, bool), io::Error> {
-    let md = match fs::symlink_metadata(host) {
-        Ok(md) => md,
+    let st = match fs::symlink_metadata(host) {
+        Ok(md) => EntryStat::from_metadata(&md),
         Err(err) if is_absent_err(&err) => return Ok((Inspected::Absent, false)),
         Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
             log::warn!("skipping {}: permission denied", host.display());
@@ -1623,43 +2370,119 @@ fn inspect_for_hash_forced(
         }
         Err(err) => return Err(err),
     };
-    inspect_metadata_for_hash(host, &md, previous, force_rehash)
+    let root_rel = CanonicalPath::root();
+    inspect_stat_for_hash(host, &root_rel, host, None, &st, previous, force_rehash)
 }
 
-/// Confined version of [`inspect_for_hash_forced`] that walks each parent
-/// component beneath `root` via [`inspect_target_confined`] without following
-/// intermediate symlinks (eliminating `ELOOP` and `ENOTDIR`).
-///
-/// If a strict ancestor component exists as a non-directory (regular file,
-/// symlink, symlink loop, etc.), returns
-/// `Ok((Inspected::Obstructed(anc_rel), false))` where `anc_rel` is the
-/// root-relative canonical path of that obstructing ancestor.
+/// Confined descriptor-relative version of [`inspect_for_hash_forced`] that
+/// walks each parent component beneath `root` via `openat(..., O_NOFOLLOW | O_DIRECTORY)`
+/// and stats/reads the final component via `fstatat`/`readlinkat`.
 fn inspect_for_hash_confined(
     root: &Path,
     relative: &CanonicalPath,
     cached: Option<&FileMetadata>,
     force_rehash: bool,
 ) -> io::Result<(Inspected, bool)> {
-    match inspect_target_confined(root, relative)? {
-        TargetState::Obstructed(anc_rel) => Ok((Inspected::Obstructed(anc_rel), false)),
-        TargetState::Missing => Ok((Inspected::Absent, false)),
-        TargetState::Unreadable => {
+    match open_parent_confined(root, relative)? {
+        ConfinedParentOutcome::Obstructed(anc_rel) => Ok((Inspected::Obstructed(anc_rel), false)),
+        ConfinedParentOutcome::Missing => Ok((Inspected::Absent, false)),
+        ConfinedParentOutcome::Unreadable => {
             let host = canonical_to_host(root, relative);
             log::warn!("skipping {}: permission denied", host.display());
             Ok((Inspected::Skipped, false))
         }
-        TargetState::Present(md) => {
+        ConfinedParentOutcome::Root => {
+            let st = match fs::symlink_metadata(root) {
+                Ok(md) => EntryStat::from_metadata(&md),
+                Err(err) if is_absent_err(&err) => return Ok((Inspected::Absent, false)),
+                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                    log::warn!("skipping {}: permission denied", root.display());
+                    return Ok((Inspected::Skipped, false));
+                }
+                Err(err) => return Err(err),
+            };
+            inspect_stat_for_hash(root, relative, root, None, &st, cached, force_rehash)
+        }
+        ConfinedParentOutcome::Entry { parent_fd, leaf } => {
             let host = canonical_to_host(root, relative);
-            inspect_metadata_for_hash(&host, &md, cached, force_rehash)
+            let st = match fstatat_nofollow(parent_fd.as_raw_fd(), &leaf) {
+                Ok(st) => st,
+                Err(err) if is_absent_err(&err) => return Ok((Inspected::Absent, false)),
+                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                    log::warn!("skipping {}: permission denied", host.display());
+                    return Ok((Inspected::Skipped, false));
+                }
+                Err(err) => return Err(err),
+            };
+            inspect_stat_for_hash(
+                root,
+                relative,
+                &host,
+                Some((parent_fd.as_raw_fd(), &leaf)),
+                &st,
+                cached,
+                force_rehash,
+            )
         }
     }
 }
 
-/// Lightweight `lstat`-based observation for recovery survey delta tracking.
-/// Regular files carry [`ContentHash::ZERO`] as a stat-only placeholder so
-/// on-actor survey adoption never reads or hashes file bodies; authoritative
-/// content verification still runs off-actor during seal verification.
-pub(crate) fn stat_for_recovery(host: &Path) -> Result<Option<FileMetadata>, io::Error> {
+fn stat_for_recovery_at(
+    parent_fd: RawFd,
+    leaf: &CStr,
+    display_path: &Path,
+) -> Result<Option<FileMetadata>, io::Error> {
+    for attempt in 0..=1 {
+        let st = match fstatat_nofollow(parent_fd, leaf) {
+            Ok(st) => st,
+            Err(err) if is_absent_err(&err) => return Ok(None),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                log::warn!("skipping {}: permission denied", display_path.display());
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        };
+        let mode = st.mode();
+        let file_mtime_ns = st.mtime_ns();
+        if st.is_file() {
+            return Ok(Some(FileMetadata::file(
+                st.len(),
+                file_mtime_ns,
+                mode,
+                ContentHash::ZERO,
+            )));
+        }
+        if st.is_dir() {
+            return Ok(Some(FileMetadata::directory(file_mtime_ns, mode)));
+        }
+        if st.is_symlink() {
+            match readlinkat_confined(parent_fd, leaf, st.len()) {
+                Ok(bytes) => {
+                    return Ok(Some(FileMetadata::symlink(
+                        bytes.len() as u64,
+                        file_mtime_ns,
+                        SYMLINK_MODE,
+                        hash_bytes(&bytes),
+                    )));
+                }
+                Err(err) if is_absent_err(&err) => return Ok(None),
+                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                    log::warn!("skipping {}: permission denied", display_path.display());
+                    return Ok(None);
+                }
+                Err(err) if err.raw_os_error() == Some(libc::EINVAL) && attempt == 0 => {
+                    continue;
+                }
+                Err(err) if err.raw_os_error() == Some(libc::EINVAL) => return Ok(None),
+                Err(err) => return Err(err),
+            }
+        }
+        return Ok(None);
+    }
+    Ok(None)
+}
+
+fn stat_for_recovery_host(host: &Path) -> Result<Option<FileMetadata>, io::Error> {
     for attempt in 0..=1 {
         let md = match fs::symlink_metadata(host) {
             Ok(md) => md,
@@ -2494,7 +3317,7 @@ mod tests {
         std::os::unix::fs::symlink("d", root.join("d")).unwrap();
         assert!(matches!(
             inspect_target_confined(root, &CanonicalPath::parse("/d").unwrap()).unwrap(),
-            TargetState::Present(md) if md.file_type().is_symlink()
+            TargetState::Present(st) if st.is_symlink()
         ));
         assert!(matches!(
             inspect_target_confined(root, &CanonicalPath::parse("/d/x").unwrap()).unwrap(),
@@ -2510,7 +3333,7 @@ mod tests {
         fs::write(root.join("f"), b"regular").unwrap();
         assert!(matches!(
             inspect_target_confined(root, &CanonicalPath::parse("/f").unwrap()).unwrap(),
-            TargetState::Present(md) if md.file_type().is_file()
+            TargetState::Present(st) if st.is_file()
         ));
         assert!(matches!(
             inspect_target_confined(root, &CanonicalPath::parse("/f/x").unwrap()).unwrap(),
@@ -2527,15 +3350,15 @@ mod tests {
         std::os::unix::fs::symlink("sub", root.join("real/link")).unwrap();
         assert!(matches!(
             inspect_target_confined(root, &CanonicalPath::root()).unwrap(),
-            TargetState::Present(md) if md.file_type().is_dir()
+            TargetState::Present(st) if st.is_dir()
         ));
         assert!(matches!(
             inspect_target_confined(root, &CanonicalPath::parse("/real/sub").unwrap()).unwrap(),
-            TargetState::Present(md) if md.file_type().is_dir()
+            TargetState::Present(st) if st.is_dir()
         ));
         assert!(matches!(
             inspect_target_confined(root, &CanonicalPath::parse("/real/file").unwrap()).unwrap(),
-            TargetState::Present(md) if md.file_type().is_file()
+            TargetState::Present(st) if st.is_file()
         ));
         assert!(matches!(
             inspect_target_confined(root, &CanonicalPath::parse("/real/file/child").unwrap())
@@ -2544,7 +3367,7 @@ mod tests {
         ));
         assert!(matches!(
             inspect_target_confined(root, &CanonicalPath::parse("/real/link").unwrap()).unwrap(),
-            TargetState::Present(md) if md.file_type().is_symlink()
+            TargetState::Present(st) if st.is_symlink()
         ));
         assert!(matches!(
             inspect_target_confined(root, &CanonicalPath::parse("/real/link/x").unwrap()).unwrap(),
@@ -2631,7 +3454,8 @@ mod tests {
                 false
             )
             .unwrap(),
-            (Inspected::NeedHash(host), false) if host == root.join("real/file")
+            (Inspected::NeedHash(target), false)
+                if target == RootedTarget::new(root.to_path_buf(), CanonicalPath::parse("/real/file").unwrap())
         ));
         assert!(matches!(
             inspect_for_hash_confined(
@@ -2687,7 +3511,8 @@ mod tests {
         ));
         assert!(matches!(
             at_root.inspect_for_hash_cached(&p("/sub/file"), None).unwrap(),
-            Inspected::NeedHash(host) if host == root.join("sub/file")
+            Inspected::NeedHash(target)
+                if target == RootedTarget::new(root.to_path_buf(), p("/sub/file"))
         ));
 
         // 2. Rooted at central prefix `/src` (prefixed Slave checkout).
@@ -2726,7 +3551,8 @@ mod tests {
         ));
         assert!(matches!(
             prefixed.inspect_for_hash_cached(&p("/src/sub/file"), None).unwrap(),
-            Inspected::NeedHash(host) if host == root.join("sub/file")
+            Inspected::NeedHash(target)
+                if target == RootedTarget::new(root.to_path_buf(), p("/sub/file"))
         ));
 
         // Out-of-prefix path returns RootedFsError::Path(PathError::EscapesRoot).

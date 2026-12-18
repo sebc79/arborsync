@@ -263,6 +263,7 @@ fn collect_tree(
     let is_dir = root_meta.is_dir();
     out.insert(prefix.clone(), root_meta);
     if is_dir {
+        let rooted = meta::RootedFs::new(host_root, prefix);
         crate::crawl::walk_children(
             host_root,
             prefix,
@@ -272,11 +273,16 @@ fn collect_tree(
             false,
             io_at,
             RestoreError::from,
-            |child, host_child| {
-                let Some(meta) = meta::collect_from_path(&host_child)
-                    .map_err(|err| io_at(&host_child, err))?
-                else {
-                    return Ok(false);
+            |child| {
+                let meta = match rooted.observe(&child) {
+                    Ok(meta::Observation::Present(v)) => v.into_inner(),
+                    Ok(meta::Observation::Absent | meta::Observation::Unreadable) => {
+                        return Ok(false);
+                    }
+                    Err(meta::RootedFsError::Io { path, source }) => {
+                        return Err(io_at(&path, source));
+                    }
+                    Err(meta::RootedFsError::Path(err)) => return Err(RestoreError::from(err)),
                 };
                 let descend = meta.is_dir();
                 out.insert(child, meta);

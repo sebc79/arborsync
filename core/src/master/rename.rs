@@ -534,9 +534,9 @@ impl Master {
             }
             meta::TargetState::Present(_) => {}
         }
-        let host_to = canonical_to_host(&self.central_root, &to);
-        let found = match meta::collect_for_rescan_status(&host_to, from_cache_hint)
-            .map_err(MasterError::io(&host_to))?
+        let found = match self
+            .central_fs()
+            .collect_for_rescan_status(&to, from_cache_hint)?
         {
             meta::Collected::Present(found) => found,
             meta::Collected::Absent => {
@@ -551,6 +551,7 @@ impl Master {
         let same_content =
             found.kind() == from_previous.kind() && found.content() == from_previous.content();
         let dir_matches = if from_present && found.is_dir() {
+            let host_to = canonical_to_host(&self.central_root, &to);
             found == from_previous && self.dir_index_matches_disk(&from, &host_to, pre_marked)?
         } else {
             true

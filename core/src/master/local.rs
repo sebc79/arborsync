@@ -1,11 +1,11 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::hashing::{HashDone, HashKey, HashNeed, HashPlan, VerifiedHash};
 use crate::index;
 use crate::merkle::file_node;
-use crate::meta::{self, FileMetadata, Inspected, PathPresence};
-use crate::path::{CanonicalPath, canonical_to_host};
+use crate::meta::{self, FileMetadata, Inspected, PathPresence, RootedTarget};
+use crate::path::CanonicalPath;
 use crate::storage::{
     CheckoutId, RedbStorage, RedbStoreError, VerificationBatch, VerificationPolicy,
     VerificationScopes,
@@ -491,12 +491,12 @@ impl Master {
                     continue;
                 }
                 match self.central_fs().inspect_for_hash_cached(&path, None) {
-                    Ok(Inspected::NeedHash(host)) => {
+                    Ok(Inspected::NeedHash(target)) => {
                         let previous = self.meta(&path)?;
                         need_paths.insert(path.clone());
                         walk_needs.push(HashNeed {
                             key: HashKey::Central(path),
-                            host,
+                            target,
                             previous,
                             generation: 0,
                         });
@@ -749,9 +749,10 @@ impl Master {
                         Inspected::Ready(cur) => {
                             live.insert(path.clone(), cur);
                         }
-                        Inspected::NeedHash(host) => {
-                            if let Some(cur) =
-                                meta::stat_for_recovery(&host).map_err(MasterError::io(&host))?
+                        Inspected::NeedHash(target) => {
+                            if let Some(cur) = target
+                                .stat_for_recovery()
+                                .map_err(|err| MasterError::io(&target.display_path())(err))?
                             {
                                 live.insert(path.clone(), cur);
                             }
@@ -782,9 +783,10 @@ impl Master {
                     Inspected::Ready(cur) => {
                         live.insert((*path).clone(), cur);
                     }
-                    Inspected::NeedHash(host) => {
-                        if let Some(cur) =
-                            meta::stat_for_recovery(&host).map_err(MasterError::io(&host))?
+                    Inspected::NeedHash(target) => {
+                        if let Some(cur) = target
+                            .stat_for_recovery()
+                            .map_err(|err| MasterError::io(&target.display_path())(err))?
                         {
                             live.insert((*path).clone(), cur);
                         }
@@ -818,7 +820,7 @@ impl Master {
     fn enqueue_hash(
         &mut self,
         path: CanonicalPath,
-        host: PathBuf,
+        target: RootedTarget,
         previous: Option<FileMetadata>,
     ) -> HashNeed {
         let key = HashKey::Central(path);
@@ -827,7 +829,7 @@ impl Master {
         self.active_hash_gen.insert(key.clone(), generation);
         HashNeed {
             key,
-            host,
+            target,
             previous,
             generation,
         }
@@ -911,7 +913,7 @@ impl Master {
                         .active_hash_gen
                         .contains_key(&HashKey::Central(path.clone())) =>
             {
-                Inspected::NeedHash(canonical_to_host(&self.central_root, &path))
+                Inspected::NeedHash(self.central_fs().target(&path)?)
             }
             other => other,
         };
@@ -954,9 +956,9 @@ impl Master {
                 unverified.mark(CheckoutId::master(), path);
                 Ok(HashPlan::default())
             }
-            Inspected::NeedHash(host) => Ok(HashPlan {
+            Inspected::NeedHash(target) => Ok(HashPlan {
                 send: Vec::new(),
-                hash: vec![self.enqueue_hash(path, host, previous)],
+                hash: vec![self.enqueue_hash(path, target, previous)],
             }),
         }
     }
@@ -986,7 +988,7 @@ impl Master {
                 true,
                 |p, err| MasterError::io(p)(err),
                 MasterError::from,
-                |child, host_child| {
+                |child| {
                     if self.path_under_active_recovery(&child) {
                         return Ok(false);
                     }
@@ -1010,8 +1012,9 @@ impl Master {
                             if force_subtree {
                                 seen_children.insert(child.clone());
                             }
+                            let target = self.central_fs().target(&child)?;
                             plan.hash
-                                .push(self.enqueue_hash(child, host_child, previous));
+                                .push(self.enqueue_hash(child, target, previous));
                             Ok(false)
                         }
                         Inspected::Ready(found) => {
@@ -1036,11 +1039,11 @@ impl Master {
                             }
                             Ok(is_dir)
                         }
-                        Inspected::NeedHash(host) => {
+                        Inspected::NeedHash(target) => {
                             if force_subtree {
                                 seen_children.insert(child.clone());
                             }
-                            plan.hash.push(self.enqueue_hash(child, host, previous));
+                            plan.hash.push(self.enqueue_hash(child, target, previous));
                             Ok(false)
                         }
                         Inspected::Absent | Inspected::Obstructed(_) => {
@@ -1141,9 +1144,9 @@ pub fn survey_central(root: &Path, store: &RedbStorage) -> Result<CentralWalk, M
                 },
             );
         }
-        Inspected::NeedHash(host) => needs.push(HashNeed {
+        Inspected::NeedHash(target) => needs.push(HashNeed {
             key: HashKey::Central(root_path.clone()),
-            host,
+            target,
             previous: root_indexed.into_meta(),
             generation: 0,
         }),
@@ -1159,7 +1162,7 @@ pub fn survey_central(root: &Path, store: &RedbStorage) -> Result<CentralWalk, M
         true,
         |p, err| MasterError::io(p)(err),
         MasterError::from,
-        |child, _host_child| {
+        |child| {
             let indexed = read_txn
                 .get_indexed_meta(&ck, &child)
                 .map_err(MasterError::index)?;
@@ -1175,10 +1178,10 @@ pub fn survey_central(root: &Path, store: &RedbStorage) -> Result<CentralWalk, M
                     );
                     Ok(is_dir)
                 }
-                Inspected::NeedHash(host) => {
+                Inspected::NeedHash(target) => {
                     needs.push(HashNeed {
                         key: HashKey::Central(child),
-                        host,
+                        target,
                         previous: indexed.into_meta(),
                         generation: 0,
                     });

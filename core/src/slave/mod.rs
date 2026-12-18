@@ -2651,8 +2651,8 @@ impl Slave {
             return Ok(SlaveStep::Reply(Reply::Send(Vec::new())));
         }
         match self.checkout_fs(checkout_id)?.inspect_target(&path)? {
-            meta::TargetState::Present(md)
-                if md.file_type().is_file() && md.len() == file_meta.size() =>
+            meta::TargetState::Present(st)
+                if st.is_file() && st.len() == file_meta.size() =>
             {
                 let (local, relative) = self.checkout_target(checkout_id, &path)?;
                 let (job_id, _claim_id, guard) = self.outbound.track_inbound_meta(
@@ -2674,19 +2674,18 @@ impl Slave {
                     also_send: Vec::new(),
                 })
             }
-            meta::TargetState::Present(md) => {
+            meta::TargetState::Present(st) => {
                 if fail_on_unreadable {
-                    let ft = md.file_type();
-                    if !ft.is_file() && !ft.is_dir() && !ft.is_symlink() {
+                    if !st.is_file() && !st.is_dir() && !st.is_symlink() {
                         return Err(self.unreadable_err(checkout_id, &path)?);
                     }
-                    if ft.is_file() {
-                        let host = self.host_for(checkout_id, &path)?;
-                        if let Err(err) = meta::open_regular_nofollow(&host) {
-                            if err.kind() == io::ErrorKind::PermissionDenied {
-                                return Err(self.unreadable_err(checkout_id, &path)?);
-                            }
-                        }
+                    if st.is_file()
+                        && matches!(
+                            self.checkout_fs(checkout_id)?.check_regular_readable(&path),
+                            Ok(false)
+                        )
+                    {
+                        return Err(self.unreadable_err(checkout_id, &path)?);
                     }
                 }
                 self.apply_new(checkout_id, path, new, sidecar_policy)
@@ -4548,6 +4547,146 @@ mod tests {
         assert_eq!(slave.meta("src", &p("/src/f")).unwrap(), Some(old_file));
         assert!(slave.outbound.is_empty());
         assert!(slave.outbound.dirty.is_empty());
+        slave.assert_operation_invariants();
+    }
+
+    #[test]
+    fn finalize_planned_batch_and_watermark_helper_preserve_published_messages_and_claims() {
+        use crate::test_support::mem_store;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let cfg_path = tmp.path().join("slave.toml");
+        let cfg = SlaveConfig {
+            slave_id: "dev-test".into(),
+            master_addr: "127.0.0.1:8443".into(),
+            transport: TransportKind::Quic,
+            slave_key_path: tmp.path().join("slave.key").to_string_lossy().into_owned(),
+            master_public_keys: vec![format_hex_key(&[0x11u8; 32])],
+            db_path: tmp.path().join("slave.redb").to_string_lossy().into_owned(),
+            control_socket: None,
+            control_socket_mode: None,
+            log_level: "info".into(),
+            max_checkouts_per_slave: 16,
+            watcher_debounce_ms: 200,
+            rescan_interval_seconds: 60,
+            status_interval_seconds: 5,
+            checkouts: vec![CheckoutConfig {
+                id: "src".into(),
+                central: "/src".into(),
+                local: src_dir.to_string_lossy().into_owned(),
+            }],
+            tune: TuneSpec::default(),
+        };
+        fs::write(&cfg_path, cfg.to_toml().unwrap()).unwrap();
+        fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let loaded = LoadedSlave::load(&cfg_path).unwrap();
+        let mut slave = Slave::open(loaded, mem_store()).unwrap();
+        let _ = slave.subscribe();
+        let _ = slave
+            .handle(ProtocolMessage::SubscribeAck {
+                checkouts: Vec::new(),
+            })
+            .unwrap();
+        let _ = slave.crawl_step().unwrap();
+
+        // 1. Seed a file so we can register a live `FileAnnounce` claim in a PlannedBatch.
+        let file_host = src_dir.join("a.txt");
+        fs::write(&file_host, b"v1").unwrap();
+        let mut batch = PlannedBatch::default();
+        let ann_tid = slave.alloc_transfer_id();
+        let ann_meta = meta::collect_from_path(&file_host).unwrap().unwrap();
+        let claim = slave.outbound.register_announce(
+            None,
+            ann_tid,
+            "src",
+            p("/src/a.txt"),
+            ann_meta.kind(),
+            ann_meta.content_hash(),
+            file_node(&ann_meta),
+        );
+        batch.push_claim(claim);
+        batch.plan.send.push(ProtocolMessage::FileAnnounce {
+            transfer_id: ann_tid,
+            checkout_id: "src".into(),
+            path: p("/src/a.txt"),
+            new: ann_meta.clone(),
+            basis: None,
+        });
+
+        // Force `maybe_emit_op_watermark` to return an Err (unknown checkout id)
+        // AFTER `publish_planned_batch` has already published the live claim!
+        // `finalize_planned_batch` MUST swallow the post-publish watermark error
+        // and STILL return the published `FileAnnounce` with the registered claim intact.
+        let published = slave
+            .finalize_planned_batch(batch, Some("nonexistent-checkout"))
+            .expect("post-publish watermark error must not unwind published batch");
+        assert!(
+            published.iter().any(|m| matches!(
+                m,
+                ProtocolMessage::FileAnnounce { transfer_id, path, .. }
+                    if *transfer_id == ann_tid && path == &p("/src/a.txt")
+            )),
+            "published FileAnnounce must be preserved despite watermark error: {published:?}"
+        );
+        assert!(
+            !slave.outbound.is_empty(),
+            "registered claim must remain tracked and match returned message"
+        );
+        slave.assert_operation_invariants();
+
+        // Settle the announce so outbound returns clean.
+        let _ = slave
+            .handle(ProtocolMessage::transfer_accepted(
+                ann_tid,
+                "src",
+                p("/src/a.txt"),
+                Some(file_node(&ann_meta)),
+            ))
+            .unwrap();
+        assert!(slave.outbound.is_empty());
+
+        // 2. Now advance the durable checkout watermark past `OP_WATERMARK_BATCH`
+        //    so `finalize_planned_batch(..., Some("src"))` appends `OpWatermark`
+        //    right alongside a published outbound message.
+        let ck = slave.checkout("src").unwrap().id.clone();
+        let dummy_basis = crate::storage::DurableDeleteBasis::Leaf(file_node(&ann_meta));
+        for i in 0..OP_WATERMARK_BATCH {
+            let dp = p(&format!("/src/settled-{i}"));
+            let del = slave
+                .store
+                .write_batch(|tx| tx.enqueue_pending_delete(&ck, dp.clone(), dummy_basis))
+                .unwrap();
+            let _ = slave
+                .store
+                .write_batch(|tx| tx.settle_pending_delete(&ck, &dp, del.op_id()))
+                .unwrap();
+        }
+        let mut batch2 = PlannedBatch::default();
+        batch2
+            .plan
+            .send
+            .push(reconcile::dir_list_request("src", p("/src")));
+        let out2 = slave
+            .finalize_planned_batch(batch2, Some("src"))
+            .expect("finalize_planned_batch with valid watermark");
+        assert!(
+            out2.iter()
+                .any(|m| matches!(m, ProtocolMessage::DirListRequest { path, .. } if path == &p("/src"))),
+            "expected published DirListRequest in output: {out2:?}"
+        );
+        assert!(
+            out2.iter().any(|m| matches!(
+                m,
+                ProtocolMessage::OpWatermark {
+                    checkout_id,
+                    settled_seq,
+                    ..
+                } if checkout_id == "src" && *settled_seq >= OP_WATERMARK_BATCH
+            )),
+            "expected OpWatermark appended after published batch: {out2:?}"
+        );
         slave.assert_operation_invariants();
     }
 }

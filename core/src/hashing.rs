@@ -2,7 +2,7 @@ use std::io;
 use std::path::PathBuf;
 
 pub use crate::meta::HashSnapshot;
-use crate::meta::{self, FileMetadata};
+use crate::meta::{self, FileMetadata, RootedTarget};
 use crate::path::CanonicalPath;
 use crate::protocol::ProtocolMessage;
 
@@ -15,7 +15,7 @@ pub enum HashKey {
 #[derive(Clone, Debug)]
 pub struct HashNeed {
     pub key: HashKey,
-    pub host: PathBuf,
+    pub target: RootedTarget,
     pub previous: Option<FileMetadata>,
     pub generation: u64,
 }
@@ -67,8 +67,12 @@ impl HashPlan {
 }
 
 impl HashNeed {
+    pub fn display_path(&self) -> PathBuf {
+        self.target.display_path()
+    }
+
     pub fn run(self) -> HashDone {
-        let (outcome, snapshot) = match meta::collect_for_hash(&self.host) {
+        let (outcome, snapshot) = match self.target.collect_for_hash() {
             Ok((meta::Collected::Present(meta), snapshot)) => (HashOutcome::File(meta), snapshot),
             Ok((meta::Collected::Absent, _)) => (HashOutcome::Absent, None),
             Ok((meta::Collected::Skipped, snapshot)) => (HashOutcome::Skipped, snapshot),
@@ -175,10 +179,10 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
 
-    fn hash_need(host: &Path) -> HashNeed {
+    fn hash_need(root: &Path, path: &CanonicalPath) -> HashNeed {
         HashNeed {
-            key: HashKey::Central(CanonicalPath::parse("/entry").unwrap()),
-            host: host.to_path_buf(),
+            key: HashKey::Central(path.clone()),
+            target: RootedTarget::new(root.to_path_buf(), path.clone()),
             previous: None,
             generation: 1,
         }
@@ -188,15 +192,16 @@ mod tests {
     fn verify_at_classifies_present_absent_skipped_and_io_outcomes() {
         let p = |raw: &str| CanonicalPath::parse(raw).unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let rfs = meta::RootedFs::at_root(dir.path());
+        let root = dir.path();
+        let rfs = meta::RootedFs::at_root(root);
 
         // 1. FIFO (Skipped without snapshot): still FIFO -> Unresolved;
         // replaced by regular file -> Rediscover; deleted -> Rediscover.
-        let fifo = dir.path().join("pipe");
+        let fifo = root.join("pipe");
         let fifo_p = p("/pipe");
         let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o644) }, 0);
-        let fifo_done = hash_need(&fifo).run();
+        let fifo_done = hash_need(root, &fifo_p).run();
         assert!(matches!(fifo_done.outcome, HashOutcome::Skipped));
         assert!(fifo_done.snapshot.is_none());
         assert_eq!(
@@ -212,12 +217,12 @@ mod tests {
         // 2. chmod 000 regular file (Skipped with snapshot): skip gracefully
         // when running as root (geteuid() == 0 bypasses DAC permissions).
         if unsafe { libc::geteuid() } != 0 {
-            let locked = dir.path().join("locked.txt");
+            let locked = root.join("locked.txt");
             let locked_p = p("/locked.txt");
             fs::write(&locked, b"secret").unwrap();
             fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
 
-            let locked_done = hash_need(&locked).run();
+            let locked_done = hash_need(root, &locked_p).run();
             assert!(matches!(locked_done.outcome, HashOutcome::Skipped));
             assert!(
                 locked_done.snapshot.is_some(),
@@ -236,7 +241,7 @@ mod tests {
 
             // Re-lock, re-hash, then delete -> Rediscover.
             fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
-            let locked_done2 = hash_need(&locked).run();
+            let locked_done2 = hash_need(root, &locked_p).run();
             assert!(matches!(locked_done2.outcome, HashOutcome::Skipped));
             assert!(locked_done2.snapshot.is_some());
             fs::remove_file(&locked).unwrap();
@@ -248,10 +253,12 @@ mod tests {
 
         // 3. HashOutcome::Io with snapshot: unchanged -> Unresolved; modified
         // -> Rediscover; deleted -> Rediscover.
-        let io_file = dir.path().join("flaky.txt");
+        let io_file = root.join("flaky.txt");
         let io_p = p("/flaky.txt");
         fs::write(&io_file, b"v1").unwrap();
-        let (_, io_snap) = meta::collect_for_hash(&io_file).unwrap();
+        let (_, io_snap) = RootedTarget::new(root.to_path_buf(), io_p.clone())
+            .collect_for_hash()
+            .unwrap();
         assert!(io_snap.is_some());
         let io_done = HashDone {
             key: HashKey::Central(io_p.clone()),
@@ -275,7 +282,7 @@ mod tests {
         // file stays Unresolved so a panicking worker cannot spin, while
         // synchronously inspected dir/symlink replacements or deletion return
         // Rediscover.
-        let io_nosnap_file = dir.path().join("nosnap");
+        let io_nosnap_file = root.join("nosnap");
         let io_nosnap_p = p("/nosnap");
         fs::write(&io_nosnap_file, b"reg").unwrap();
         let io_nosnap_done = HashDone {
@@ -311,10 +318,10 @@ mod tests {
 
         // 4. HashOutcome::File(Dir): unchanged -> Present; mtime changed ->
         // Rediscover; mode changed -> Rediscover.
-        let sub = dir.path().join("sub");
+        let sub = root.join("sub");
         let sub_p = p("/sub");
         fs::create_dir(&sub).unwrap();
-        let dir_done = hash_need(&sub).run();
+        let dir_done = hash_need(root, &sub_p).run();
         let HashOutcome::File(ref dir_meta) = dir_done.outcome else {
             panic!("expected dir outcome");
         };
@@ -331,7 +338,7 @@ mod tests {
         filetime::set_file_mtime(&sub, shifted_mtime).unwrap();
         assert_eq!(dir_done.verify_at(rfs, &sub_p), VerifiedHash::Rediscover);
 
-        let dir_done2 = hash_need(&sub).run();
+        let dir_done2 = hash_need(root, &sub_p).run();
         let HashOutcome::File(ref dir_meta2) = dir_done2.outcome else {
             panic!("expected refreshed dir outcome");
         };
@@ -348,9 +355,9 @@ mod tests {
         assert_eq!(dir_done2.verify_at(rfs, &sub_p), VerifiedHash::Rediscover);
 
         // 5. HashOutcome::Absent: still gone -> Absent; recreated -> Rediscover.
-        let missing = dir.path().join("missing.txt");
+        let missing = root.join("missing.txt");
         let missing_p = p("/missing.txt");
-        let absent_done = hash_need(&missing).run();
+        let absent_done = hash_need(root, &missing_p).run();
         assert!(matches!(absent_done.outcome, HashOutcome::Absent));
         assert_eq!(absent_done.verify_at(rfs, &missing_p), VerifiedHash::Absent);
         fs::write(&missing, b"recreated").unwrap();
@@ -362,14 +369,15 @@ mod tests {
         // 6a. Symlink loop ancestor (`loop_a -> loop_b -> loop_a`): confined
         // RootedFs traversal never triggers ELOOP; Absent stays Absent and
         // File/Skipped/Io classify as Rediscover.
-        let loop_a = dir.path().join("loop_a");
-        let loop_b = dir.path().join("loop_b");
+        let loop_a = root.join("loop_a");
+        let loop_b = root.join("loop_b");
         std::os::unix::fs::symlink(&loop_b, &loop_a).unwrap();
         std::os::unix::fs::symlink(&loop_a, &loop_b).unwrap();
         let looped_p = p("/loop_a/entry");
-        let regular_for_loop = dir.path().join("reg-for-loop.txt");
+        let regular_for_loop = root.join("reg-for-loop.txt");
+        let regular_for_loop_p = p("/reg-for-loop.txt");
         fs::write(&regular_for_loop, b"body").unwrap();
-        let file_done = hash_need(&regular_for_loop).run();
+        let file_done = hash_need(root, &regular_for_loop_p).run();
         assert!(matches!(file_done.outcome, HashOutcome::File(_)));
         assert!(file_done.snapshot.is_some());
 

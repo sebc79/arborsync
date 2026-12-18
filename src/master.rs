@@ -1439,6 +1439,7 @@ mod tests {
 
     #[tokio::test]
     async fn master_hash_pump_drains_multi_file_followup_plans_without_dropping_any() {
+        use arborsync_core::RootedTarget;
         use arborsync_core::hashing::{HashKey, HashNeed};
 
         let (sandbox, master) = test_master();
@@ -1468,13 +1469,13 @@ mod tests {
         let (tx, rx) = unbounded_channel();
         let stale_need = HashNeed {
             key: HashKey::Central(p("/src/swap")),
-            host: root.join("src/swap"),
+            target: RootedTarget::new(root.clone(), p("/src/swap")),
             previous: None,
             generation: 0,
         };
         let extra_need = HashNeed {
             key: HashKey::Central(p("/src/extra.txt")),
-            host: root.join("src/extra.txt"),
+            target: RootedTarget::new(root.clone(), p("/src/extra.txt")),
             previous: None,
             generation: 0,
         };

@@ -152,14 +152,15 @@ mod tests {
 
     use arborsync_core::CanonicalPath;
     use arborsync_core::hash::ContentHash;
-    use arborsync_core::meta::FileMetadata;
+    use arborsync_core::meta::{FileMetadata, RootedTarget};
 
     use super::*;
 
     fn need(name: &str) -> HashNeed {
+        let path = CanonicalPath::parse(&format!("/src/{name}")).unwrap();
         HashNeed {
-            key: HashKey::Central(CanonicalPath::parse(&format!("/src/{name}")).unwrap()),
-            host: PathBuf::from(name),
+            key: HashKey::Central(path.clone()),
+            target: RootedTarget::new(PathBuf::from("/"), path),
             previous: None,
             generation: 0,
         }
@@ -254,7 +255,7 @@ mod tests {
     #[tokio::test]
     async fn worker_panic_recovers_without_leaking_inflight_slots() {
         let mut pump = HashPump::with_runner(4, |need| {
-            if need.host.to_string_lossy().starts_with("boom") {
+            if need.target.relative().name().starts_with("boom") {
                 panic!("simulated blocking hash panic");
             }
             ok_done(need, 7)

@@ -826,14 +826,14 @@ impl Slave {
                                     .mark_dirty(checkout_id, path, DirtyMode::FORCED_SUBTREE);
                                 continue;
                             }
-                            let host = self.host_for(checkout_id, &path)?;
+                            let target = self.checkout_fs(checkout_id)?.target(&path)?;
                             let current = self.meta(checkout_id, &path)?;
                             let need = HashNeed {
                                 key: HashKey::Checkout {
                                     id: checkout_id.into(),
                                     path,
                                 },
-                                host,
+                                target,
                                 previous: current,
                                 generation: 0,
                             };
@@ -1230,13 +1230,13 @@ impl Slave {
                                 .push(dir_list_request(checkout_id, child_path));
                         }
                     }
-                    Inspected::NeedHash(host) => {
+                    Inspected::NeedHash(target) => {
                         batch.extend_from(self.enqueue_hash(HashNeed {
                             key: HashKey::Checkout {
                                 id: checkout_id.into(),
                                 path: child_path,
                             },
-                            host,
+                            target,
                             previous: local_indexed.into_meta(),
                             generation: 0,
                         }));

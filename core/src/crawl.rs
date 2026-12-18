@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -7,8 +6,7 @@ use crate::hashing::{HashKey, HashNeed};
 use crate::merkle::DirChild;
 use crate::meta::{self, FileMetadata, Inspected};
 use crate::path::{
-    CanonicalPath, EntryName, PathError, canonical_to_host, is_reserved_root_entry, join_central,
-    strip_central,
+    CanonicalPath, EntryName, PathError, canonical_to_host, join_central, strip_central,
 };
 use crate::protocol::ProtocolMessage;
 use crate::storage::{CheckoutId, IndexedMeta};
@@ -54,7 +52,7 @@ pub(crate) struct RescanWalk {
 
 struct OpenDir {
     rel: CanonicalPath,
-    remaining: Vec<(String, PathBuf)>,
+    remaining: Vec<String>,
 }
 
 pub struct RescanStat {
@@ -63,7 +61,6 @@ pub struct RescanStat {
     local_root: PathBuf,
     child: CanonicalPath,
     rel_child: CanonicalPath,
-    host: PathBuf,
     prior: Option<FileMetadata>,
     force_rehash: bool,
 }
@@ -74,8 +71,8 @@ pub struct RescanStated {
 }
 
 impl RescanStat {
-    pub fn host(&self) -> &Path {
-        &self.host
+    pub fn host(&self) -> PathBuf {
+        canonical_to_host(&self.local_root, &self.rel_child)
     }
 
     pub fn checkout_id(&self) -> &str {
@@ -305,7 +302,7 @@ impl RescanWalk {
         let mut needs = Vec::new();
         while needs.len() < budget {
             if let Some(open) = &mut self.open {
-                if let Some((name, host_child)) = open.remaining.pop() {
+                if let Some(name) = open.remaining.pop() {
                     let rel_child = join_central(&open.rel, &name).map_err(WalkError::Path)?;
                     let child = join_central(
                         &self.central,
@@ -321,7 +318,6 @@ impl RescanWalk {
                         local_root: self.local.clone(),
                         child,
                         rel_child,
-                        host: host_child,
                         prior,
                         force_rehash,
                     });
@@ -332,15 +328,26 @@ impl RescanWalk {
             let Some(rel_dir) = self.pending.pop() else {
                 break;
             };
-            let host = canonical_to_host(&self.local, &rel_dir);
-            let remaining = match read_dir_names(&host, rel_dir.as_str() == "/") {
-                Ok(names) => names,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-                    log::warn!("skipping {}: permission denied", host.display());
+            let remaining = match meta::RootedFs::at_root(&self.local)
+                .read_dir_names(&rel_dir, rel_dir.is_root())
+            {
+                Ok(Some(names)) => names,
+                Ok(None) => continue,
+                Err(meta::RootedFsError::Io { source, .. })
+                    if source.kind() == io::ErrorKind::NotFound =>
+                {
                     continue;
                 }
-                Err(source) => return Err(WalkError::Io { path: host, source }),
+                Err(meta::RootedFsError::Io { path, source })
+                    if source.kind() == io::ErrorKind::PermissionDenied =>
+                {
+                    log::warn!("skipping {}: permission denied", path.display());
+                    continue;
+                }
+                Err(meta::RootedFsError::Io { path, source }) => {
+                    return Err(WalkError::Io { path, source });
+                }
+                Err(meta::RootedFsError::Path(err)) => return Err(WalkError::Path(err)),
             };
             self.open = Some(OpenDir {
                 rel: rel_dir,
@@ -358,7 +365,7 @@ impl RescanWalk {
         self.inflight_stat = self.inflight_stat.saturating_sub(1);
         let RescanStated { stat, result } = stated;
         let inspected = result.map_err(|source| WalkError::Io {
-            path: stat.host.clone(),
+            path: stat.host(),
             source,
         })?;
         match inspected {
@@ -375,14 +382,14 @@ impl RescanWalk {
                 );
                 Ok(Some(Walked::Ready(stat.child, meta, stat.prior)))
             }
-            Inspected::NeedHash(host) => {
+            Inspected::NeedHash(target) => {
                 self.awaiting_hash.insert(stat.child.clone());
                 Ok(Some(Walked::Needs(HashNeed {
                     key: HashKey::Checkout {
                         id: stat.checkout_id,
                         path: stat.child,
                     },
-                    host,
+                    target,
                     previous: stat.prior,
                     generation: 0,
                 })))
@@ -432,57 +439,41 @@ pub(crate) fn walk_children<E>(
     skip_eperm: bool,
     mut on_io: impl FnMut(&Path, io::Error) -> E,
     mut on_path: impl FnMut(PathError) -> E,
-    mut visit: impl FnMut(CanonicalPath, PathBuf) -> Result<bool, E>,
+    mut visit: impl FnMut(CanonicalPath) -> Result<bool, E>,
 ) -> Result<(), E> {
+    let rooted = meta::RootedFs::at_root(root);
     let mut pending = vec![start.clone()];
     while let Some(dir) = pending.pop() {
         let rel = strip_central(central, &dir).map_err(&mut on_path)?;
-        let host = canonical_to_host(root, &rel);
-        let entries = match read_dir_names(&host, skip_reserved_at_root && rel.as_str() == "/") {
-            Ok(entries) => entries,
-            Err(err) if skip_eperm && err.kind() == io::ErrorKind::PermissionDenied => {
-                log::warn!("skipping {}: permission denied", host.display());
+        let entries = match rooted.read_dir_names(&rel, skip_reserved_at_root && rel.is_root()) {
+            Ok(Some(entries)) => entries,
+            Ok(None) => continue,
+            Err(meta::RootedFsError::Io { path, source })
+                if skip_eperm && source.kind() == io::ErrorKind::PermissionDenied =>
+            {
+                log::warn!("skipping {}: permission denied", path.display());
                 continue;
             }
-            Err(err)
+            Err(meta::RootedFsError::Io { source, .. })
                 if skip_missing_or_not_dir
                     && matches!(
-                        err.kind(),
+                        source.kind(),
                         io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
                     ) =>
             {
                 continue;
             }
-            Err(err) => return Err(on_io(&host, err)),
+            Err(meta::RootedFsError::Io { path, source }) => return Err(on_io(&path, source)),
+            Err(meta::RootedFsError::Path(err)) => return Err(on_path(err)),
         };
-        for (name, host_child) in entries {
+        for name in entries {
             let child = join_central(&dir, &name).map_err(&mut on_path)?;
-            if visit(child.clone(), host_child)? {
+            if visit(child.clone())? {
                 pending.push(child);
             }
         }
     }
     Ok(())
-}
-
-fn read_dir_names(
-    host: &std::path::Path,
-    at_root: bool,
-) -> Result<Vec<(String, PathBuf)>, io::Error> {
-    let mut names = Vec::new();
-    for entry in fs::read_dir(host)? {
-        let entry = entry?;
-        let raw = entry.file_name();
-        let Some(name) = raw.to_str() else {
-            log::warn!("skipping non-UTF-8 name under {}", host.display());
-            continue;
-        };
-        if at_root && is_reserved_root_entry(name) {
-            continue;
-        }
-        names.push((name.to_string(), entry.path()));
-    }
-    Ok(names)
 }
 
 impl DirListPage {

@@ -1,10 +1,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
 
 use crate::hash::{ContentHash, FileNode};
 use crate::hashing::{HashKey, HashNeed, HashPlan};
 use crate::merkle::file_node;
-use crate::meta::{EntryKind, FileMetadata, Inspected};
+use crate::meta::{EntryKind, FileMetadata, Inspected, RootedTarget};
 use crate::path::CanonicalPath;
 use crate::protocol::{ProtocolMessage, TransferId};
 use crate::storage::{
@@ -468,7 +467,7 @@ pub(super) enum AdmissionPolicy {
 
 enum AdmittedInspectedKind<'a> {
     Ready(FileMetadata),
-    NeedHash(PathBuf),
+    NeedHash(RootedTarget),
     Absent(DeletePermit<'a>),
     Obstructed(DeletePermit<'a>),
     Skipped,
@@ -732,7 +731,7 @@ impl Slave {
                     )))
                 }
             }
-            Inspected::NeedHash(host) => {
+            Inspected::NeedHash(target) => {
                 if self.admit_outbound_intent_into(
                     checkout_id,
                     ck,
@@ -747,7 +746,7 @@ impl Slave {
                     })
                 } else {
                     Ok(AdmitInspected::Admitted(AdmittedInspected(
-                        AdmittedInspectedKind::NeedHash(host),
+                        AdmittedInspectedKind::NeedHash(target),
                     )))
                 }
             }
@@ -1229,13 +1228,13 @@ impl Slave {
                 }
                 Ok(recurse)
             }
-            AdmittedInspectedKind::NeedHash(host) => {
+            AdmittedInspectedKind::NeedHash(target) => {
                 batch.extend_from(self.enqueue_hash(HashNeed {
                     key: HashKey::Checkout {
                         id: checkout_id.into(),
                         path: path.clone(),
                     },
-                    host,
+                    target,
                     previous,
                     generation: 0,
                 }));
@@ -1411,7 +1410,7 @@ impl Slave {
             true,
             |p, err| SlaveError::io(p)(err),
             SlaveError::from,
-            |child, _| {
+            |child| {
                 self.outbound
                     .mark_dirty(checkout_id, child, child_mode.clone());
                 Ok(false)

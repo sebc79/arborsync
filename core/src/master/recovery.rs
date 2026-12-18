@@ -1986,7 +1986,7 @@ impl Master {
                     true,
                     |p, err| MasterError::io(p)(err),
                     MasterError::from,
-                    |child, _host_child| {
+                    |child| {
                         let Some(meta) = collect_path_full(central_fs, &child, hint_for(&child))?
                         else {
                             return Ok(false);
@@ -2430,7 +2430,11 @@ fn collect_path_full(
 ) -> Result<Option<FileMetadata>, MasterError> {
     match fs.inspect_for_hash_cached(path, previous)? {
         Inspected::Ready(meta) => Ok(Some(meta)),
-        Inspected::NeedHash(p) => meta::collect_from_path(&p).map_err(MasterError::io(&p)),
+        Inspected::NeedHash(target) => match target.collect_for_hash() {
+            Ok((meta::Collected::Present(meta), _)) => Ok(Some(meta)),
+            Ok((meta::Collected::Absent | meta::Collected::Skipped, _)) => Ok(None),
+            Err((err, _)) => Err(MasterError::io(&target.display_path())(err)),
+        },
         Inspected::Absent | Inspected::Obstructed(_) | Inspected::Skipped => Ok(None),
     }
 }

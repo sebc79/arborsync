@@ -485,8 +485,9 @@ impl Slave {
             }
             meta::TargetState::Present(_) => {}
         }
-        let found = match meta::collect_for_rescan_status(&host, from_cache_hint)
-            .map_err(SlaveError::io(&host))?
+        let found = match self
+            .checkout_fs(checkout_id)?
+            .collect_for_rescan_status(&to, from_cache_hint)?
         {
             meta::Collected::Present(found) => found,
             meta::Collected::Absent => {
