@@ -228,13 +228,13 @@ pub struct Master {
 
 impl Master {
     pub fn open(cfg: LoadedMaster, store: RedbStorage) -> Result<Self, MasterError> {
-        let central_root = apply::prepare_root_with_store(
+        let prepared = apply::prepare_root_with_store(
             cfg.central_root(),
             apply::RootRole::Master,
             &store,
         )?;
-        let central_root_handle =
-            meta::RootHandle::open(&central_root).map_err(MasterError::io(&central_root))?;
+        let central_root = prepared.path().to_path_buf();
+        let central_root_handle = prepared.into_handle();
         let recovery = recovery::RecoveryTracker::load(&store)?;
 
         let mut master = Self {

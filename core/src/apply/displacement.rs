@@ -437,14 +437,22 @@ impl DisplacedEntry {
             role,
             reason,
         ) {
-            Ok(quarantined_path) => {
+            Ok(outcome) if outcome.fully_reclaimed => {
                 try_prune_empty_tmp_dirs(&self.root_handle);
                 self.retained = false;
                 self.dir_fd = None;
                 self.record_name_c = None;
                 self.record_path = None;
                 self.entry_path.clear();
-                quarantined_path
+                outcome.path
+            }
+            Ok(outcome) => {
+                log::warn!(
+                    "displaced entry {} partially rescued to {} ({reason}); retaining remaining displaced entry and record",
+                    self.entry_path.display(),
+                    outcome.path.display(),
+                );
+                self.retain_on_disk()
             }
             Err(err) => {
                 log::error!(

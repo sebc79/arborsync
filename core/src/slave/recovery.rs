@@ -1242,7 +1242,8 @@ mod tests {
     fn make_checkout(central: &str, source: Option<SourceRecovery>) -> Checkout {
         let local = std::env::temp_dir();
         let root_handle = crate::meta::RootHandle::open(&local).unwrap();
-        Checkout::new(CheckoutId::new("ck"), p(central), local, root_handle, source)
+        let prepared = crate::apply::PreparedRoot::from_handle_for_test(root_handle);
+        Checkout::new(CheckoutId::new("ck"), p(central), prepared, source)
     }
 
     fn recovering_fence(prefix: &str, ep: SourceEpoch) -> RecoveryEntry {

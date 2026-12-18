@@ -3,6 +3,7 @@ use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::{AsRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 
@@ -25,7 +26,7 @@ use super::filesystem::{
     unique_tmp_name,
 };
 use super::rollback::TargetIdentity;
-use super::sidecar::rescue_displaced_at_to_conflicts;
+use super::sidecar::{RescueReclaimOutcome, rescue_and_reclaim_displaced_at};
 use super::{ApplyError, ExpectedEntry, apply_err_into_io, at, verify_live_root};
 
 /// Operational role of a root directory during startup recovery (`prepare_root`).
@@ -43,6 +44,19 @@ pub(crate) enum RootRole {
 enum RecordRecoveryOutcome {
     Resolved,
     Retained,
+}
+
+pub(super) struct QuarantineOutcome {
+    pub(super) path: PathBuf,
+    pub(super) fully_reclaimed: bool,
+}
+
+fn outcome_from_quarantine(q: QuarantineOutcome) -> RecordRecoveryOutcome {
+    if q.fully_reclaimed {
+        RecordRecoveryOutcome::Resolved
+    } else {
+        RecordRecoveryOutcome::Retained
+    }
 }
 
 /// Descriptor-relative target slot state anchored on a pinned
@@ -170,7 +184,7 @@ fn restore_into_absent_target(
                     "could not restore displaced entry for {} due to non-directory ancestor",
                     record.target_rel.as_str()
                 );
-                quarantine_displaced_entry(
+                let q = quarantine_displaced_entry(
                     root,
                     displaced_fd,
                     displaced_display,
@@ -185,14 +199,14 @@ fn restore_into_absent_target(
                     role,
                     &reason,
                 )?;
-                return Ok(RecordRecoveryOutcome::Resolved);
+                return Ok(outcome_from_quarantine(q));
             }
             Err(ApplyError::EscapesRoot) => {
                 let reason = format!(
                     "could not restore displaced entry for {} due to symlink ancestor",
                     record.target_rel.as_str()
                 );
-                quarantine_displaced_entry(
+                let q = quarantine_displaced_entry(
                     root,
                     displaced_fd,
                     displaced_display,
@@ -207,14 +221,14 @@ fn restore_into_absent_target(
                     role,
                     &reason,
                 )?;
-                return Ok(RecordRecoveryOutcome::Resolved);
+                return Ok(outcome_from_quarantine(q));
             }
             Err(ApplyError::Io { ref source, .. }) if is_obstructed_ancestor_io(source) => {
                 let reason = format!(
                     "could not restore displaced entry for {} due to obstructed ancestor ({source})",
                     record.target_rel.as_str()
                 );
-                quarantine_displaced_entry(
+                let q = quarantine_displaced_entry(
                     root,
                     displaced_fd,
                     displaced_display,
@@ -229,7 +243,7 @@ fn restore_into_absent_target(
                     role,
                     &reason,
                 )?;
-                return Ok(RecordRecoveryOutcome::Resolved);
+                return Ok(outcome_from_quarantine(q));
             }
             Err(err) => return Err(err),
         };
@@ -246,7 +260,7 @@ fn restore_into_absent_target(
                 "parent directory obstructed while restoring {}",
                 record.target_rel.as_str()
             );
-            quarantine_displaced_entry(
+            let q = quarantine_displaced_entry(
                 root,
                 displaced_fd,
                 displaced_display,
@@ -261,7 +275,7 @@ fn restore_into_absent_target(
                 role,
                 &reason,
             )?;
-            return Ok(RecordRecoveryOutcome::Resolved);
+            return Ok(outcome_from_quarantine(q));
         }
         Err(ApplyError::Io { ref source, .. }) if is_obstructed_ancestor_io(source) => {
             drop(parent_fd);
@@ -270,7 +284,7 @@ fn restore_into_absent_target(
                 "ancestor obstructed while widening parent for {} ({source})",
                 record.target_rel.as_str()
             );
-            quarantine_displaced_entry(
+            let q = quarantine_displaced_entry(
                 root,
                 displaced_fd,
                 displaced_display,
@@ -285,7 +299,7 @@ fn restore_into_absent_target(
                 role,
                 &reason,
             )?;
-            return Ok(RecordRecoveryOutcome::Resolved);
+            return Ok(outcome_from_quarantine(q));
         }
         Err(err) => {
             drop(parent_fd);
@@ -332,7 +346,7 @@ fn restore_into_absent_target(
             } else {
                 conflict_reason.to_string()
             };
-            quarantine_displaced_entry(
+            let q = quarantine_displaced_entry(
                 root,
                 displaced_fd,
                 displaced_display,
@@ -347,7 +361,7 @@ fn restore_into_absent_target(
                 role,
                 &reason,
             )?;
-            Ok(RecordRecoveryOutcome::Resolved)
+            Ok(outcome_from_quarantine(q))
         }
         Err(err) => {
             drop(_widen);
@@ -466,7 +480,7 @@ pub(super) fn quarantine_displaced_entry(
     disposition: &DisplacedDisposition,
     role: RootRole,
     reason: &str,
-) -> Result<PathBuf, ApplyError> {
+) -> Result<QuarantineOutcome, ApplyError> {
     match role {
         RootRole::Slave => {
             let conflict_canon = match disposition {
@@ -480,25 +494,41 @@ pub(super) fn quarantine_displaced_entry(
                     canonical_path: None,
                 } => target_rel,
             };
-            let rescued = rescue_displaced_at_to_conflicts(
+            match rescue_and_reclaim_displaced_at(
                 root,
                 conflict_canon,
                 source_dir_fd,
                 entry_name_c,
                 entry_display,
-            )?;
-            remove_child_tree_at(source_dir_fd, entry_name_c, entry_display)?;
-            if let Some(rec_c) = record_name_c {
-                let rec_disp = record_display.unwrap_or(entry_display);
-                unlinkat_or_not_found(source_dir_fd, rec_c, rec_disp)?;
-                sync_dir_fd(source_dir_fd, source_dir_display, None)?;
+            )? {
+                RescueReclaimOutcome::Complete { sidecar_path } => {
+                    if let Some(rec_c) = record_name_c {
+                        let rec_disp = record_display.unwrap_or(entry_display);
+                        unlinkat_or_not_found(source_dir_fd, rec_c, rec_disp)?;
+                        sync_dir_fd(source_dir_fd, source_dir_display, None)?;
+                    }
+                    log::warn!(
+                        "quarantined displaced entry for {} into slave conflicts at {} ({reason})",
+                        conflict_canon.as_str(),
+                        sidecar_path.display()
+                    );
+                    Ok(QuarantineOutcome {
+                        path: sidecar_path,
+                        fully_reclaimed: true,
+                    })
+                }
+                RescueReclaimOutcome::Incomplete { sidecar_path } => {
+                    log::warn!(
+                        "partially rescued displaced entry for {} into slave conflicts at {} ({reason}); retaining remaining displaced entry and record",
+                        conflict_canon.as_str(),
+                        sidecar_path.display()
+                    );
+                    Ok(QuarantineOutcome {
+                        path: sidecar_path,
+                        fully_reclaimed: false,
+                    })
+                }
             }
-            log::warn!(
-                "quarantined displaced entry for {} into slave conflicts at {} ({reason})",
-                conflict_canon.as_str(),
-                rescued.display()
-            );
-            Ok(rescued)
         }
         RootRole::Master => {
             let tmp_display = root.display_root().join(RESERVED_TMP);
@@ -597,7 +627,10 @@ pub(super) fn quarantine_displaced_entry(
                 target_rel.as_str(),
                 final_dst.display()
             );
-            Ok(final_dst)
+            Ok(QuarantineOutcome {
+                path: final_dst,
+                fully_reclaimed: true,
+            })
         }
     }
 }
@@ -721,7 +754,7 @@ fn recover_displaced_record(
                     "rollback-isolated modified entry could not restore because target appeared",
                 ),
                 TargetSlotStateAt::Occupied { .. } => {
-                    quarantine_displaced_entry(
+                    let q = quarantine_displaced_entry(
                         root,
                         displaced_fd,
                         displaced_display,
@@ -736,14 +769,14 @@ fn recover_displaced_record(
                         role,
                         "rollback-isolated modified entry could not restore because target exists",
                     )?;
-                    Ok(RecordRecoveryOutcome::Resolved)
+                    Ok(outcome_from_quarantine(q))
                 }
                 TargetSlotStateAt::ObstructedAncestor { ancestor, detail } => {
                     let reason = format!(
                         "rollback-isolated modified entry could not restore because ancestor {} is obstructed ({detail})",
                         ancestor.display()
                     );
-                    quarantine_displaced_entry(
+                    let q = quarantine_displaced_entry(
                         root,
                         displaced_fd,
                         displaced_display,
@@ -758,7 +791,7 @@ fn recover_displaced_record(
                         role,
                         &reason,
                     )?;
-                    Ok(RecordRecoveryOutcome::Resolved)
+                    Ok(outcome_from_quarantine(q))
                 }
             }
         }
@@ -770,7 +803,7 @@ fn recover_displaced_record(
             } else {
                 "uncommitted slave displacement rescued on startup"
             };
-            quarantine_displaced_entry(
+            let q = quarantine_displaced_entry(
                 root,
                 displaced_fd,
                 displaced_display,
@@ -785,12 +818,12 @@ fn recover_displaced_record(
                 role,
                 reason,
             )?;
-            Ok(RecordRecoveryOutcome::Resolved)
+            Ok(outcome_from_quarantine(q))
         }
         // Step 6: Master uncommitted displacement.
         DisplacedDisposition::RestoreIfMissing => {
             if role == RootRole::Slave {
-                quarantine_displaced_entry(
+                let q = quarantine_displaced_entry(
                     root,
                     displaced_fd,
                     displaced_display,
@@ -805,7 +838,7 @@ fn recover_displaced_record(
                     RootRole::Slave,
                     "unexpected RestoreIfMissing record on Slave root",
                 )?;
-                return Ok(RecordRecoveryOutcome::Resolved);
+                return Ok(outcome_from_quarantine(q));
             }
             match probe_target_slot_at(root, &record.target_rel)? {
                 TargetSlotStateAt::Absent { target, .. } => {
@@ -835,7 +868,7 @@ fn recover_displaced_record(
                         } else {
                             // Legacy v1 swap record whose target is now absent: outcome is
                             // ambiguous without `mutation_id`, so quarantine safely into Bucket C.
-                            quarantine_displaced_entry(
+                            let q = quarantine_displaced_entry(
                                 root,
                                 displaced_fd,
                                 displaced_display,
@@ -850,7 +883,7 @@ fn recover_displaced_record(
                                 role,
                                 "legacy v1 swap record with absent target",
                             )?;
-                            return Ok(RecordRecoveryOutcome::Resolved);
+                            return Ok(outcome_from_quarantine(q));
                         }
                     }
                     let is_dir = entry_st.is_dir();
@@ -874,7 +907,7 @@ fn recover_displaced_record(
                         "cannot restore displaced entry because ancestor {} is obstructed ({detail})",
                         ancestor.display()
                     );
-                    quarantine_displaced_entry(
+                    let q = quarantine_displaced_entry(
                         root,
                         displaced_fd,
                         displaced_display,
@@ -889,7 +922,7 @@ fn recover_displaced_record(
                         role,
                         &reason,
                     )?;
-                    Ok(RecordRecoveryOutcome::Resolved)
+                    Ok(outcome_from_quarantine(q))
                 }
                 TargetSlotStateAt::Occupied {
                     parent_fd,
@@ -926,7 +959,7 @@ fn recover_displaced_record(
                         // `target` does not match `staged_meta` (or legacy v1 record):
                         // leave `target` untouched and quarantine `.entry` into Bucket C
                         // so BOTH versions survive and future restarts NEVER resurrect!
-                        quarantine_displaced_entry(
+                        let q = quarantine_displaced_entry(
                             root,
                             displaced_fd,
                             displaced_display,
@@ -941,7 +974,7 @@ fn recover_displaced_record(
                             role,
                             "target exists and does not match uncommitted staged metadata",
                         )?;
-                        return Ok(RecordRecoveryOutcome::Resolved);
+                        return Ok(outcome_from_quarantine(q));
                     }
 
                     let staged_ino = record.staged_ino.expect("verified above");
@@ -953,7 +986,7 @@ fn recover_displaced_record(
                     ) {
                         Ok(guard) => guard,
                         Err(ApplyError::EscapesRoot) => {
-                            quarantine_displaced_entry(
+                            let q = quarantine_displaced_entry(
                                 root,
                                 displaced_fd,
                                 displaced_display,
@@ -968,12 +1001,12 @@ fn recover_displaced_record(
                                 role,
                                 "parent directory obstructed before recovery swap",
                             )?;
-                            return Ok(RecordRecoveryOutcome::Resolved);
+                            return Ok(outcome_from_quarantine(q));
                         }
                         Err(ApplyError::Io { ref source, .. })
                             if is_obstructed_ancestor_io(source) =>
                         {
-                            quarantine_displaced_entry(
+                            let q = quarantine_displaced_entry(
                                 root,
                                 displaced_fd,
                                 displaced_display,
@@ -988,7 +1021,7 @@ fn recover_displaced_record(
                                 role,
                                 "ancestor obstructed before recovery swap",
                             )?;
-                            return Ok(RecordRecoveryOutcome::Resolved);
+                            return Ok(outcome_from_quarantine(q));
                         }
                         Err(err) => return Err(err),
                     };
@@ -1029,7 +1062,7 @@ fn recover_displaced_record(
                                 // External writer raced right before swap: `target` holds the
                                 // displaced original and `.entry` holds the raced edit.
                                 // Quarantine `.entry` into Bucket C so BOTH survive!
-                                quarantine_displaced_entry(
+                                let q = quarantine_displaced_entry(
                                     root,
                                     displaced_fd,
                                     displaced_display,
@@ -1044,11 +1077,11 @@ fn recover_displaced_record(
                                     role,
                                     "target was modified concurrently right before recovery swap",
                                 )?;
-                                Ok(RecordRecoveryOutcome::Resolved)
+                                Ok(outcome_from_quarantine(q))
                             }
                         }
                         Ok((false, _)) | Err(_) => {
-                            quarantine_displaced_entry(
+                            let q = quarantine_displaced_entry(
                                 root,
                                 displaced_fd,
                                 displaced_display,
@@ -1063,7 +1096,7 @@ fn recover_displaced_record(
                                 role,
                                 "failed to atomically swap uncommitted displaced entry back into target",
                             )?;
-                            Ok(RecordRecoveryOutcome::Resolved)
+                            Ok(outcome_from_quarantine(q))
                         }
                     }
                 }
@@ -1310,18 +1343,68 @@ fn recover_and_wipe_tmp_inner(
     Ok(())
 }
 
-#[cfg(test)]
-fn recover_and_wipe_tmp(root: &Path, role: RootRole) -> Result<(), ApplyError> {
-    let handle = meta::RootHandle::open(root).map_err(at(root))?;
-    recover_and_wipe_tmp_inner(&handle, role, None)
+/// Startup-recovered root capability returned by root preparation.
+///
+/// Carries the exact [`meta::RootHandle`] that underwent displacement
+/// recovery and temporary-directory cleanup, verified live before activation
+/// so callers (`Slave::open`, `Slave::reload`, `Master::open`) cannot
+/// accidentally open a substituted pathname afterward.
+#[must_use]
+pub(crate) struct PreparedRoot {
+    handle: meta::RootHandle,
 }
 
-pub(crate) fn recover_and_wipe_tmp_with_handle(
-    root: &meta::RootHandle,
-    role: RootRole,
-    store: &RedbStorage,
+impl PreparedRoot {
+    pub(crate) fn path(&self) -> &Path {
+        self.handle.display_root()
+    }
+
+    pub(crate) fn into_handle(self) -> meta::RootHandle {
+        self.handle
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_handle_for_test(handle: meta::RootHandle) -> Self {
+        Self { handle }
+    }
+}
+
+fn verify_configured_matches_handle(
+    configured: &Path,
+    handle: &meta::RootHandle,
 ) -> Result<(), ApplyError> {
-    recover_and_wipe_tmp_inner(root, role, Some(store))
+    verify_live_root(handle)?;
+    let md = fs::metadata(configured).map_err(at(configured))?;
+    if !md.is_dir() {
+        return Err(at(configured)(io::Error::from_raw_os_error(libc::ENOTDIR)));
+    }
+    if (md.dev(), md.ino()) != (handle.dev(), handle.ino()) {
+        return Err(at(configured)(io::Error::other(format!(
+            "configured root directory {} was replaced (expected inode {}:{}, found {}:{})",
+            configured.display(),
+            handle.dev(),
+            handle.ino(),
+            md.dev(),
+            md.ino(),
+        ))));
+    }
+    Ok(())
+}
+
+fn prepare_root_inner(
+    configured: &Path,
+    role: RootRole,
+    store: Option<&RedbStorage>,
+    after_recovery: impl FnOnce(&meta::RootHandle) -> Result<(), ApplyError>,
+) -> Result<PreparedRoot, ApplyError> {
+    fs::create_dir_all(configured).map_err(at(configured))?;
+    let root = fs::canonicalize(configured).map_err(at(configured))?;
+    let handle = meta::RootHandle::open(&root).map_err(at(&root))?;
+    verify_configured_matches_handle(configured, &handle)?;
+    recover_and_wipe_tmp_inner(&handle, role, store)?;
+    after_recovery(&handle)?;
+    verify_configured_matches_handle(configured, &handle)?;
+    Ok(PreparedRoot { handle })
 }
 
 #[cfg(test)]
@@ -1336,22 +1419,30 @@ pub(crate) fn recover_and_wipe_tmp_with_store(
 
 #[cfg(test)]
 pub(super) fn prepare_root(configured: &Path, role: RootRole) -> Result<PathBuf, ApplyError> {
-    fs::create_dir_all(configured).map_err(at(configured))?;
-    let root = fs::canonicalize(configured).map_err(at(configured))?;
-    recover_and_wipe_tmp(&root, role)?;
-    Ok(root)
+    prepare_root_inner(configured, role, None, |_| Ok(())).map(|prepared| prepared.path().to_path_buf())
 }
 
 pub(crate) fn prepare_root_with_store(
     configured: &Path,
     role: RootRole,
     store: &RedbStorage,
-) -> Result<PathBuf, ApplyError> {
-    fs::create_dir_all(configured).map_err(at(configured))?;
-    let root = fs::canonicalize(configured).map_err(at(configured))?;
-    let handle = meta::RootHandle::open(&root).map_err(at(&root))?;
+) -> Result<PreparedRoot, ApplyError> {
+    prepare_root_inner(configured, role, Some(store), |_| Ok(()))
+}
+
+/// Complete startup recovery on an already-opened [`meta::RootHandle`] after
+/// overlap validation (e.g. `Slave::reload`), verifying live identity at both
+/// `configured` and `handle.display_root()` before and after recovery.
+pub(crate) fn prepare_opened_root_with_store(
+    configured: &Path,
+    handle: meta::RootHandle,
+    role: RootRole,
+    store: &RedbStorage,
+) -> Result<PreparedRoot, ApplyError> {
+    verify_configured_matches_handle(configured, &handle)?;
     recover_and_wipe_tmp_inner(&handle, role, Some(store))?;
-    Ok(root)
+    verify_configured_matches_handle(configured, &handle)?;
+    Ok(PreparedRoot { handle })
 }
 
 /// Prepare a root directory strictly through its pinned [`meta::RootHandle`],
@@ -1386,7 +1477,7 @@ pub(super) fn prepare_slave_root(configured: &Path) -> Result<PathBuf, ApplyErro
 pub(crate) fn prepare_slave_root_with_store(
     configured: &Path,
     store: &RedbStorage,
-) -> Result<PathBuf, ApplyError> {
+) -> Result<PreparedRoot, ApplyError> {
     prepare_root_with_store(configured, RootRole::Slave, store)
 }
 
@@ -2753,6 +2844,64 @@ mod tests {
             fs::read(&sentinel).unwrap(),
             b"must-never-be-wiped",
             "replacement root's .arborsync-tmp must NOT be touched"
+        );
+    }
+
+    #[test]
+    fn prepare_root_rejects_symlink_substitution_during_recovery_without_activating() {
+        let base = tempfile::tempdir().unwrap();
+        let configured = base.path().join("checkout");
+        let moved = base.path().join("checkout-moved");
+        let outside = base.path().join("outside");
+        fs::create_dir_all(&configured).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), b"outside-secret").unwrap();
+
+        // 1. Direct configured path swapped to a symlink to `outside` during recovery.
+        let err = prepare_root_inner(&configured, RootRole::Slave, None, |_handle| {
+            fs::rename(&configured, &moved).unwrap();
+            symlink(&outside, &configured).unwrap();
+            Ok(())
+        })
+        .err()
+        .expect("substituting configured root with symlink during recovery must fail");
+        assert!(
+            matches!(err, ApplyError::Io { .. }),
+            "expected Io error on substituted root, got {err:?}"
+        );
+        assert_eq!(
+            fs::read(outside.join("secret.txt")).unwrap(),
+            b"outside-secret"
+        );
+
+        // 2. Symlink configured path (`link -> real_a`) re-pointed to `outside` during recovery
+        //    even though `real_a` itself stays in place at its canonical path!
+        let real_a = base.path().join("real_a");
+        let link_cfg = base.path().join("configured_link");
+        fs::create_dir_all(&real_a).unwrap();
+        symlink(&real_a, &link_cfg).unwrap();
+        let err = prepare_root_inner(&link_cfg, RootRole::Master, None, |_handle| {
+            fs::remove_file(&link_cfg).unwrap();
+            symlink(&outside, &link_cfg).unwrap();
+            Ok(())
+        })
+        .err()
+        .expect("repointing configured symlink during recovery must fail");
+        assert!(
+            matches!(err, ApplyError::Io { .. }),
+            "expected Io error on repointed configured symlink, got {err:?}"
+        );
+
+        // 3. Normal `prepare_root_with_store` returns a live `PreparedRoot` carrying
+        //    the exact recovered inode identity.
+        let store = RedbStorage::in_memory().unwrap();
+        let clean_root = base.path().join("clean");
+        let prepared = prepare_root_with_store(&clean_root, RootRole::Master, &store).unwrap();
+        let expected_md = fs::metadata(&clean_root).unwrap();
+        let handle = prepared.into_handle();
+        assert_eq!(
+            (handle.dev(), handle.ino()),
+            (expected_md.dev(), expected_md.ino())
         );
     }
 }

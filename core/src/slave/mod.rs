@@ -362,10 +362,11 @@ impl Checkout {
     fn new(
         id: CheckoutId,
         central: CanonicalPath,
-        local: PathBuf,
-        root_handle: meta::RootHandle,
+        prepared: apply::PreparedRoot,
         source_recovery: Option<SourceRecovery>,
     ) -> Self {
+        let local = prepared.path().to_path_buf();
+        let root_handle = prepared.into_handle();
         Self {
             id,
             central,
@@ -472,8 +473,7 @@ impl Slave {
     pub fn open(cfg: LoadedSlave, store: RedbStorage) -> Result<Self, SlaveError> {
         let mut checkouts = HashMap::new();
         for loaded in cfg.checkouts() {
-            let local = apply::prepare_slave_root_with_store(loaded.local(), &store)?;
-            let root_handle = meta::RootHandle::open(&local).map_err(SlaveError::io(&local))?;
+            let prepared = apply::prepare_slave_root_with_store(loaded.local(), &store)?;
             let source_recovery = store
                 .source_recovery(loaded.id())
                 .map_err(SlaveError::index)?;
@@ -482,8 +482,7 @@ impl Slave {
                 Checkout::new(
                     loaded.id().clone(),
                     loaded.central().clone(),
-                    local,
-                    root_handle,
+                    prepared,
                     source_recovery,
                 ),
             );
@@ -1209,7 +1208,7 @@ impl Slave {
             .filter(|(id, _)| !plan.removed.iter().any(|removed| removed == *id))
             .map(|(id, checkout)| (id.clone(), checkout.local.clone()))
             .collect();
-        let mut added: Vec<(String, Checkout)> = Vec::new();
+        let mut pending_added = Vec::new();
         for id in &plan.added {
             let loaded = next
                 .checkout(id)
@@ -1218,29 +1217,30 @@ impl Slave {
             fs::create_dir_all(&configured).map_err(SlaveError::io(&configured))?;
             let local = fs::canonicalize(&configured).map_err(SlaveError::io(&configured))?;
             let root_handle = meta::RootHandle::open(&local).map_err(SlaveError::io(&local))?;
-            next_locals.insert(id.clone(), local.clone());
+            next_locals.insert(id.clone(), local);
             let source_recovery = self
                 .store
                 .source_recovery(loaded.id())
                 .map_err(SlaveError::index)?;
-            added.push((
+            pending_added.push((
                 id.clone(),
-                Checkout::new(
-                    loaded.id().clone(),
-                    loaded.central().clone(),
-                    local,
-                    root_handle,
-                    source_recovery,
-                ),
+                configured,
+                root_handle,
+                loaded.id().clone(),
+                loaded.central().clone(),
+                source_recovery,
             ));
         }
         reject_resolved_locals(&next_locals)?;
-        for (_, checkout) in &added {
-            apply::recover_and_wipe_tmp_with_handle(
-                &checkout.root_handle,
+        let mut added: Vec<(String, Checkout)> = Vec::with_capacity(pending_added.len());
+        for (id, configured, root_handle, ck_id, central, source_recovery) in pending_added {
+            let prepared = apply::prepare_opened_root_with_store(
+                &configured,
+                root_handle,
                 apply::RootRole::Slave,
                 &self.store,
             )?;
+            added.push((id, Checkout::new(ck_id, central, prepared, source_recovery)));
         }
 
         for id in &plan.removed {

@@ -15,9 +15,9 @@ use crate::protocol::{BulkEncoding, BulkHeader, TransferId};
 
 use super::filesystem::{
     apply_mode_and_mtime_fd, chmod_child_nofollow, exchange_at_with_dir_widen,
-    hash_open_file_counted, is_exists_err, open_new_at_nofollow, open_new_at_nofollow_rdwr,
-    open_tmp_dir_fd, remove_child_tree_at, rename_noreplace_at, renameat_fd, set_symlink_mtime_at,
-    unique_tmp_name,
+    hash_open_file_counted, is_exists_err, open_child_dir_nofollow, open_new_at_nofollow,
+    open_new_at_nofollow_rdwr, open_tmp_dir_fd, remove_child_tree_at, rename_noreplace_at,
+    renameat_fd, set_symlink_mtime_at, unique_tmp_name,
 };
 use super::{ApplyError, FileSource, SymlinkSource, at, verify_live_root};
 
@@ -109,11 +109,18 @@ impl RootedTempFile {
     }
 }
 
-/// Atomically displace `(dir_fd, name)` to a private temporary slot inside
-/// `dir_fd`, re-verify `(dev, ino)` after displacement, and remove ONLY if it
-/// still matches `(expected_dev, expected_ino)`. If a concurrent replacement
-/// slipped in between the pre-check and `rename_noreplace_at`, move the
-/// foreign occupant back into `name` untouched rather than deleting it.
+/// Atomically isolate `(dir_fd, name)` inside a fresh private `0o700`
+/// subdirectory via `mkdirat` + `rename_noreplace_at`, re-verify `(dev, ino)`
+/// inside the private directory, and remove ONLY if it still matches
+/// `(expected_dev, expected_ino)`.
+///
+/// - If a concurrent replacement slipped in between the pre-check and
+///   `rename_noreplace_at`, restores the foreign occupant back into
+///   `(dir_fd, name)` untouched rather than deleting it.
+/// - If `rename_noreplace_at` fails (including `io::ErrorKind::Unsupported`),
+///   fails SAFE by removing the empty private directory and deferring cleanup
+///   to startup `recover_and_wipe_tmp` rather than executing a non-atomic
+///   check-then-delete.
 fn reclaim_slot_verified(
     dir_fd: RawFd,
     name: &CStr,
@@ -122,40 +129,73 @@ fn reclaim_slot_verified(
     expected_ino: u64,
     is_dir: bool,
 ) {
+    reclaim_slot_verified_with(
+        dir_fd,
+        name,
+        display_path,
+        expected_dev,
+        expected_ino,
+        is_dir,
+        rename_noreplace_at,
+    );
+}
+
+fn reclaim_slot_verified_with(
+    dir_fd: RawFd,
+    name: &CStr,
+    display_path: &Path,
+    expected_dev: u64,
+    expected_ino: u64,
+    is_dir: bool,
+    rename_fn: impl FnOnce(RawFd, &CStr, RawFd, &CStr, bool) -> io::Result<()>,
+) {
     let same_inode = meta::fstatat_nofollow(dir_fd, name)
         .is_ok_and(|st| st.dev() == expected_dev && st.ino() == expected_ino);
     if !same_inode {
         return;
     }
-    let reclaim_str = unique_tmp_name(".reclaim-");
-    let Ok(reclaim_c) = meta::c_string_from_bytes(reclaim_str.as_bytes()) else {
+    let priv_dir_str = unique_tmp_name(".reclaim-");
+    let Ok(priv_dir_c) = meta::c_string_from_bytes(priv_dir_str.as_bytes()) else {
         return;
     };
-    let reclaim_display = display_path
+    let priv_display = display_path
         .parent()
-        .map(|p| p.join(&reclaim_str))
-        .unwrap_or_else(|| PathBuf::from(&reclaim_str));
-    match rename_noreplace_at(dir_fd, name, dir_fd, &reclaim_c, is_dir) {
-        Ok(()) => match meta::fstatat_nofollow(dir_fd, &reclaim_c) {
+        .map(|p| p.join(&priv_dir_str))
+        .unwrap_or_else(|| PathBuf::from(&priv_dir_str));
+    if unsafe { libc::mkdirat(dir_fd, priv_dir_c.as_ptr(), 0o700) } != 0 {
+        return;
+    }
+    let Ok(priv_fd) = open_child_dir_nofollow(dir_fd, &priv_dir_c, &priv_display) else {
+        let _ = unsafe { libc::unlinkat(dir_fd, priv_dir_c.as_ptr(), libc::AT_REMOVEDIR) };
+        return;
+    };
+    let entry_c = c"entry";
+    let entry_display = priv_display.join("entry");
+    match rename_fn(dir_fd, name, priv_fd.as_raw_fd(), entry_c, is_dir) {
+        Ok(()) => match meta::fstatat_nofollow(priv_fd.as_raw_fd(), entry_c) {
             Ok(st) if st.dev() == expected_dev && st.ino() == expected_ino => {
-                let _ = remove_child_tree_at(dir_fd, &reclaim_c, &reclaim_display);
+                let _ = remove_child_tree_at(priv_fd.as_raw_fd(), entry_c, &entry_display);
             }
             Ok(foreign_st) => {
                 // Concurrent replacement slipped in between pre-check and
                 // rename_noreplace_at: restore the foreign occupant untouched.
-                let _ = rename_noreplace_at(dir_fd, &reclaim_c, dir_fd, name, foreign_st.is_dir());
+                let _ = rename_noreplace_at(
+                    priv_fd.as_raw_fd(),
+                    entry_c,
+                    dir_fd,
+                    name,
+                    foreign_st.is_dir(),
+                );
             }
             Err(_) => {}
         },
-        Err(err) if err.kind() == io::ErrorKind::Unsupported => {
-            let still_same = meta::fstatat_nofollow(dir_fd, name)
-                .is_ok_and(|st| st.dev() == expected_dev && st.ino() == expected_ino);
-            if still_same {
-                let _ = remove_child_tree_at(dir_fd, name, display_path);
-            }
+        Err(_) => {
+            // Fail safe (including on `Unsupported`): never perform a
+            // non-atomic check-then-delete; defer cleanup to startup recovery.
         }
-        Err(_) => {}
     }
+    drop(priv_fd);
+    let _ = unsafe { libc::unlinkat(dir_fd, priv_dir_c.as_ptr(), libc::AT_REMOVEDIR) };
 }
 
 impl Drop for RootedTempFile {
@@ -2316,5 +2356,85 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(leftovers, vec!["taken".to_string()]);
+    }
+
+    #[test]
+    fn reclaim_slot_verified_fails_safe_on_unsupported_and_restores_raced_foreign_occupant() {
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        let handle = meta::RootHandle::open(&root).unwrap();
+        let tmp_fd = open_tmp_dir_fd(&handle).unwrap();
+        let tmp_dir = root.join(RESERVED_TMP);
+
+        // 1. When `rename_noreplace_at` returns `Unsupported`, `reclaim_slot_verified_with`
+        //    MUST fail safe (defer cleanup without deleting the slot) AND remove the empty
+        //    private `.reclaim-*` directory cleanly.
+        let slot_path = tmp_dir.join("slot-unsupported");
+        fs::write(&slot_path, b"deferred-cleanup").unwrap();
+        let slot_md = fs::symlink_metadata(&slot_path).unwrap();
+        reclaim_slot_verified_with(
+            tmp_fd.as_raw_fd(),
+            c"slot-unsupported",
+            &slot_path,
+            slot_md.dev(),
+            slot_md.ino(),
+            false,
+            |_, _, _, _, _| Err(io::Error::from(io::ErrorKind::Unsupported)),
+        );
+        assert_eq!(
+            fs::read(&slot_path).unwrap(),
+            b"deferred-cleanup",
+            "Unsupported must defer cleanup rather than performing a non-atomic delete"
+        );
+        let entries: Vec<_> = fs::read_dir(&tmp_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            entries,
+            vec!["slot-unsupported".to_string()],
+            "empty private .reclaim-* directory must be cleaned up on Unsupported"
+        );
+
+        // 2. When a concurrent foreign occupant slips into `name` between the pre-check
+        //    and `rename_noreplace_at`, it is isolated in the private 0o700 dir, detected
+        //    as foreign, restored untouched back to `name`, and the private dir is removed.
+        let raced_path = tmp_dir.join("slot-raced");
+        fs::write(&raced_path, b"orig-staged").unwrap();
+        let orig_md = fs::symlink_metadata(&raced_path).unwrap();
+        let moved_orig = base.path().join("orig-moved");
+        reclaim_slot_verified_with(
+            tmp_fd.as_raw_fd(),
+            c"slot-raced",
+            &raced_path,
+            orig_md.dev(),
+            orig_md.ino(),
+            false,
+            |from_fd, from_name, to_fd, to_name, is_dir| {
+                // Verify the private isolation directory has mode 0o700.
+                let priv_st = meta::fstat_fd(to_fd).unwrap();
+                assert_eq!(priv_st.mode() & 0o777, 0o700);
+                // Simulate concurrent swap right before rename_noreplace_at.
+                fs::rename(&raced_path, &moved_orig).unwrap();
+                fs::write(&raced_path, b"foreign-raced-bytes").unwrap();
+                rename_noreplace_at(from_fd, from_name, to_fd, to_name, is_dir)
+            },
+        );
+        assert_eq!(
+            fs::read(&raced_path).unwrap(),
+            b"foreign-raced-bytes",
+            "raced foreign occupant must be restored untouched"
+        );
+        let mut remaining: Vec<_> = fs::read_dir(&tmp_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        remaining.sort();
+        assert_eq!(
+            remaining,
+            vec!["slot-raced".to_string(), "slot-unsupported".to_string()],
+            "no .reclaim-* directory leftovers should remain"
+        );
     }
 }

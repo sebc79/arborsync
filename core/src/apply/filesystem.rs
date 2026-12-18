@@ -157,10 +157,6 @@ pub(crate) fn fchmod_fd_or_proc(fd: RawFd, mode: u32) -> io::Result<()> {
 }
 
 impl WidenParentGuard {
-    pub(super) fn from_widened(dir_fd: OwnedFd, orig_mode: u32) -> Self {
-        Self { dir_fd, orig_mode }
-    }
-
     pub(super) fn widen_fd(dir_fd: RawFd, display_path: &Path) -> Result<Option<Self>, ApplyError> {
         let st = meta::fstat_fd(dir_fd).map_err(at(display_path))?;
         if !st.is_dir() {
