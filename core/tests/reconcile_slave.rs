@@ -427,7 +427,23 @@ fn rescan_keeps_a_file_when_the_checkout_cannot_be_listed() {
     let tree = sandbox.tree(&local);
     tree.file("keep.txt", b"keep");
     tree.file("gone.txt", b"gone");
-    slave.rescan("src").unwrap();
+    for msg in slave.rescan("src").unwrap() {
+        if let ProtocolMessage::FileAnnounce {
+            transfer_id,
+            checkout_id,
+            path,
+            new,
+            ..
+        } = msg
+        {
+            slave.send(cas_accept(
+                transfer_id,
+                &checkout_id,
+                path.as_str(),
+                Some(file_node(&new)),
+            ));
+        }
+    }
     std::fs::remove_file(local.join("gone.txt")).unwrap();
     slave.rescan("src").unwrap();
     assert!(slave.meta("src", &p("/src/gone.txt")).unwrap().is_none());

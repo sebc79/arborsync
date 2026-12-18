@@ -15,7 +15,7 @@ use crate::storage::{
 };
 use crate::watch::LocalEvent;
 
-use super::operations::{ClaimHandle, ClaimId, ClaimOp, DirCasBasis};
+use super::operations::{ClaimHandle, ClaimId, ClaimOp, DirCasBasis, LockKind};
 use super::outbound::{Admission, DirtyMode, OutboundIntent, PersistedCoverage, RenameHint, StageMode};
 use super::recovery::OutboundMode;
 use super::{CheckoutFs, Slave, SlaveError, StagedAnnounce, is_reserved};
@@ -686,6 +686,7 @@ impl Slave {
             persisted_outbound: Vec<PersistedOutbound>,
             rename_indexed_ancestors: Vec<(String, Vec<(CanonicalPath, bool)>)>,
             rescan_mutations: Vec<RescanMutations>,
+            deferred_rescan_dirty: Vec<(String, CanonicalPath)>,
             root_reports: Vec<ProtocolMessage>,
             convergence_readings: Vec<(String, CanonicalPath, EpochId, Option<SubtreeRoot>)>,
         }
@@ -754,11 +755,10 @@ impl Slave {
                     if walk.found.contains_key(&path)
                         || self
                             .outbound
-                            .has_subtree_rename_or_delete(&walk.checkout_id, &path)
+                            .is_blocked(&walk.checkout_id, &path, LockKind::Subtree)
                         || batch
                             .deferred_index
                             .has_structural_cover(&walk.checkout_id, &path)
-                        || self.outbound.has_hashing(&walk.checkout_id, &path)
                         || pending_rename_dests.covers_entry(&path)
                     {
                         continue;
@@ -823,6 +823,7 @@ impl Slave {
                 Vec::new();
             let mut rescan_mutations: Vec<RescanMutations> =
                 Vec::with_capacity(batch.finished_rescans.len());
+            let mut deferred_rescan_dirty: Vec<(String, CanonicalPath)> = Vec::new();
             let mut root_reports: Vec<ProtocolMessage> =
                 Vec::with_capacity(batch.finished_rescans.len());
 
@@ -995,6 +996,13 @@ impl Slave {
                     {
                         continue;
                     }
+                    if self
+                        .outbound
+                        .is_blocked(&walk.checkout_id, path, LockKind::Subtree)
+                    {
+                        deferred_rescan_dirty.push((walk.checkout_id.clone(), path.clone()));
+                        continue;
+                    }
                     missing_paths.push(path);
                 }
 
@@ -1030,12 +1038,20 @@ impl Slave {
                     mutations.push((path.clone(), None));
                 }
                 for (path, entry) in &walk.found {
-                    if self
-                        .outbound
-                        .has_subtree_rename_or_delete(&walk.checkout_id, path)
-                        || (self.outbound_mode(&walk.checkout_id, path) == OutboundMode::Steady
-                            && (pending_sources.covers_entry(path)
-                                || pending_rename_dests.covers_entry(path)))
+                    let lock = if entry.meta.is_dir() {
+                        LockKind::Point
+                    } else {
+                        LockKind::Subtree
+                    };
+                    if self.outbound.is_blocked(&walk.checkout_id, path, lock) {
+                        if indexed.get(path) != Some(&entry.meta) {
+                            deferred_rescan_dirty.push((walk.checkout_id.clone(), path.clone()));
+                        }
+                        continue;
+                    }
+                    if self.outbound_mode(&walk.checkout_id, path) == OutboundMode::Steady
+                        && (pending_sources.covers_entry(path)
+                            || pending_rename_dests.covers_entry(path))
                     {
                         continue;
                     }
@@ -1072,7 +1088,11 @@ impl Slave {
                     });
                 }
                 for path in &prep.absent_unverified {
-                    if !pending_rename_dests.covers_entry(path) {
+                    if !self
+                        .outbound
+                        .is_blocked(&walk.checkout_id, path, LockKind::Subtree)
+                        && !pending_rename_dests.covers_entry(path)
+                    {
                         tx.clear_hash_unverified(&walk.ck, path)?;
                     }
                 }
@@ -1101,6 +1121,7 @@ impl Slave {
                 persisted_outbound,
                 rename_indexed_ancestors,
                 rescan_mutations,
+                deferred_rescan_dirty,
                 root_reports,
                 convergence_readings,
             })
@@ -1225,6 +1246,10 @@ impl Slave {
                     None => self.invalidate_hash_prefix(&checkout_id, &path),
                 }
             }
+        }
+        for (checkout_id, path) in outcome.deferred_rescan_dirty {
+            self.outbound
+                .mark_dirty(&checkout_id, path, DirtyMode::CHANGED);
         }
         for walk in committed_rescans {
             self.mark_rescan_committed(&walk.checkout_id);
@@ -1845,7 +1870,10 @@ impl Slave {
         for (_, op) in entries {
             match op {
                 DurableOutboundOp::Delete(pending) => {
-                    if !self.outbound.is_journal_op_ready(pending.op_id()) {
+                    if !self
+                        .outbound
+                        .is_journal_op_ready(checkout_id, pending.op_id())
+                    {
                         continue;
                     }
                     let path = pending.path();
@@ -1862,7 +1890,10 @@ impl Slave {
                     valid_deletes.push(pending);
                 }
                 DurableOutboundOp::Rename(pending) => {
-                    if !self.outbound.is_journal_op_ready(pending.op_id()) {
+                    if !self
+                        .outbound
+                        .is_journal_op_ready(checkout_id, pending.op_id())
+                    {
                         continue;
                     }
                     let from_policy = self.path_policy(checkout_id, pending.from());
@@ -1940,7 +1971,7 @@ impl Slave {
                     !p.quarantined
                         && !p.source_shielded
                         && p.outbound == OutboundMode::Steady
-                        && self.outbound.is_journal_op_ready(entry.op_id())
+                        && self.outbound.is_journal_op_ready(checkout_id, entry.op_id())
                         && !self
                             .outbound
                             .has_active_structural_cover(checkout_id, entry.path())
@@ -2034,7 +2065,7 @@ impl Slave {
         if is_dir {
             for entry in self.collect_pending_delete_entries(&ck, path)? {
                 if self.outbound_mode(checkout_id, entry.path()) == OutboundMode::Steady
-                    && self.outbound.is_journal_op_ready(entry.op_id())
+                    && self.outbound.is_journal_op_ready(checkout_id, entry.op_id())
                     && seen.insert(entry.path().clone())
                 {
                     existing_deletes.push(entry);

@@ -39,9 +39,12 @@ use crate::transfer::{BulkTransfer, SignatureJob};
 use crate::tune::Tune;
 
 use local::PlannedBatch;
-use operations::{ClaimId, DirCasBasis, MetaJobGuard, OperationRegistry, SettledOperation};
+use operations::{
+    ClaimId, DirCasBasis, FailureDisposition, JournalDispatchState, MetaJobGuard,
+    OperationRegistry, SettledOperation, classify_failure_disposition,
+};
 use outbound::{DirtyMode, PersistedCoverage};
-use recovery::SourceState;
+use recovery::{OutboundMode, SourceState};
 
 pub use crate::apply::{ApplyError, BulkJobId, RollbackError};
 pub use crate::crawl::{RescanStat, RescanStated};
@@ -59,6 +62,26 @@ struct StagedAnnounce {
     /// Master must be notified (`FileAnnounce` or `RecoveryPush`).
     notify_master: bool,
     claim_id: Option<ClaimId>,
+}
+
+enum FailedDurableOp {
+    Delete {
+        op_id: OperationId,
+        path: CanonicalPath,
+    },
+    Rename {
+        op_id: OperationId,
+        from: CanonicalPath,
+        to: CanonicalPath,
+    },
+}
+
+impl FailedDurableOp {
+    fn op_id(&self) -> OperationId {
+        match self {
+            Self::Delete { op_id, .. } | Self::Rename { op_id, .. } => *op_id,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -1787,7 +1810,7 @@ impl Slave {
                                 Ok(settlement)
                             })
                             .map_err(SlaveError::index)?;
-                        self.outbound.clear_journal_dispatch(op_id);
+                        self.outbound.clear_journal_dispatch(&checkout_id, op_id);
                         if settlement.is_settled() {
                             watermark_checkout = Some(checkout_id);
                         }
@@ -1814,7 +1837,7 @@ impl Slave {
                                 Ok(settlement)
                             })
                             .map_err(SlaveError::index)?;
-                        self.outbound.clear_journal_dispatch(op_id);
+                        self.outbound.clear_journal_dispatch(&checkout_id, op_id);
                         if settlement.is_settled() {
                             watermark_checkout = Some(checkout_id);
                         }
@@ -1849,22 +1872,37 @@ impl Slave {
                 self.settle_outbound_reject(settled, &path, current)
             }
             (settled, TransferOutcome::Failed(failure)) => {
-                let (checkout_id, was_recovery, failed_op_id) = match settled {
+                let (checkout_id, was_recovery, failed_op) = match settled {
                     SettledOperation::Inbound { .. } => unreachable!(),
                     SettledOperation::Announce { checkout_id, .. } => (checkout_id, false, None),
                     SettledOperation::Delete {
-                        checkout_id, op_id, ..
-                    }
-                    | SettledOperation::Rename {
-                        checkout_id, op_id, ..
-                    } => (checkout_id, false, Some(op_id)),
+                        checkout_id,
+                        op_id,
+                        path,
+                        ..
+                    } => (
+                        checkout_id,
+                        false,
+                        Some(FailedDurableOp::Delete { op_id, path }),
+                    ),
+                    SettledOperation::Rename {
+                        checkout_id,
+                        op_id,
+                        from,
+                        to,
+                        ..
+                    } => (
+                        checkout_id,
+                        false,
+                        Some(FailedDurableOp::Rename { op_id, from, to }),
+                    ),
                     SettledOperation::RecoveryPush { checkout_id, .. }
                     | SettledOperation::RecoveryDelete { checkout_id, .. } => {
                         self.clear_convergence_cache(&checkout_id);
                         (checkout_id, true, None)
                     }
                 };
-                self.settle_outbound_failure(&checkout_id, failed_op_id, failure, was_recovery)
+                self.settle_outbound_failure(&checkout_id, failed_op, failure, was_recovery)
             }
         }
     }
@@ -1983,7 +2021,7 @@ impl Slave {
                                     })
                                     .map_err(SlaveError::index)?;
                                 if let RetryOutcome::Persisted(retry_op) = retry_outcome {
-                                    self.outbound.clear_journal_dispatch(*op_id);
+                                    self.outbound.clear_journal_dispatch(&checkout_id, *op_id);
                                     let retry_id = self.alloc_transfer_id();
                                     let retry_claim = self.outbound.record_rename(
                                         retry_id,
@@ -2058,7 +2096,7 @@ impl Slave {
                             }
                         })
                         .map_err(SlaveError::index)?;
-                    self.outbound.clear_journal_dispatch(*op_id);
+                    self.outbound.clear_journal_dispatch(&checkout_id, *op_id);
                     match outcome {
                         RenameFallbackOutcome::Superseded => {
                             return Ok(SlaveStep::Reply(Reply::Send(self.pump_and_report()?)));
@@ -2144,7 +2182,7 @@ impl Slave {
                         .store
                         .settle_pending_rename_if_present(&ck, from, *op_id)
                         .map_err(SlaveError::index)?;
-                    self.outbound.clear_journal_dispatch(*op_id);
+                    self.outbound.clear_journal_dispatch(&checkout_id, *op_id);
                     if !settlement.is_settled() {
                         return Ok(SlaveStep::Reply(Reply::Send(self.pump_and_report()?)));
                     }
@@ -2226,7 +2264,7 @@ impl Slave {
                                 })
                                 .map_err(SlaveError::index)?;
                             if let RetryOutcome::Persisted(retry_op) = retry_outcome {
-                                self.outbound.clear_journal_dispatch(*op_id);
+                                self.outbound.clear_journal_dispatch(&checkout_id, *op_id);
                                 let retry_id = self.alloc_transfer_id();
                                 let handle = self.outbound.record_delete_dir_retry(
                                     retry_id,
@@ -2255,7 +2293,7 @@ impl Slave {
                     .store
                     .settle_pending_delete_if_present(&ck, &target_path, *op_id)
                     .map_err(SlaveError::index)?;
-                self.outbound.clear_journal_dispatch(*op_id);
+                self.outbound.clear_journal_dispatch(&checkout_id, *op_id);
                 if !settlement.is_settled() {
                     return Ok(SlaveStep::Reply(Reply::Send(self.pump_and_report()?)));
                 }
@@ -2353,36 +2391,187 @@ impl Slave {
     fn settle_outbound_failure(
         &mut self,
         checkout_id: &str,
-        failed_op_id: Option<OperationId>,
+        failed_op: Option<FailedDurableOp>,
         failure: TransferFailure,
         was_recovery: bool,
     ) -> Result<SlaveStep, SlaveError> {
-        if let Some(op_id) = failed_op_id {
-            self.outbound.classify_journal_failure(op_id, &failure);
-        }
-        match failure {
-            TransferFailure::RecoveryInProgress | TransferFailure::EpochUnapplied => {
+        match classify_failure_disposition(&failure) {
+            FailureDisposition::AwaitSubscription => {
+                if let Some(op) = failed_op {
+                    self.outbound.set_journal_dispatch_state(
+                        checkout_id,
+                        op.op_id(),
+                        JournalDispatchState::AwaitingSubscription,
+                    );
+                }
+                let mut batch = self.pump_outbound_batch(None)?;
+                if was_recovery {
+                    batch.check_convergence = true;
+                }
+                let plan = self.publish_planned_batch(batch)?;
+                self.pending_hash.extend(plan.hash);
+                Ok(SlaveStep::Reply(Reply::Send(plan.send)))
+            }
+            FailureDisposition::AwaitRecovery => {
+                if let Some(op) = failed_op {
+                    let op_id = op.op_id();
+                    let recovery_path = match op {
+                        FailedDurableOp::Delete { path, .. } => path,
+                        FailedDurableOp::Rename { from, to, .. } => {
+                            if self.outbound_mode(checkout_id, &from) == OutboundMode::Steady
+                                && self.outbound_mode(checkout_id, &to) != OutboundMode::Steady
+                            {
+                                to
+                            } else {
+                                from
+                            }
+                        }
+                    };
+                    self.outbound.set_journal_dispatch_state(
+                        checkout_id,
+                        op_id,
+                        JournalDispatchState::AwaitingRecovery {
+                            path: recovery_path,
+                        },
+                    );
+                }
                 self.persist_in_flight_obligations(Some(checkout_id))?;
                 self.outbound.clear_outbound_checkout(checkout_id);
                 self.invalidate_hash_checkout(checkout_id);
                 Ok(SlaveStep::Reply(Reply::Send(Vec::new())))
             }
-            TransferFailure::Wiping => {
-                let out = self.maybe_emit_convergence_reports()?;
-                Ok(SlaveStep::Reply(Reply::Send(out)))
-            }
-            TransferFailure::KeepLive
-            | TransferFailure::SizeMismatch { .. }
-            | TransferFailure::MissingHash
-            | TransferFailure::UnknownTransfer
-            | TransferFailure::DirNotEmpty
-            | TransferFailure::InvalidRename
-            | TransferFailure::InvalidRoot
-            | TransferFailure::OutsideCentral
-            | TransferFailure::ReservedName
-            | TransferFailure::NoSession
-            | TransferFailure::UnknownCheckout
-            | TransferFailure::Other { .. } => {
+            FailureDisposition::RetireAndReconcile => match failed_op {
+                Some(FailedDurableOp::Rename { op_id, from, to }) => {
+                    let (ck, central) = self.checkout_id_central(checkout_id)?;
+                    let from_presence = if central.covers(&from) {
+                        let presence = self.checkout_fs(checkout_id)?.probe_presence(&from)?;
+                        if presence == meta::PathPresence::Unreadable {
+                            self.mark_unresolved(checkout_id, &from)?;
+                        }
+                        presence
+                    } else {
+                        meta::PathPresence::Gone
+                    };
+                    let settled_rename = self
+                        .store
+                        .write_batch(|tx| {
+                            let JournalSettlement::Settled(pending) =
+                                tx.settle_pending_rename(&ck, &from, op_id)?
+                            else {
+                                return Ok(false);
+                            };
+                            if failure == TransferFailure::InvalidRename
+                                && from_presence == meta::PathPresence::Gone
+                                && from.as_str() != "/"
+                                && central.covers(&from)
+                                && !is_reserved(&central, &from)
+                            {
+                                if let SubtreeFallback::Complete(specs) = pending.fallback() {
+                                    for spec in specs {
+                                        let sp = spec.path();
+                                        if sp.as_str() != "/"
+                                            && central.covers(sp)
+                                            && !is_reserved(&central, sp)
+                                        {
+                                            tx.enqueue_pending_delete(
+                                                &ck,
+                                                sp.clone(),
+                                                spec.basis(),
+                                            )?;
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(true)
+                        })
+                        .map_err(SlaveError::index)?;
+                    self.outbound.clear_journal_dispatch(checkout_id, op_id);
+                    if central.covers(&to) && !is_reserved(&central, &to) && to.as_str() != "/" {
+                        self.outbound
+                            .mark_dirty(checkout_id, to, DirtyMode::FORCED_SUBTREE);
+                    }
+                    if from_presence == meta::PathPresence::Here
+                        && central.covers(&from)
+                        && !is_reserved(&central, &from)
+                        && from.as_str() != "/"
+                    {
+                        self.outbound
+                            .mark_dirty(checkout_id, from, DirtyMode::FORCED_SUBTREE);
+                    }
+                    self.clear_convergence_cache(checkout_id);
+                    let batch = self.pump_outbound_batch(None)?;
+                    let plan = self.publish_planned_batch(batch)?;
+                    self.pending_hash.extend(plan.hash);
+                    let mut out = plan.send;
+                    if settled_rename {
+                        if let Some(wm) = self.maybe_emit_op_watermark(checkout_id, false)? {
+                            out.push(wm);
+                        }
+                    }
+                    Ok(SlaveStep::Reply(Reply::Send(out)))
+                }
+                Some(FailedDurableOp::Delete { op_id, path }) => {
+                    let (ck, central) = self.checkout_id_central(checkout_id)?;
+                    let settlement = self
+                        .store
+                        .write_batch(|tx| tx.settle_pending_delete(&ck, &path, op_id))
+                        .map_err(SlaveError::index)?;
+                    self.outbound.clear_journal_dispatch(checkout_id, op_id);
+                    self.clear_convergence_cache(checkout_id);
+                    let mut batch = if failure == TransferFailure::DirNotEmpty {
+                        let mut batch = self.pump_outbound_batch(None)?;
+                        if central.covers(&path) && !is_reserved(&central, &path) {
+                            batch
+                                .plan
+                                .send
+                                .push(reconcile::dir_list_request(checkout_id, path));
+                        }
+                        batch
+                    } else {
+                        if central.covers(&path)
+                            && !is_reserved(&central, &path)
+                            && path.as_str() != "/"
+                        {
+                            self.outbound
+                                .mark_dirty(checkout_id, path, DirtyMode::FORCED_SUBTREE);
+                        }
+                        self.pump_outbound_batch(None)?
+                    };
+                    if was_recovery {
+                        batch.check_convergence = true;
+                    }
+                    let plan = self.publish_planned_batch(batch)?;
+                    self.pending_hash.extend(plan.hash);
+                    let mut out = plan.send;
+                    if settlement.is_settled() {
+                        if let Some(wm) = self.maybe_emit_op_watermark(checkout_id, false)? {
+                            out.push(wm);
+                        }
+                    }
+                    Ok(SlaveStep::Reply(Reply::Send(out)))
+                }
+                None => {
+                    let mut batch = self.pump_outbound_batch(None)?;
+                    if was_recovery {
+                        batch.check_convergence = true;
+                    }
+                    let plan = self.publish_planned_batch(batch)?;
+                    self.pending_hash.extend(plan.hash);
+                    Ok(SlaveStep::Reply(Reply::Send(plan.send)))
+                }
+            },
+            FailureDisposition::DeferForReconciliation => {
+                if let Some(op) = failed_op {
+                    self.outbound.set_journal_dispatch_state(
+                        checkout_id,
+                        op.op_id(),
+                        JournalDispatchState::RequiresReconciliation,
+                    );
+                }
+                if matches!(failure, TransferFailure::Wiping) {
+                    let out = self.maybe_emit_convergence_reports()?;
+                    return Ok(SlaveStep::Reply(Reply::Send(out)));
+                }
                 let mut batch = self.pump_outbound_batch(None)?;
                 if was_recovery {
                     batch.check_convergence = true;

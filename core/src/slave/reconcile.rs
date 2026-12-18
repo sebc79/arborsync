@@ -987,6 +987,10 @@ impl Slave {
                     .store
                     .range_pending_outbound(&ck, &child_path)
                     .map_err(SlaveError::index)?;
+                for (_, op) in &entries {
+                    self.outbound
+                        .clear_journal_reconciliation_for(checkout_id, op.op_id());
+                }
                 if self.restore_pending_entries_into(checkout_id, entries, batch)? {
                     self.pump_outbound_batch_into(None, batch)?;
                 }
@@ -1270,7 +1274,7 @@ fn into_slave_walk_err(err: WalkError<crate::storage::RedbStoreError>) -> SlaveE
     }
 }
 
-fn dir_list_request(checkout_id: &str, path: CanonicalPath) -> ProtocolMessage {
+pub(super) fn dir_list_request(checkout_id: &str, path: CanonicalPath) -> ProtocolMessage {
     ProtocolMessage::DirListRequest {
         checkout_id: checkout_id.into(),
         path,

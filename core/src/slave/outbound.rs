@@ -671,7 +671,7 @@ impl Slave {
             if is_pure_delete_replay {
                 let any_ready = blocking_ops
                     .iter()
-                    .any(|(_, op)| self.outbound.is_journal_op_ready(op.op_id()));
+                    .any(|(_, op)| self.outbound.is_journal_op_ready(checkout_id, op.op_id()));
                 return Ok(if any_ready {
                     Admission::Allowed
                 } else {

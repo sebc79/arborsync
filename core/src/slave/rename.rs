@@ -402,7 +402,10 @@ impl Slave {
                     && !dest_policy.source_shielded
                     && dest_policy.outbound == OutboundMode::Steady;
                 if dest_policy_ok {
-                    if !self.outbound.is_journal_op_ready(pending.op_id()) {
+                    if !self
+                        .outbound
+                        .is_journal_op_ready(checkout_id, pending.op_id())
+                    {
                         return Ok(Admission::Blocked);
                     }
                     if !same_dest

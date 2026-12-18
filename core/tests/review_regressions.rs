@@ -21237,8 +21237,10 @@ fn failed_transfer_does_not_loop_retry_until_resubscribed() {
         "replayed Rename must settle cleanly after SubscribeAck"
     );
 
-    // 2. Permanent failures (InvalidRename, ReservedName) on a subscribed
-    //    checkout must transition to RequiresReconciliation and emit 0 retries.
+    // 2. Permanent structural failures (`InvalidRename`, `ReservedName`) on a
+    //    subscribed checkout execute `RetireAndReconcile`: 0 retries of the
+    //    refused op, permanently invalid journal rows are retired, and `/src/p2`
+    //    progresses cleanly to `FileAnnounce`.
     let _p_meta = a.seed_remote_file("src", "/src/p", b"hello-p");
     fs::rename(local.join("p"), local.join("p2")).unwrap();
     let ren_p = a
@@ -21267,18 +21269,38 @@ fn failed_transfer_does_not_loop_retry_until_resubscribed() {
         TransferFailure::InvalidRename,
     ));
     assert!(
-        after_invalid.is_empty(),
-        "InvalidRename must NOT trigger immediate retry loop: {after_invalid:?}"
+        !after_invalid
+            .iter()
+            .any(|m| matches!(m, ProtocolMessage::Rename { .. })),
+        "InvalidRename must emit ZERO Rename retries: {after_invalid:?}"
     );
     assert!(
-        a.note_local("src", LocalEvent::Changed(p("/src/p2")))
-            .unwrap()
-            .is_empty(),
-        "local event must NOT retry InvalidRename op"
+        after_invalid.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::FileAnnounce { path, .. } if path == &p("/src/p2")
+        )),
+        "InvalidRename must retire the refused Rename and allow /src/p2 to progress to FileAnnounce: {after_invalid:?}"
     );
     assert!(
-        a.finish_crawl().unwrap().is_empty(),
-        "pump must NOT retry InvalidRename op"
+        !matches!(
+            store.get_pending_outbound(&ck, &p("/src/p")).unwrap(),
+            Some(arborsync_core::storage::DurableOutboundOp::Rename(_))
+        ),
+        "permanently invalid PendingRename(/src/p -> /src/p2) must be retired"
+    );
+    let after_p2_change = a.note_local("src", LocalEvent::Changed(p("/src/p2"))).unwrap();
+    assert!(
+        !after_p2_change
+            .iter()
+            .any(|m| matches!(m, ProtocolMessage::Rename { .. })),
+        "local event must NOT retry InvalidRename op: {after_p2_change:?}"
+    );
+    let after_p2_pump = a.finish_crawl().unwrap();
+    assert!(
+        !after_p2_pump
+            .iter()
+            .any(|m| matches!(m, ProtocolMessage::Rename { .. })),
+        "pump must NOT retry InvalidRename op: {after_p2_pump:?}"
     );
 
     let _q_meta = a.seed_remote_file("src", "/src/q", b"hello-q");
@@ -21303,6 +21325,10 @@ fn failed_transfer_does_not_loop_retry_until_resubscribed() {
     assert!(
         after_reserved.is_empty(),
         "ReservedName must NOT trigger immediate retry loop: {after_reserved:?}"
+    );
+    assert!(
+        store.get_pending_outbound(&ck, &p("/src/q")).unwrap().is_none(),
+        "permanently invalid PendingDelete(/src/q) must be retired"
     );
     assert!(
         a.note_local("src", LocalEvent::Removed(p("/src/q")))
@@ -21864,7 +21890,13 @@ fn rescan_only_delete_with_mismatching_root_ack_and_recreation_converges() {
             "/src/x",
             TransferFailure::RecoveryInProgress,
         ));
-        let (_, _) = a.cancel_source_recovery("src").unwrap();
+        let _ = a.send_and_drain(ProtocolMessage::RecoveryState {
+            entries: vec![arborsync_core::recovery::RecoveryEntry::aborted(
+                p("/src"),
+                arborsync_core::recovery::EpochId::from_bytes([1; 16]),
+                1,
+            )],
+        });
         let _ = a.send_and_drain(root_ack(
             "src",
             "/src",

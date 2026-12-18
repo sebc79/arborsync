@@ -410,7 +410,12 @@ impl Slave {
         checkout_id: &str,
     ) -> Result<(bool, Vec<ProtocolMessage>), SlaveError> {
         let (ck, central) = self.checkout_id_central(checkout_id)?;
-        let had = self.checkout(checkout_id)?.source_state.source().is_some();
+        let removed_prefix = self
+            .checkout(checkout_id)?
+            .source_state
+            .source()
+            .map(|sr| sr.prefix.clone());
+        let had = removed_prefix.is_some();
         self.store
             .delete_source_recovery(&ck)
             .map_err(SlaveError::index)?;
@@ -420,7 +425,10 @@ impl Slave {
             checkout.last_reported_convergence.clear();
         }
         self.outbound.clear_recovery(checkout_id);
-        self.outbound.clear_journal_recovery_blocks();
+        if let Some(prefix) = removed_prefix {
+            self.outbound
+                .clear_journal_recovery_blocks_for(checkout_id, &prefix);
+        }
         let mut out = Vec::new();
         if self.subscribed {
             out.push(self.epoch_report());
@@ -710,7 +718,8 @@ impl Slave {
                                 checkout.recovery_fences.retain(|f| f.prefix != entry.prefix);
                             }
                             self.outbound.clear_recovery(id);
-                            self.outbound.clear_journal_recovery_blocks();
+                            self.outbound
+                                .clear_journal_recovery_blocks_for(id, &entry.prefix);
                             continue;
                         }
                         if shielded {
@@ -725,7 +734,8 @@ impl Slave {
                             let checkout = self.checkout_mut(id)?;
                             checkout.recovery_fences.retain(|f| f.prefix != entry.prefix);
                             checkout.quarantined_prefixes.remove(&entry.prefix);
-                            self.outbound.clear_journal_recovery_blocks();
+                            self.outbound
+                                .clear_journal_recovery_blocks_for(id, &entry.prefix);
                             continue;
                         }
 
@@ -758,8 +768,11 @@ impl Slave {
                 }
                 WireRecoveryKind::Aborted => {
                     for id in &ids {
-                        let ck = self.checkout(id)?.id.clone();
-                        let updated_sr = {
+                        let (ck, central) = self.checkout_id_central(id)?;
+                        if !prefixes_overlap(&central, &entry.prefix) {
+                            continue;
+                        }
+                        let (updated_sr, still_covered) = {
                             let checkout = self.checkout_mut(id)?;
                             checkout.recovery_fences.retain(|f| {
                                 !(f.prefix == entry.prefix
@@ -775,14 +788,23 @@ impl Slave {
                                         == Some(entry.epoch_id)
                                         || sr.active_epoch_id == Some(entry.epoch_id))
                             });
-                            if matches_source {
+                            let updated_sr = if matches_source {
                                 checkout.clear_source_runtime();
                                 let sr = checkout.source_state.source_mut().expect("checked");
                                 sr.active_epoch_id = None;
                                 Some(sr.clone())
                             } else {
                                 None
-                            }
+                            };
+                            let still_covered = checkout
+                                .recovery_fences
+                                .iter()
+                                .any(|f| prefixes_overlap(&f.prefix, &entry.prefix))
+                                || checkout
+                                    .source_state
+                                    .source()
+                                    .is_some_and(|sr| prefixes_overlap(&sr.prefix, &entry.prefix));
+                            (updated_sr, still_covered)
                         };
                         if let Some(sr) = updated_sr {
                             self.outbound.clear_recovery(id);
@@ -790,7 +812,10 @@ impl Slave {
                                 .put_source_recovery(&ck, &sr)
                                 .map_err(SlaveError::index)?;
                         }
-                        self.outbound.clear_journal_recovery_blocks();
+                        if !still_covered {
+                            self.outbound
+                                .clear_journal_recovery_blocks_for(id, &entry.prefix);
+                        }
                     }
                 }
             }
@@ -850,8 +875,9 @@ impl Slave {
             checkout.quarantined_prefixes.remove(&ep.prefix);
             checkout.no_sidecar_prefixes.remove(&ep.prefix);
             checkout.last_reported_convergence.clear();
+            self.outbound
+                .clear_journal_recovery_blocks_for(checkout_id, &ep.prefix);
         }
-        self.outbound.clear_journal_recovery_blocks();
         let out = if self.subscribed {
             self.maybe_emit_convergence_reports()?
         } else {
