@@ -23,6 +23,7 @@ Master and slave communicate over **QUIC** (default) or **TCP with yamux stream 
   - TCP+yamux ALPN: `arborsync-tcp-v2`
 - **Streams**: Each session opens one long-lived bidirectional **control stream** (length-prefixed `Envelope` frames) and any number of unidirectional **bulk streams** (content-addressed chunk transfers).
 - **Allowlist & Rate Limiting**: Master enforces a live `PeerAllowlist` during the TLS handshake (hot-reloaded on `SIGHUP` or config file change; revoked peers are disconnected immediately) plus per-IP connection attempt rate limiting.
+- **Sleep and wake**: Slaves poll wall-clock vs. monotonic-clock drift every 2 s in both the active session loop and the reconnect backoff loop (exponential backoff from 1 s, capped at 15 s). If `wall_elapsed > mono_elapsed + 5s` (host suspend/wake; backward wall-clock steps do not trigger), the slave closes any stale connection (`host_wake`), resets reconnect backoff to 1 s, reconnects immediately, and queues a local rescan of every checkout.
 
 ### 1.3 Prefix ACLs & Control Socket
 - Each slave entry in `master.toml` lists one or more `public_keys` and `allowed_prefixes` (canonical paths).

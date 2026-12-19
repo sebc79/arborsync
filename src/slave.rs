@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Context;
 use arborsync_core::LocalEvent;
@@ -33,7 +33,9 @@ type SlaveHandle = Actor<Slave>;
 type ControlOutboundSlot = Arc<Mutex<Option<UnboundedSender<Vec<ProtocolMessage>>>>>;
 
 const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
-const MAX_BACKOFF: Duration = Duration::from_secs(60);
+const MAX_BACKOFF: Duration = Duration::from_secs(15);
+const WAKE_TICK: Duration = Duration::from_secs(2);
+const WAKE_DRIFT: Duration = Duration::from_secs(5);
 const MAX_QUEUED_LOCAL_EVENTS: usize = 4096;
 const MAX_URGENT_BURST: usize = 8;
 
@@ -52,9 +54,7 @@ enum Work {
     Rescan { checkout: String },
 }
 
-enum SessionExit {
-    Shutdown,
-}
+enum SessionExit { Shutdown, HostWake }
 
 struct WatcherEntry {
     handle: WatchHandle,
@@ -315,6 +315,36 @@ impl ReconnectBackoff {
     }
 }
 
+struct WakeDetector {
+    wall: SystemTime,
+    mono: Instant,
+    tick: Option<tokio::time::Interval>,
+}
+impl WakeDetector {
+    fn new() -> Self { Self { wall: SystemTime::now(), mono: Instant::now(), tick: None } }
+    fn check(&mut self) -> bool { self.check_at(SystemTime::now(), Instant::now()) }
+    fn check_at(&mut self, wall: SystemTime, mono: Instant) -> bool {
+        let mono_elapsed = mono.saturating_duration_since(self.mono);
+        let wall_elapsed = wall.duration_since(self.wall).unwrap_or(Duration::ZERO);
+        (self.wall, self.mono) = (wall, mono);
+        wall_elapsed > mono_elapsed.saturating_add(WAKE_DRIFT)
+    }
+    async fn wait(&mut self) {
+        loop {
+            let tick = self.tick.get_or_insert_with(|| tokio::time::interval(WAKE_TICK));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            tick.tick().await;
+            if self.check() { return; }
+        }
+    }
+}
+
+fn on_host_wake<'a>(backoff: &mut ReconnectBackoff, checkouts: impl IntoIterator<Item = &'a str>, work_tx: &WorkSender) {
+    log::info!("host wake detected; reconnecting and rescanning checkouts");
+    backoff.reset();
+    for ck in checkouts { let _ = work_tx.send(Work::Rescan { checkout: ck.into() }); }
+}
+
 struct SessionConnGuard {
     endpoint: ClientEndpoint,
     conn: Connection,
@@ -379,46 +409,48 @@ async fn run_async(config: Option<PathBuf>, safe_mode: bool) -> anyhow::Result<(
     watchers.spawn_many(watched.into_iter().map(|(id, _, _)| id), &slave, &work_tx).await;
     let mut reload = ReloadTrigger::new(config_path.clone())?;
     let mut backoff = ReconnectBackoff::new();
+    let mut wake = WakeDetector::new();
 
     'outer: loop {
-        if shutdown.is_triggered() {
-            break;
-        }
-        let err = match session(
+        if shutdown.is_triggered() { break; }
+        let err_text = match session(
             &secret, &slave, &control_out, &mut work_rx, &mut reload,
-            &config_path, &work_tx, &mut watchers, &mut backoff, &mut shutdown,
+            &config_path, &work_tx, &mut watchers, &mut backoff, &mut wake, &mut shutdown,
         ).await {
             Ok(SessionExit::Shutdown) => break,
-            Err(err) => err,
+            Ok(SessionExit::HostWake) => None,
+            Err(err) => { let t = format!("{err:#}"); log::warn!("{t}"); Some(t) }
         };
         work_rx.set_offline(true);
-        let err_text = format!("{err:#}");
-        log::warn!("{err_text}");
-        let status_every = slave
-            .call(move |s| {
-                s.reset_session_state();
-                s.note_status_error(None, err_text);
-                s.status_interval_seconds()
-            })
-            .await;
-        let reconnect_sleep = tokio::time::sleep(backoff.next_delay());
-        tokio::pin!(reconnect_sleep);
-        let mut status_clock = crate::status::Clock::new(status_every);
-        loop {
-            tokio::select! {
-                _ = shutdown.recv() => break 'outer,
-                _ = &mut reconnect_sleep => break,
-                _ = status_clock.tick() => {
-                    let _ = emit_slave_status(&slave, LinkState::offline(work_rx.len())).await;
-                }
-                _ = reload.next() => {
-                    if let Some(plan) = reload_slave_from_disk(&config_path, &slave, &work_tx, &mut watchers).await {
-                        status_clock.set_interval(plan.status_interval_seconds);
+        let mut woke = err_text.is_none() || wake.check();
+        let status_every = slave.call(move |s| {
+            s.reset_session_state();
+            if let Some(t) = err_text { s.note_status_error(None, t); }
+            s.status_interval_seconds()
+        }).await;
+        if !woke {
+            let reconnect_sleep = tokio::time::sleep(backoff.next_delay());
+            tokio::pin!(reconnect_sleep);
+            let mut status_clock = crate::status::Clock::new(status_every);
+            loop {
+                tokio::select! {
+                    _ = shutdown.recv() => break 'outer,
+                    _ = &mut reconnect_sleep => break,
+                    _ = wake.wait() => { woke = true; break; }
+                    _ = status_clock.tick() => {
+                        let _ = emit_slave_status(&slave, LinkState::offline(work_rx.len())).await;
                     }
-                    break;
+                    _ = reload.next() => {
+                        if let Some(plan) = reload_slave_from_disk(&config_path, &slave, &work_tx, &mut watchers).await {
+                            status_clock.set_interval(plan.status_interval_seconds);
+                        }
+                        break;
+                    }
                 }
             }
+            woke = woke || wake.check();
         }
+        if woke { on_host_wake(&mut backoff, watchers.entries.keys().map(String::as_str), &work_tx); }
     }
 
     watchers.stop_all();
@@ -559,6 +591,7 @@ async fn session(
     work_tx: &WorkSender,
     watchers: &mut CheckoutWatchers,
     backoff: &mut ReconnectBackoff,
+    wake: &mut WakeDetector,
     shutdown: &mut crate::Shutdown,
 ) -> anyhow::Result<SessionExit> {
     let Some(OpenedSession {
@@ -591,6 +624,7 @@ async fn session(
         let frame = tokio::select! {
             biased;
             _ = shutdown.recv() => { conn_guard.reason = b"shutdown"; return Ok(SessionExit::Shutdown); }
+            _ = wake.wait() => { conn_guard.reason = b"host_wake"; return Ok(SessionExit::HostWake); }
             Some(err) = write_err_rx.recv() => return Err(err.into()),
             frame = tokio::time::timeout_at(deadline, transport::read_frame(&mut recv)) => {
                 frame.map_err(|_| anyhow::anyhow!("initial SubscribeAck timed out"))??
@@ -636,6 +670,7 @@ async fn session(
                 let _ = tokio::time::timeout(Duration::from_millis(500), endpoint.wait_idle()).await;
                 return Ok(SessionExit::Shutdown);
             }
+            _ = wake.wait() => { conn_guard.reason = b"host_wake"; return Ok(SessionExit::HostWake); }
             frame = transport::read_frame(&mut recv) => {
                 let msg = frame?;
                 if matches!(msg, ProtocolMessage::SubscribeAck { .. }) {
@@ -1213,13 +1248,84 @@ mod tests {
     #[test]
     fn reconnect_backoff_grows_caps_and_resets_after_subscribe_ack() {
         let mut backoff = ReconnectBackoff::new();
-        let expected = [1, 2, 4, 8, 16, 32, 60, 60];
+        let expected = [1, 2, 4, 8, 15, 15];
         for secs in expected {
             assert_eq!(backoff.next_delay(), Duration::from_secs(secs));
         }
         backoff.reset();
         assert_eq!(backoff.next_delay(), Duration::from_secs(1));
         assert_eq!(backoff.next_delay(), Duration::from_secs(2));
+    }
+
+    #[test]
+    fn wake_detector_triggers_only_above_drift_threshold() {
+        let mut wall = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        let mut mono = Instant::now();
+        let mut wake = WakeDetector { wall, mono, tick: None };
+
+        // Normal 2 s tick -> false
+        wall += Duration::from_secs(2);
+        mono += Duration::from_secs(2);
+        assert!(!wake.check_at(wall, mono));
+
+        // 4 s extra wall drift (6 s wall vs 2 s mono) -> false
+        wall += Duration::from_secs(6);
+        mono += Duration::from_secs(2);
+        assert!(!wake.check_at(wall, mono));
+
+        // Exact 5 s drift (7 s wall vs 2 s mono) -> false
+        wall += Duration::from_secs(7);
+        mono += Duration::from_secs(2);
+        assert!(!wake.check_at(wall, mono));
+
+        // >5 s drift (8 s wall vs 2 s mono) -> true
+        wall += Duration::from_secs(8);
+        mono += Duration::from_secs(2);
+        assert!(wake.check_at(wall, mono));
+
+        // Subsequent normal tick after wake -> false (baseline advanced)
+        wall += Duration::from_secs(2);
+        mono += Duration::from_secs(2);
+        assert!(!wake.check_at(wall, mono));
+
+        // Backward wall-clock jump (NTP adjustment) -> false
+        wall -= Duration::from_secs(30);
+        mono += Duration::from_secs(2);
+        assert!(!wake.check_at(wall, mono));
+
+        // Normal tick after backward jump -> false (baseline updated to stepped-back wall)
+        wall += Duration::from_secs(2);
+        mono += Duration::from_secs(2);
+        assert!(!wake.check_at(wall, mono));
+
+        // Barely above 5 s drift (7.001 s wall vs 2 s mono) -> true
+        wall += Duration::from_millis(7_001);
+        mono += Duration::from_secs(2);
+        assert!(wake.check_at(wall, mono));
+    }
+
+    #[tokio::test]
+    async fn host_wake_resets_backoff_and_queues_rescan_for_all_checkouts() {
+        let mut backoff = ReconnectBackoff::new();
+        for _ in 0..4 {
+            backoff.next_delay();
+        }
+        assert_eq!(backoff.next_delay(), MAX_BACKOFF);
+
+        let (tx, mut rx) = work_channel(8);
+        on_host_wake(&mut backoff, ["src", "docs"], &tx);
+        assert_eq!(backoff.next_delay(), INITIAL_BACKOFF);
+
+        rx.set_offline(false);
+        let mut rescans = HashSet::new();
+        for _ in 0..2 {
+            match rx.recv().await.unwrap() {
+                Work::Rescan { checkout } => { rescans.insert(checkout); }
+                other => panic!("expected Rescan on wake, got {other:?}"),
+            }
+        }
+        assert_eq!(rescans, HashSet::from(["src".to_string(), "docs".to_string()]));
+        assert_eq!(rx.len(), 0);
     }
 
     #[tokio::test]
