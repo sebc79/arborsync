@@ -542,8 +542,16 @@ fn hashed_siblings_announce_with_matching_index_rows() {
     assert_eq!(slave.last_synced("src", &p("/src/a.txt")).unwrap(), None);
 }
 
+fn running_as_root() -> bool {
+    unsafe { libc::geteuid() == 0 }
+}
+
 #[test]
 fn cas_reject_after_a_failed_rename_undo_clears_the_path_that_still_has_the_bytes() {
+    if running_as_root() {
+        eprintln!("skipping permission-denied rename-undo test under root (geteuid() == 0)");
+        return;
+    }
     let sandbox = SyncSandbox::new();
     let mut slave = alice_slave(&sandbox, MemoryContent::new());
     slave.seed_local_src("locked/old.txt", b"loser");
@@ -629,6 +637,10 @@ fn reload_overlap_failure_keeps_index_and_cfg() {
 
 #[test]
 fn failed_apply_does_not_suppress_subsequent_local_change() {
+    if running_as_root() {
+        eprintln!("skipping unreadable-blocker apply test under root (geteuid() == 0)");
+        return;
+    }
     let sandbox = SyncSandbox::new();
     let mut slave = alice_slave(&sandbox, MemoryContent::with_bodies(&[b"hello"]));
     let local = slave.local("src");
@@ -653,6 +665,7 @@ fn failed_apply_does_not_suppress_subsequent_local_change() {
 fn open_indexes_brand_new_checkout_with_consistent_dir_nodes() {
     let sandbox = SyncSandbox::new();
     let local = sandbox.add_checkout("dev-alice", "src");
+    std::fs::set_permissions(&local, std::fs::Permissions::from_mode(0o755)).unwrap();
     sandbox.tree(&local).file("hello.txt", b"hello");
     let store = mem_store();
     let ck = CheckoutId::new("src");
@@ -1064,6 +1077,10 @@ fn slave_on_rename_rejects_self_descendant_and_checks_live_meta_and_can_move_loc
 
 #[test]
 fn cas_reject_on_rename_from_with_failed_undo_targets_from_not_to() {
+    if running_as_root() {
+        eprintln!("skipping permission-denied rename-undo test under root (geteuid() == 0)");
+        return;
+    }
     let sandbox = SyncSandbox::new();
     let mut slave = alice_slave(&sandbox, MemoryContent::new());
     slave.seed_local_src("locked/old.txt", b"loser");
@@ -1195,6 +1212,7 @@ fn mkdir_nested_in_same_window_defers_duplicate_dir_announce_until_cas_accept() 
     let mut slave = alice_slave(&sandbox, MemoryContent::new());
     let local = slave.local("src");
     sandbox.tree(&local).mkdir("a/b");
+    std::fs::set_permissions(local.join("a/b"), std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let first = slave.note_local("src", LocalEvent::Changed(p("/src/a"))).unwrap();
     let (first_id, first_b, basis) = first

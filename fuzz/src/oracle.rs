@@ -345,9 +345,6 @@ fn apply_one(fold: &mut Fold, basis: &[TreeSnap], op: DiskOp, snap: LocalSnap) {
         return;
     };
     match op {
-        DiskOp::RetouchSameStamp { actor, path, .. } => {
-            write_node(actor_tree_mut(fold, actor), &path, body);
-        }
         DiskOp::Special { actor, path, kind } => {
             let residue = match kind {
                 crate::schedule::SpecialFile::Fifo => Residue::Fifo,
@@ -373,6 +370,7 @@ fn apply_one(fold: &mut Fold, basis: &[TreeSnap], op: DiskOp, snap: LocalSnap) {
             );
         }
         DiskOp::Put { actor, path, .. }
+        | DiskOp::RetouchSameStamp { actor, path, .. }
         | DiskOp::Symlink { actor, path, .. }
         | DiskOp::EscapeLink { actor, path, .. } => publish_body(fold, basis, actor, &path, body),
         DiskOp::Chmod { actor, path, mode } => match actor {
@@ -1093,7 +1091,7 @@ mod tests {
     }
 
     #[test]
-    fn retouch_same_stamp_slave_keeps_old_bytes() {
+    fn retouch_same_stamp_slave_syncs_new_bytes() {
         let hello = path("hello.txt");
         let mode = UnixMode::new(0o644).unwrap();
         let mtime = MtimeNs::new(10);
@@ -1125,24 +1123,24 @@ mod tests {
 
         let projection = project(&intent);
         let master = tree(vec![(hello.clone(), file(b"new!", 0o644, 10))]);
-        let slave_old = tree(vec![(hello.clone(), file(b"old!", 0o644, 10))]);
-        let kept = Observed {
-            master: view(master.clone(), vec![], "-"),
-            slaves: vec![view(slave_old, vec![], "-")],
-            yard: [0; 32],
-            dead: vec![],
-        };
-        assert_eq!(judge(&projection, &kept), None);
-
         let slave_new = tree(vec![(hello.clone(), file(b"new!", 0o644, 10))]);
         let replicated = Observed {
-            master: view(master, vec![], "-"),
+            master: view(master.clone(), vec![], "-"),
             slaves: vec![view(slave_new, vec![], "-")],
             yard: [0; 32],
             dead: vec![],
         };
+        assert_eq!(judge(&projection, &replicated), None);
+
+        let slave_old = tree(vec![(hello.clone(), file(b"old!", 0o644, 10))]);
+        let kept = Observed {
+            master: view(master, vec![], "-"),
+            slaves: vec![view(slave_old, vec![], "-")],
+            yard: [0; 32],
+            dead: vec![],
+        };
         assert_eq!(
-            judge(&projection, &replicated),
+            judge(&projection, &kept),
             Some(Finding::Mismatch {
                 actor: "slave:0".into(),
                 path: "hello.txt".into(),

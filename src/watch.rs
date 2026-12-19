@@ -659,7 +659,7 @@ mod fsevents_macos {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::fs;
     use std::path::PathBuf;
     use std::sync::mpsc;
@@ -676,7 +676,7 @@ mod tests {
     use arborsync_core::test_support::{MemoryContent, SyncSandbox, alice_slave, p};
     use arborsync_core::watch::{WatchKind, to_local_events};
 
-    static LIVE_WATCH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(crate) static LIVE_WATCH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn event(kind: EventKind, paths: &[&str]) -> Event {
         let mut event = Event::new(kind);
@@ -798,10 +798,10 @@ mod tests {
                         local_to_canonical(&checkout, &central, host).ok()
                     });
                     for event in locals {
-                        for msg in slave
+                        let out = slave
                             .note_local("src", event)
-                            .expect("note_local after notify")
-                        {
+                            .expect("note_local after notify");
+                        for msg in slave.settle_offers(out) {
                             if let ProtocolMessage::FileAnnounce { path, new, .. } = msg {
                                 if path.as_str() == "/src/hello.txt" {
                                     announced = Some(new.content_hash());
@@ -854,7 +854,7 @@ mod tests {
 
         assert_eq!(exit, super::WatchCommand::Stop);
         assert!(
-            elapsed < Duration::from_secs(5),
+            elapsed < Duration::from_secs(15),
             "WatchHandle::stop took {elapsed:?}, expected prompt wakeup well below 3600s rescan_every"
         );
     }

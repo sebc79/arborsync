@@ -1132,6 +1132,7 @@ mod tests {
         tokio::task::yield_now().await;
         assert!(!waiter.is_finished(), "waiter should sleep while outbox is empty");
 
+        let seq0 = master.call(|st| st.master_seq().unwrap()).await;
         let central_root = sandbox.central_root();
         sandbox
             .tree(&central_root)
@@ -1148,11 +1149,30 @@ mod tests {
 
         let msgs = master.call(|st| st.poll(ALICE)).await;
         assert!(
-            msgs.iter().any(|msg| matches!(
-                msg,
-                ProtocolMessage::FileAnnounce { path, .. } if path == &p("/src/wake.txt")
-            )),
-            "expected FileAnnounce for /src/wake.txt, got {msgs:?}"
+            matches!(&msgs[..], [ProtocolMessage::ChangesAvailable { master_seq }] if *master_seq > seq0),
+            "expected ChangesAvailable after /src/wake.txt, got {msgs:?}"
+        );
+        let reply = master
+            .call(move |st| {
+                st.handle_session(
+                    1,
+                    ALICE,
+                    ProtocolMessage::GetChanges {
+                        checkout_id: "src".into(),
+                        since_seq: seq0,
+                        limit: 1024,
+                    },
+                )
+            })
+            .await
+            .unwrap();
+        let Reply::Send(ProtocolMessage::ChangesResponse { entries, .. }) = reply else {
+            panic!("expected ChangesResponse, got {reply:?}");
+        };
+        assert!(
+            entries.iter().any(|entry| entry.path == p("/src/wake.txt")
+                && matches!(entry.kind, arborsync_core::protocol::ChangeKind::Present(_))),
+            "expected /src/wake.txt in change feed, got {entries:?}"
         );
     }
 
@@ -1277,6 +1297,7 @@ mod tests {
             .await
             .unwrap();
         let _ = master.call(|st| st.poll(ALICE)).await;
+        let seq0 = master.call(|st| st.master_seq().unwrap()).await;
 
         std::fs::remove_file(root.join("src/swap")).unwrap();
         for i in 0..4 {
@@ -1331,11 +1352,33 @@ mod tests {
         for (i, h) in child_hashes.into_iter().enumerate() {
             assert_eq!(h, hash_bytes(format!("child-{i}").as_bytes()));
         }
-        let mut announced: Vec<String> = outbox
+        assert!(
+            matches!(&outbox[..], [ProtocolMessage::ChangesAvailable { master_seq }] if *master_seq > seq0),
+            "expected ChangesAvailable after hash pump, got {outbox:?}"
+        );
+        let reply = master
+            .call(move |st| {
+                st.handle(
+                    ALICE,
+                    ProtocolMessage::GetChanges {
+                        checkout_id: "src".into(),
+                        since_seq: seq0,
+                        limit: 1024,
+                    },
+                )
+            })
+            .await
+            .unwrap();
+        let Reply::Send(ProtocolMessage::ChangesResponse { entries, .. }) = reply else {
+            panic!("expected ChangesResponse, got {reply:?}");
+        };
+        let mut announced: Vec<String> = entries
             .into_iter()
-            .filter_map(|msg| match msg {
-                ProtocolMessage::FileAnnounce { path, .. } => Some(path.as_str().to_string()),
-                _ => None,
+            .filter_map(|entry| match entry.kind {
+                arborsync_core::protocol::ChangeKind::Present(_) => {
+                    Some(entry.path.as_str().to_string())
+                }
+                arborsync_core::protocol::ChangeKind::Deleted => None,
             })
             .collect();
         announced.sort();
@@ -1348,7 +1391,7 @@ mod tests {
         ] {
             assert!(
                 announced.iter().any(|p| p == expected),
-                "expected fanout for {expected}, got {announced:?}"
+                "expected change feed entry for {expected}, got {announced:?}"
             );
         }
     }

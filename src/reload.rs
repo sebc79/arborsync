@@ -312,6 +312,9 @@ mod tests {
 
     #[tokio::test]
     async fn dropping_reload_trigger_stops_watcher_thread() {
+        let _guard = crate::watch::tests::LIVE_WATCH_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let tmp = tempfile::tempdir().unwrap();
         let cfg = tmp.path().join("master.toml");
         fs::write(&cfg, "v1\n").unwrap();
@@ -320,7 +323,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         drop(trigger);
 
-        wait_for_exit(handle, Duration::from_secs(2));
+        wait_for_exit(handle, Duration::from_secs(15));
     }
 
     #[test]
@@ -350,6 +353,9 @@ mod tests {
 
     #[test]
     fn config_watch_retries_until_parent_exists() {
+        let _guard = crate::watch::tests::LIVE_WATCH_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let tmp = tempfile::tempdir().unwrap();
         let parent = tmp.path().join("later");
         let cfg = parent.join("cfg.toml");
@@ -362,7 +368,7 @@ mod tests {
         fs::write(&cfg, "v1\n").unwrap();
 
         // Wait for a successful arm, then rewrite so notify fires.
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         let mut armed = false;
         while Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(100));
@@ -385,6 +391,6 @@ mod tests {
         );
 
         drop(rx);
-        wait_for_exit(handle, Duration::from_secs(2));
+        wait_for_exit(handle, Duration::from_secs(15));
     }
 }

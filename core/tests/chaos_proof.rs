@@ -1422,3 +1422,89 @@ fn review_probe_dropped_fanout_delete_online() {
     c.quiesce_and_assert_converged(30);
     c.assert_deleted_everywhere(&p("/src/bp.txt"));
 }
+
+// ---- second-review probes ----
+#[test]
+fn review2_probe_dir_chmod_after_many_children_offline() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut c = review_cluster();
+    c.quiesce_and_assert_converged(20);
+    c.disconnect_slave(BOB);
+    for i in 0..300 {
+        c.local_write(Target::Master, &p(&format!("/src/d/f{i:03}.txt")), WriteKind::File(format!("v{i}").as_bytes()));
+    }
+    let host = c.central_root.join("src/d");
+    fs::set_permissions(&host, fs::Permissions::from_mode(0o700)).unwrap();
+    c.notify_local(Target::Master, LocalEvent::Metadata(p("/src/d")));
+    c.quiesce_online(30);
+    c.connect_slave(BOB);
+    c.quiesce_and_assert_converged(40);
+    let bob_src = c.slave_checkout_paths(BOB, "src").1;
+    let n = fs::read_dir(bob_src.join("d")).map(|r| r.count()).unwrap_or(0);
+    let mode = fs::metadata(bob_src.join("d")).map(|m| m.permissions().mode() & 0o777).unwrap_or(0);
+    eprintln!("PROBE2 chmod-after-children: bob has {n} files, mode {mode:o}");
+    assert_eq!((n, mode), (300, 0o700));
+}
+
+#[test]
+fn review2_probe_master_dir_rename_many_offline() {
+    let mut c = review_cluster();
+    c.quiesce_and_assert_converged(20);
+    for i in 0..300 {
+        c.local_write(Target::Slave(ALICE, "src"), &p(&format!("/src/a/f{i:03}.txt")), WriteKind::File(format!("r{i}").as_bytes()));
+    }
+    c.quiesce_and_assert_converged(60);
+    c.disconnect_slave(BOB);
+    fs::rename(c.central_root.join("src/a"), c.central_root.join("src/b")).unwrap();
+    c.notify_local(Target::Master, LocalEvent::Renamed { from: p("/src/a"), to: p("/src/b") });
+    c.quiesce_online(30);
+    c.connect_slave(BOB);
+    c.quiesce_and_assert_converged(60);
+    let bob_src = c.slave_checkout_paths(BOB, "src").1;
+    let nb = fs::read_dir(bob_src.join("b")).map(|r| r.count()).unwrap_or(0);
+    let na = bob_src.join("a").exists();
+    let conflicts = bob_src.join(".arborsync-conflicts").exists();
+    fn count(d: &Path) -> usize { fs::read_dir(d).map(|r| r.flatten().map(|e| if e.path().is_dir() { count(&e.path()) } else { 1 }).sum()).unwrap_or(0) }
+    eprintln!("PROBE2 dir-rename: bob b/ has {nb}, a exists {na}, conflicts dir {conflicts}, conflict files {}", count(&bob_src.join(".arborsync-conflicts")));
+    assert_eq!((nb, na), (300, false));
+}
+
+#[test]
+fn review2_probe_type_change_dir_to_file_offline() {
+    let mut c = review_cluster();
+    c.quiesce_and_assert_converged(20);
+    for i in 0..300 {
+        c.local_write(Target::Slave(ALICE, "src"), &p(&format!("/src/x/f{i:03}.txt")), WriteKind::File(b"z"));
+    }
+    c.quiesce_and_assert_converged(60);
+    c.disconnect_slave(BOB);
+    c.local_delete(Target::Master, &p("/src/x"));
+    c.local_write(Target::Master, &p("/src/x"), WriteKind::File(b"now a file"));
+    c.quiesce_online(30);
+    c.connect_slave(BOB);
+    c.quiesce_and_assert_converged(60);
+    let bob_src = c.slave_checkout_paths(BOB, "src").1;
+    let got = fs::read(bob_src.join("x")).ok();
+    eprintln!("PROBE2 dir->file: bob x = {:?}", got.as_deref().map(String::from_utf8_lossy));
+    assert_eq!(got.as_deref(), Some(&b"now a file"[..]));
+}
+
+#[test]
+fn review2_probe_staging_retention() {
+    let mut c = review_cluster();
+    c.quiesce_and_assert_converged(20);
+    let big: Vec<u8> = (0..4_000_000u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+    c.local_write(Target::Slave(ALICE, "src"), &p("/src/big.bin"), WriteKind::File(&big));
+    c.quiesce_and_assert_converged(40);
+    c.local_delete(Target::Slave(ALICE, "src"), &p("/src/big.bin"));
+    c.quiesce_and_assert_converged(40);
+    fn du(d: &Path) -> (u64, usize) {
+        let mut s = (0, 0);
+        if let Ok(rd) = fs::read_dir(d) { for e in rd.flatten() { let p = e.path(); if p.is_dir() { let (a, b) = du(&p); s.0 += a; s.1 += b; } else { s.0 += e.metadata().map(|m| m.len()).unwrap_or(0); s.1 += 1; } } }
+        s
+    }
+    let bob_src = c.slave_checkout_paths(BOB, "src").1;
+    let alice_src = c.slave_checkout_paths(ALICE, "src").1;
+    eprintln!("PROBE2 retention after delete: master tmp {:?}, bob tmp {:?}, alice tmp {:?} (bytes, files)",
+        du(&c.central_root.join(".arborsync-tmp")), du(&bob_src.join(".arborsync-tmp")), du(&alice_src.join(".arborsync-tmp")));
+}

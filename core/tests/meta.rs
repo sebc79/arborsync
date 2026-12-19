@@ -48,6 +48,11 @@ fn collect_skips_fifo_and_unreadable_file() {
     assert_eq!(collect_from_path(&fifo).unwrap(), None);
     assert_eq!(collect_for_rescan(&fifo, None).unwrap(), None);
 
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipping unreadable-dir check under root (geteuid() == 0)");
+        return;
+    }
+
     let gated = tree.builder().mkdir("gated");
     let nested = gated.join("file");
     std::fs::write(&nested, b"hidden").unwrap();

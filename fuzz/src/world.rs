@@ -590,8 +590,17 @@ impl World {
                 let Some((_, baseline)) = start.iter().find(|(name, _)| *name == actor) else {
                     continue;
                 };
-                if sum > *baseline && status_settled(actor, &status) {
+                // Require at least two rescans since entry (the first may have
+                // started before Freeze/wait_idle and merely flushed on the next
+                // 1s status tick) and a subsequent rescan-free settled tick so
+                // any ChangesAvailable emitted by that rescan can propagate.
+                if sum >= baseline.saturating_add(2)
+                    && status.rescan == 0
+                    && status_settled(actor, &status)
+                {
                     quiet.insert(actor, status);
+                } else {
+                    quiet.remove(&actor);
                 }
             }
             let ready = start.iter().all(|(actor, _)| quiet.contains_key(actor));

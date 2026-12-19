@@ -356,7 +356,7 @@ mod tests {
     }
 
     #[test]
-    fn live_retouch_same_stamp_keeps_previous_bytes() {
+    fn live_retouch_same_stamp_syncs_new_bytes() {
         let schedule = Schedule::try_from_parts(
             2,
             Layout::One,
@@ -376,7 +376,7 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(run_live_hello(schedule), b"hello");
+        assert_eq!(run_live_hello(schedule), b"HELLO");
     }
 
     #[test]
