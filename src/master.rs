@@ -625,7 +625,6 @@ impl SessionDrive<'_> {
             }
             Reply::Quiet => {}
             Reply::Send(out) => enqueue_control(self.write_tx, vec![out])?,
-            Reply::SendMany(msgs) => enqueue_control(self.write_tx, msgs)?,
             Reply::Bulk(_) => anyhow::bail!("bulk reply must start via FulfillBulk"),
         }
         flush_outbox(self.master, self.peer, self.write_tx).await?;
@@ -1032,16 +1031,14 @@ mod tests {
                 st.handle_session(
                     2,
                     ALICE,
-                    ProtocolMessage::FileAnnounce {
-                        transfer_id: TransferId(2),
-                        checkout_id: "src".into(),
-                        path: p("/src/newer.txt"),
-                        new: new_meta,
-                        basis: None,
-                        basis_meta: None,
-                        base_seq: None,
-                        authoritative: false,
-                    },
+                    ProtocolMessage::commit_put(
+                        TransferId(2),
+                        "src",
+                        p("/src/newer.txt"),
+                        None,
+                        None,
+                        new_meta,
+                    ),
                 )
             })
             .await
@@ -1181,7 +1178,6 @@ mod tests {
         use arborsync_core::LoadedMaster;
         use arborsync_core::keys::format_hex_key;
         use arborsync_core::master::MasterStep;
-        use arborsync_core::merkle::file_node;
         use arborsync_core::meta::FileMetadata;
         use arborsync_core::storage::RedbStorage;
 
@@ -1201,34 +1197,19 @@ mod tests {
         master
             .handle(
                 ALICE,
-                ProtocolMessage::FileAnnounce {
-                    transfer_id: TransferId(1),
-                    checkout_id: "src".into(),
-                    path: p("/src/big"),
-                    new: dir.clone(),
-                    basis: None,
-                    basis_meta: None,
-                    base_seq: None,
-                    authoritative: false,
-                },
+                ProtocolMessage::commit_put(TransferId(1), "src", p("/src/big"), None, None, dir),
             )
             .unwrap();
+        let dir_seq = master.storage_handle().entry_seq(&p("/src/big")).unwrap();
         std::fs::create_dir(sandbox.central_root().join("src/big/leaf")).unwrap();
         std::fs::write(sandbox.central_root().join("src/big/leaf/f.txt"), b"bye").unwrap();
 
-        // Steady-state Delete refuses to delete a directory containing unindexed children.
+        // Delete refuses to remove a directory containing unindexed children.
         let steady = master
             .step_session(
                 None,
                 ALICE,
-                ProtocolMessage::Delete {
-                    transfer_id: TransferId(2),
-                    checkout_id: "src".into(),
-                    path: p("/src/big"),
-                    basis: file_node(&dir),
-                    base_seq: None,
-                    authoritative: false,
-                },
+                ProtocolMessage::commit_delete(TransferId(2), "src", p("/src/big"), dir_seq, None),
             )
             .unwrap();
         assert!(matches!(
@@ -1242,19 +1223,51 @@ mod tests {
         ));
         assert!(sandbox.central_root().join("src/big/leaf/f.txt").is_file());
 
-        // Authoritative recursive delete isolates the subtree into trash before accept.
+        // File delete isolates the removed file into trash before accept.
+        let body = b"bye-trash";
+        let manifest = FastCdc::default().chunk_bytes(body);
+        let _ = master
+            .handle(
+                ALICE,
+                ProtocolMessage::BlobOffer {
+                    content_hash: manifest.content_hash,
+                    size: manifest.size,
+                    chunks: manifest.chunks,
+                    hint_path: Some(p("/src/trashme.txt")),
+                },
+            )
+            .unwrap();
+        let (hdr, wire) = bulk_chunks_for_bytes(body);
+        let _ = master.apply_bulk(ALICE, hdr, &wire).unwrap();
+        let file_meta = FileMetadata::file(body.len() as u64, MTIME, 0o100644, hash_bytes(body));
+        master
+            .handle(
+                ALICE,
+                ProtocolMessage::commit_put(
+                    TransferId(3),
+                    "src",
+                    p("/src/trashme.txt"),
+                    None,
+                    None,
+                    file_meta,
+                ),
+            )
+            .unwrap();
+        let file_seq = master
+            .storage_handle()
+            .entry_seq(&p("/src/trashme.txt"))
+            .unwrap();
         let MasterStep::ReclaimTrash { reply, trash } = master
             .step_session(
                 None,
                 ALICE,
-                ProtocolMessage::Delete {
-                    transfer_id: TransferId(3),
-                    checkout_id: "src".into(),
-                    path: p("/src/big"),
-                    basis: file_node(&dir),
-                    base_seq: None,
-                    authoritative: true,
-                },
+                ProtocolMessage::commit_delete(
+                    TransferId(4),
+                    "src",
+                    p("/src/trashme.txt"),
+                    file_seq,
+                    None,
+                ),
             )
             .unwrap()
         else {
@@ -1267,15 +1280,15 @@ mod tests {
                 ..
             })
         ));
-        assert!(!sandbox.central_root().join("src/big").exists());
-        assert!(trash.join("leaf/f.txt").is_file());
+        assert!(!sandbox.central_root().join("src/trashme.txt").exists());
+        assert_eq!(std::fs::read(&trash).unwrap(), body);
 
         drop(master);
         let store2 = RedbStorage::open(&db_path).unwrap();
         let master2 = Master::open(LoadedMaster::load(&cfg_path).unwrap(), store2).unwrap();
-        assert!(!sandbox.central_root().join("src/big").exists());
+        assert!(!sandbox.central_root().join("src/trashme.txt").exists());
         assert!(!trash.exists(), "startup wipe_tmp must clean leftover trash");
-        assert!(master2.meta(&p("/src/big")).unwrap().is_none());
+        assert!(master2.meta(&p("/src/trashme.txt")).unwrap().is_none());
     }
 
     #[tokio::test]

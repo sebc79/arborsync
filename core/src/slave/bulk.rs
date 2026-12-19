@@ -17,7 +17,7 @@ pub(super) struct PendingUpload {
     pub checkout_id: String,
     pub path: CanonicalPath,
     pub transfer_id: TransferId,
-    pub announce: ProtocolMessage,
+    pub commit: ProtocolMessage,
 }
 
 pub(super) struct PendingInstall {
@@ -277,14 +277,14 @@ impl Slave {
     }
 
     /// Handle `BlobReady` from master: release all queued upload-then-commit
-    /// `FileAnnounce` messages for `content_hash`.
+    /// `Commit` messages for `content_hash`.
     pub(super) fn on_blob_ready(&mut self, content_hash: ContentHash) -> Result<Reply, SlaveError> {
         let out = self
             .pending_uploads
             .remove(&content_hash)
             .unwrap_or_default()
             .into_iter()
-            .map(|u| u.announce)
+            .map(|u| u.commit)
             .collect();
         Ok(Reply::Send(out))
     }

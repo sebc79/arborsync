@@ -390,8 +390,9 @@ fn control_summary(msg: &ProtocolMessage) -> String {
             "ChangesResponse checkout={checkout_id} entries={} next_seq={next_seq} master_seq={master_seq} truncated={truncated}",
             entries.len()
         ),
-        ProtocolMessage::FileAnnounce { path, .. } => {
-            format!("FileAnnounce path={}", path.as_str())
+        ProtocolMessage::Commit { ops, .. } => {
+            let path = ops.first().map_or("-", |op| op.path.as_str());
+            format!("Commit ops={} path={path}", ops.len())
         }
         other => format!("{other:?}"),
     }

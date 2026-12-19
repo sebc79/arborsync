@@ -7,8 +7,8 @@ use arborsync_core::path::{RESERVED_TMP, conflict_sidecar_path};
 use arborsync_core::protocol::{ChangeEntry, ChangeKind, ProtocolMessage};
 use arborsync_core::slave::RescanStat;
 use arborsync_core::test_support::{
-    MTIME, MemoryContent, SyncSandbox, alice_slave, announce, delete_msg, dir_meta, file_meta,
-    file_meta_at, mem_store, p, root_ack, subscribe_ack, subscribe_ack_empty,
+    MTIME, MemoryContent, SyncSandbox, alice_slave, changes_deleted, changes_present, dir_meta,
+    file_meta, file_meta_at, mem_store, p, root_ack, subscribe_ack, subscribe_ack_empty,
 };
 
 fn sub_ack() -> ProtocolMessage {
@@ -45,7 +45,7 @@ fn subscribe_ack_rescans_leftover_disk_file_into_meta() {
     let first = slave.send_and_drain(sub_ack());
     let first = slave.settle_offers(first);
     assert!(first.iter().any(|m| matches!(m, ProtocolMessage::RootReport { path, .. } if path == &p("/src"))));
-    assert!(first.iter().any(|m| matches!(m, ProtocolMessage::FileAnnounce { path, .. } if path == &p("/src/leftover.txt"))));
+    assert!(first.iter().any(|m| matches!(m, ProtocolMessage::Commit { ops, .. } if ops.len() == 1 && ops[0].path == p("/src/leftover.txt"))));
     assert_eq!(slave.meta("src", &p("/src/leftover.txt")).unwrap().unwrap().content_hash(), hash_bytes(b"mine"));
 }
 
@@ -64,7 +64,7 @@ fn take_rescan_stats_batches_unstated_names_before_apply() {
     slave.apply_rescan_stats(batch.into_iter().map(RescanStat::inspect).collect()).unwrap();
     let hashed = slave.drain_hashes().unwrap();
     let hashed = slave.settle_offers(hashed);
-    assert!(hashed.iter().any(|m| matches!(m, ProtocolMessage::FileAnnounce { path, .. } if path == &p("/src/leftover.txt"))));
+    assert!(hashed.iter().any(|m| matches!(m, ProtocolMessage::Commit { ops, .. } if ops.len() == 1 && ops[0].path == p("/src/leftover.txt"))));
     assert_eq!(slave.meta("src", &p("/src/leftover.txt")).unwrap().unwrap().content_hash(), hash_bytes(b"mine"));
     assert!(matches!(
         &slave.crawl_step().unwrap()[..],
@@ -84,7 +84,7 @@ fn take_rescan_stats_announces_every_file_in_a_wide_directory() {
     let out = slave.settle_offers(out);
     let announced = out
         .iter()
-        .filter(|m| matches!(m, ProtocolMessage::FileAnnounce { path, .. } if path.as_str().contains("/f")))
+        .filter(|m| matches!(m, ProtocolMessage::Commit { ops, .. } if ops.len() == 1 && ops[0].path.as_str().contains("/f")))
         .count();
     assert_eq!(announced, 200);
     for i in 0..200 {
@@ -100,16 +100,18 @@ fn snapshot_sweep_does_not_drop_offline_edited_file_and_announces_cas() {
     // Modify locally while offline before snapshot runs.
     std::fs::write(slave.local("src").join("hello.txt"), b"edited-offline").unwrap();
 
-    let reqs = slave.send(root_ack("src", "/src", false, empty_dir_node().into(), 0));
+    let seq = slave.synced_seq("src").unwrap();
+    let reqs = slave.send(root_ack("src", "/src", false, empty_dir_node().into(), seq));
     assert!(matches!(
         &reqs[..],
         [ProtocolMessage::GetChanges { checkout_id, since_seq: 0, .. }] if checkout_id == "src"
     ));
-    let out = slave.send_and_drain(snap_resp(vec![], 0, 0));
+    let out = slave.send_and_drain(snap_resp(vec![], seq, seq));
     let out = slave.settle_offers(out);
     assert!(out.iter().any(|m| matches!(
         m,
-        ProtocolMessage::FileAnnounce { path, basis: Some(_), .. } if path == &p("/src/hello.txt")
+        ProtocolMessage::Commit { ops, .. }
+            if ops.len() == 1 && ops[0].path == p("/src/hello.txt") && ops[0].base_seq.is_some()
     )));
     assert_eq!(std::fs::read(slave.local("src").join("hello.txt")).unwrap(), b"edited-offline");
 }
@@ -121,10 +123,11 @@ fn snapshot_sweep_drops_synced_unchanged_file_and_dir_absent_on_master() {
     slave.seed_remote_file("src", "/src/hello.txt", b"hello");
     slave.seed_remote_dir("src", "/src/nested");
 
-    let reqs = slave.send(root_ack("src", "/src", false, empty_dir_node().into(), 0));
+    let seq = slave.synced_seq("src").unwrap();
+    let reqs = slave.send(root_ack("src", "/src", false, empty_dir_node().into(), seq));
     assert!(matches!(&reqs[..], [ProtocolMessage::GetChanges { since_seq: 0, .. }]));
-    let out = slave.send_and_drain(snap_resp(vec![], 0, 0));
-    assert!(out.iter().all(|m| !matches!(m, ProtocolMessage::FileAnnounce { .. } | ProtocolMessage::Delete { .. })));
+    let out = slave.send_and_drain(snap_resp(vec![], seq, seq));
+    assert!(out.iter().all(|m| !matches!(m, ProtocolMessage::Commit { .. })));
     assert!(slave.meta("src", &p("/src/hello.txt")).unwrap().is_none());
     assert!(!slave.local("src").join("hello.txt").exists());
     assert!(slave.meta("src", &p("/src/nested")).unwrap().is_none());
@@ -180,15 +183,16 @@ fn snapshot_kind_change_file_to_dir_replaces_the_local_file() {
     let mut slave = alice_slave(&sandbox, MemoryContent::new());
     slave.seed_remote_file("src", "/src/hello.txt", b"hello");
 
-    let _ = slave.send(root_ack("src", "/src", false, empty_dir_node().into(), 0));
+    let seq = slave.synced_seq("src").unwrap();
+    let _ = slave.send(root_ack("src", "/src", false, empty_dir_node().into(), seq));
     let _ = slave.send(snap_resp(
         vec![ChangeEntry {
             path: p("/src/hello.txt"),
-            seq: 1,
+            seq: seq + 1,
             kind: ChangeKind::Present(dir_meta()),
         }],
-        1,
-        1,
+        seq + 1,
+        seq + 1,
     ));
     let host = slave.local("src").join("hello.txt");
     assert!(host.is_dir() && std::fs::read(&host).is_err());
@@ -209,7 +213,7 @@ fn snapshot_slave_only_nested_dir_announces_parent_before_child_without_duplicat
         .settle_offers(out)
         .into_iter()
         .filter_map(|m| match m {
-            ProtocolMessage::FileAnnounce { path, .. } => Some(path),
+            ProtocolMessage::Commit { mut ops, .. } if ops.len() == 1 => Some(ops.remove(0).path),
             _ => None,
         })
         .collect();
@@ -327,7 +331,7 @@ fn subscribe_ack_reports_and_announces_before_walk_finishes() {
     assert!(first.iter().any(|m| matches!(m, ProtocolMessage::RootReport { .. })));
     let drained = slave.drain_hashes().unwrap();
     let drained = slave.settle_offers(drained);
-    assert!(drained.iter().any(|m| matches!(m, ProtocolMessage::FileAnnounce { .. })));
+    assert!(drained.iter().any(|m| matches!(m, ProtocolMessage::Commit { .. })));
 
     let rest = slave.finish_crawl().unwrap();
     assert!(rest.iter().any(|m| matches!(
@@ -509,9 +513,9 @@ fn commit_rescan_staleness_guard_preserves_concurrent_remote_update_and_delete()
     let mut slave = alice_slave(&sandbox, MemoryContent::with_bodies(&[v2, slow_v2]));
     let local = slave.local("src");
 
-    let keep_v1 = slave.seed_remote_file("src", "/src/keep.txt", b"version-1-bytes");
-    let del_meta = slave.seed_remote_file("src", "/src/del.txt", b"deleted-concurrently");
-    let slow_meta = slave.seed_remote_file("src", "/src/slow.txt", b"slow-file-v1");
+    let _keep_v1 = slave.seed_remote_file("src", "/src/keep.txt", b"version-1-bytes");
+    let _del_meta = slave.seed_remote_file("src", "/src/del.txt", b"deleted-concurrently");
+    let _slow_meta = slave.seed_remote_file("src", "/src/slow.txt", b"slow-file-v1");
 
     std::fs::write(local.join("slow.txt"), b"slow-local-edit-longer").unwrap();
     slave.request_rescan("src").unwrap();
@@ -525,9 +529,12 @@ fn commit_rescan_staleness_guard_preserves_concurrent_remote_update_and_delete()
 
     let keep_v2 = file_meta_at(v2, MTIME + 2, 0o100644);
     let slow_remote = file_meta_at(slow_v2, MTIME + 3, 0o100644);
-    slave.send(announce("src", "/src/keep.txt", keep_v2.clone(), Some(file_node(&keep_v1))));
-    slave.send(delete_msg("src", "/src/del.txt", file_node(&del_meta)));
-    slave.send(announce("src", "/src/slow.txt", slow_remote.clone(), Some(file_node(&slow_meta))));
+    let s1 = slave.alloc_seq();
+    let s2 = slave.alloc_seq();
+    let s3 = slave.alloc_seq();
+    slave.send(changes_present("src", "/src/keep.txt", s1, keep_v2.clone()));
+    slave.send(changes_deleted("src", "/src/del.txt", s2));
+    slave.send(changes_present("src", "/src/slow.txt", s3, slow_remote.clone()));
 
     let _ = slave.commit_hashed(stale_done).unwrap();
     let _ = slave.finish_crawl().unwrap();

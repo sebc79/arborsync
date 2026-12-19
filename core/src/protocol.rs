@@ -5,9 +5,9 @@ use crate::hash::{ContentHash, FileNode, SubtreeRoot};
 use crate::meta::FileMetadata;
 use crate::path::CanonicalPath;
 
-pub const PROTOCOL_VERSION: u16 = 6;
+pub const PROTOCOL_VERSION: u16 = 7;
 /// Protocol identifier label (transport sessions negotiate per-transport TLS ALPN).
-pub const PROTOCOL_PREAMBLE: &[u8] = b"arborsync-v6";
+pub const PROTOCOL_PREAMBLE: &[u8] = b"arborsync-v7";
 /// Maximum control frame (header + bincode body). Larger → disconnect.
 pub const MAX_CONTROL_FRAME: usize = 1024 * 1024;
 /// One bulk chunk. A larger chunk is refused before the receiver allocates it.
@@ -78,7 +78,7 @@ pub enum TransferFailure {
     SizeMismatch { got: u64, want: u64 },
     UnknownTransfer,
     Wiping,
-    DirNotEmpty,
+    InvalidCommit,
     InvalidRename,
     InvalidRoot,
     OutsideCentral,
@@ -98,7 +98,7 @@ impl TransferFailure {
             Self::SizeMismatch { .. } => "size_mismatch",
             Self::UnknownTransfer => "unknown_transfer",
             Self::Wiping => "wiping",
-            Self::DirNotEmpty => "dir_not_empty",
+            Self::InvalidCommit => "invalid_commit",
             Self::InvalidRename => "invalid_rename",
             Self::InvalidRoot => "invalid_root",
             Self::OutsideCentral => "outside_central",
@@ -119,7 +119,7 @@ impl TransferFailure {
             }
             Self::UnknownTransfer => "unknown_transfer".into(),
             Self::Wiping => "wiping".into(),
-            Self::DirNotEmpty => "dir_not_empty".into(),
+            Self::InvalidCommit => "invalid_commit".into(),
             Self::InvalidRename => "invalid_rename".into(),
             Self::InvalidRoot => "cannot delete or replace root /".into(),
             Self::OutsideCentral => "path is not under the subscribed central".into(),
@@ -164,6 +164,14 @@ pub struct ChangeEntry {
     pub kind: ChangeKind,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitOp {
+    pub path: CanonicalPath,
+    pub base_seq: Option<u64>,
+    pub base: Option<FileMetadata>,
+    pub new: Option<FileMetadata>,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct BulkHeader {
     pub content_hash: ContentHash,
@@ -199,41 +207,14 @@ pub enum ProtocolMessage {
         master_root: SubtreeRoot,
         seq: u64,
     },
-    FileAnnounce {
+    Commit {
         transfer_id: TransferId,
         checkout_id: String,
-        path: CanonicalPath,
-        new: FileMetadata,
-        basis: Option<FileNode>,
-        basis_meta: Option<FileMetadata>,
-        #[serde(default)]
-        base_seq: Option<u64>,
-        #[serde(default)]
-        authoritative: bool,
-    },
-    Delete {
-        transfer_id: TransferId,
-        checkout_id: String,
-        path: CanonicalPath,
-        basis: FileNode,
-        #[serde(default)]
-        base_seq: Option<u64>,
-        #[serde(default)]
-        authoritative: bool,
-    },
-    Rename {
-        transfer_id: TransferId,
-        checkout_id: String,
-        from: CanonicalPath,
-        to: CanonicalPath,
-        from_basis: FileNode,
-        to_new: FileMetadata,
-        #[serde(default)]
-        base_seq: Option<u64>,
+        ops: Vec<CommitOp>,
     },
     TransferResult(TransferResult),
     /// Slave -> Master (upload-then-commit): offer a content-addressed blob and its
-    /// FastCDC chunk manifest before sending `FileAnnounce`.
+    /// FastCDC chunk manifest before sending `Commit`.
     BlobOffer {
         content_hash: ContentHash,
         size: u64,
@@ -303,6 +284,77 @@ impl ProtocolMessage {
         }
     }
 
+    pub fn commit_put(
+        transfer_id: TransferId,
+        checkout_id: impl Into<String>,
+        path: CanonicalPath,
+        base_seq: Option<u64>,
+        base: Option<FileMetadata>,
+        new: FileMetadata,
+    ) -> Self {
+        Self::Commit {
+            transfer_id,
+            checkout_id: checkout_id.into(),
+            ops: vec![CommitOp {
+                path,
+                base_seq,
+                base,
+                new: Some(new),
+            }],
+        }
+    }
+
+    pub fn commit_delete(
+        transfer_id: TransferId,
+        checkout_id: impl Into<String>,
+        path: CanonicalPath,
+        base_seq: Option<u64>,
+        base: Option<FileMetadata>,
+    ) -> Self {
+        Self::Commit {
+            transfer_id,
+            checkout_id: checkout_id.into(),
+            ops: vec![CommitOp {
+                path,
+                base_seq,
+                base,
+                new: None,
+            }],
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_rename(
+        transfer_id: TransferId,
+        checkout_id: impl Into<String>,
+        from: CanonicalPath,
+        from_seq: Option<u64>,
+        from_base: Option<FileMetadata>,
+        to: CanonicalPath,
+        to_seq: Option<u64>,
+        to_base: Option<FileMetadata>,
+        to_new: FileMetadata,
+    ) -> Self {
+        Self::Commit {
+            transfer_id,
+            checkout_id: checkout_id.into(),
+            ops: vec![
+                CommitOp {
+                    path: from,
+                    base_seq: from_seq,
+                    base: from_base,
+                    new: None,
+                },
+                CommitOp {
+                    path: to,
+                    base_seq: to_seq,
+                    base: to_base,
+                    new: Some(to_new),
+                },
+            ],
+        }
+    }
+
     pub fn transfer_accepted(
         id: TransferId,
         checkout_id: impl Into<String>,
@@ -333,13 +385,14 @@ impl ProtocolMessage {
         checkout_id: impl Into<String>,
         path: CanonicalPath,
         current: Option<FileMetadata>,
+        master_seq: u64,
     ) -> Self {
         Self::TransferResult(TransferResult {
             id,
             checkout_id: checkout_id.into(),
             path,
             outcome: TransferOutcome::Rejected(current),
-            master_seq: 0,
+            master_seq,
         })
     }
 

@@ -95,7 +95,7 @@ fn measure(n: usize) {
     let snap_ms = snap.elapsed().as_millis();
     let announce_count = announces
         .iter()
-        .filter(|msg| matches!(msg, ProtocolMessage::FileAnnounce { .. } | ProtocolMessage::BlobOffer { .. }))
+        .filter(|msg| matches!(msg, ProtocolMessage::Commit { .. } | ProtocolMessage::BlobOffer { .. }))
         .count();
 
     println!(

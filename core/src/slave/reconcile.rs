@@ -456,12 +456,11 @@ impl Slave {
                             continue;
                         }
                     }
-                    let step = self.on_announce(
+                    let step = self.apply_remote_present(
                         checkout_id.to_string(),
                         entry.path,
                         meta,
-                        None,
-                        Some(entry.seq),
+                        entry.seq,
                     )?;
                     match step {
                         SlaveStep::Reply(Reply::Send(msgs)) => out.extend(msgs),
@@ -480,11 +479,13 @@ impl Slave {
                             snap.absent_synced.retain(|(p, _, _)| p != &entry.path);
                         }
                     }
-                    let Some(basis) = self.last_synced(checkout_id, &entry.path)? else {
-                        continue;
+                    let basis = match self.last_synced(checkout_id, &entry.path)? {
+                        Some(basis) => basis,
+                        None if entry.path == central => crate::hash::FileNode::ZERO,
+                        None => continue,
                     };
                     if let Reply::Send(msgs) =
-                        self.on_delete(checkout_id.to_string(), entry.path, basis)?
+                        self.apply_remote_deleted(checkout_id.to_string(), entry.path, basis)?
                     {
                         out.extend(msgs);
                     }
@@ -522,7 +523,7 @@ impl Slave {
                         .and_then(|ck| ck.snapshot.as_mut())
                     {
                         snap.absent_synced
-                            .push((path.clone(), row.node, row.base_seq));
+                            .push((path.clone(), row.meta, row.base_seq));
                     }
                 }
                 return Ok(true);
@@ -720,7 +721,7 @@ impl Slave {
         absent_synced.sort_by_key(|(path, _, _)| std::cmp::Reverse(path.depth()));
         let absent_set: HashSet<CanonicalPath> =
             absent_synced.iter().map(|(p, _, _)| p.clone()).collect();
-        for (path, basis, base_seq) in absent_synced {
+        for (path, base, base_seq) in absent_synced {
             if path == central || is_reserved(&central, &path) {
                 continue;
             }
@@ -742,17 +743,20 @@ impl Slave {
             }
             let transfer_id = self.alloc_transfer_id();
             if let Some(ck) = self.checkouts.get_mut(checkout_id) {
-                ck.cycle
-                    .record_delete(transfer_id, path.clone(), path.clone());
+                ck.cycle.record_delete(
+                    transfer_id,
+                    path.clone(),
+                    path.clone(),
+                    base_seq.is_some(),
+                );
             }
-            out.push(ProtocolMessage::Delete {
+            out.push(ProtocolMessage::commit_delete(
                 transfer_id,
-                checkout_id: checkout_id.into(),
+                checkout_id,
                 path,
-                basis,
                 base_seq,
-                authoritative: false,
-            });
+                base,
+            ));
         }
 
         if let Some(ck) = self.checkouts.get_mut(checkout_id) {

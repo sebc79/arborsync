@@ -6,8 +6,9 @@ use arborsync_core::path::{RESERVED_CONFLICTS, RESERVED_TMP, conflict_sidecar_pa
 use arborsync_core::protocol::{ChangeEntry, ChangeKind, ProtocolMessage};
 use arborsync_core::test_support::{
     ALICE, BACKUP, MTIME, MemoryContent, SyncSandbox, TestMaster, TestPair, TestSlave, alice_slave,
-    announce, backup_slave, cas_accept, cas_reject, file_meta, master_send as master_msg,
-    msg_transfer_id, p, root_ack, slave_send as slave_msgs, subscribe, two_slave_master,
+    backup_slave, cas_accept_seq, cas_reject, changes_present, commit_create, file_meta,
+    master_send as master_msg, msg_transfer_id, p, root_ack, slave_send as slave_msgs, subscribe,
+    two_slave_master,
 };
 use arborsync_core::watch::{WatchEvent, WatchKind, to_local_events};
 
@@ -98,7 +99,7 @@ fn reserved_sidecar_dirs_stay_off_the_index() {
     assert!(master.poll(BACKUP).is_empty());
     assert!(slave.note_local("src", LocalEvent::Changed(p("/src/.arborsync-tmp/scratch"))).unwrap().is_empty());
 
-    assert!(slave.send(announce("src", "/src/hello.txt", file_meta(hello), None)).is_empty());
+    assert!(slave.send(changes_present("src", "/src/hello.txt", 1, file_meta(hello))).is_empty());
     assert_eq!(std::fs::read(local.join("hello.txt")).unwrap(), hello);
     assert!(!tmp_contains_body(&local.join(RESERVED_TMP), hello));
 }
@@ -116,11 +117,11 @@ fn same_slave_src_and_root_apply_independently() {
     sandbox.tree(&src).file("hello.txt", b"src-only");
     let local_msgs = slave.note_local("src", LocalEvent::Changed(p("/src/hello.txt"))).unwrap();
     match &slave.settle_offers(local_msgs)[..] {
-        [ProtocolMessage::FileAnnounce { path, new, .. }] => {
-            assert_eq!(path, &p("/src/hello.txt"));
-            assert_eq!(new.content_hash(), hash_bytes(b"src-only"));
+        [ProtocolMessage::Commit { ops, .. }] if ops.len() == 1 => {
+            assert_eq!(ops[0].path, p("/src/hello.txt"));
+            assert_eq!(ops[0].new.as_ref().unwrap().content_hash(), hash_bytes(b"src-only"));
         }
-        other => panic!("expected FileAnnounce, got {other:?}"),
+        other => panic!("expected Commit, got {other:?}"),
     }
     assert_eq!(std::fs::read(src.join("hello.txt")).unwrap(), b"src-only");
     assert!(!bak.join("src/hello.txt").exists());
@@ -128,7 +129,7 @@ fn same_slave_src_and_root_apply_independently() {
 
     let new = file_meta(hello);
     assert_eq!(
-        master.expect_cas_accept(ALICE, announce("src", "/src/other.txt", new.clone(), None)),
+        master.expect_cas_accept(ALICE, commit_create("src", "/src/other.txt", new.clone())),
         Some(file_node(&new))
     );
     assert!(master.poll(ALICE).is_empty());
@@ -178,13 +179,13 @@ fn incoming_announce_sidecars_when_content_differs_and_meta_only_does_not() {
     sandbox.tree(&local).file("hello.txt", b"local");
     slave.note_local("src", LocalEvent::Changed(p("/src/hello.txt"))).unwrap();
 
-    assert!(slave.send(announce("src", "/src/hello.txt", file_meta(remote), None)).is_empty());
+    assert!(slave.send(changes_present("src", "/src/hello.txt", 1, file_meta(remote))).is_empty());
     let sidecar = conflict_sidecar_path(&local, &p("/src/hello.txt"), &hash_bytes(b"local"));
     assert_eq!(std::fs::read(&sidecar).unwrap(), b"local");
     assert_eq!(std::fs::read(local.join("hello.txt")).unwrap(), remote);
 
     let live = slave.meta("src", &p("/src/hello.txt")).unwrap().unwrap();
-    assert!(slave.send(announce("src", "/src/hello.txt", live.with_mode(0o100755), None)).is_empty());
+    assert!(slave.send(changes_present("src", "/src/hello.txt", 2, live.with_mode(0o100755))).is_empty());
     assert!(!conflict_sidecar_path(&local, &p("/src/hello.txt"), &hash_bytes(remote)).exists());
     assert_eq!(std::fs::read(local.join("hello.txt")).unwrap(), remote);
     assert_eq!(slave.meta("src", &p("/src/hello.txt")).unwrap().unwrap().mode(), 0o100755);
@@ -212,42 +213,50 @@ fn unmodified_echo_is_silent_then_immediate_mtime_and_mode_edits_announce() {
     assert_ne!(file_node(&disk), applied_node);
     let mtime_msgs = slave.note_local("src", LocalEvent::Changed(p("/src/hello.txt"))).unwrap();
     let (mtime_id, mtime_node) = match &slave.settle_offers(mtime_msgs)[..] {
-        [ProtocolMessage::FileAnnounce { transfer_id, path, new, basis, .. }] => {
-            assert_eq!(path, &p("/src/hello.txt"));
+        [ProtocolMessage::Commit { transfer_id, ops, .. }] if ops.len() == 1 => {
+            let op = &ops[0];
+            let new = op.new.as_ref().unwrap();
+            assert_eq!(op.path, p("/src/hello.txt"));
             assert_eq!(new.content_hash(), hash_bytes(hello));
             assert_eq!(new.mtime_ns(), MTIME + 1_000_000_000);
-            assert_eq!(*basis, Some(applied_node));
+            assert_eq!(op.base.as_ref(), Some(&applied));
             (*transfer_id, file_node(new))
         }
-        other => panic!("expected mtime FileAnnounce, got {other:?}"),
+        other => panic!("expected mtime Commit, got {other:?}"),
     };
     assert_eq!(slave.last_synced("src", &p("/src/hello.txt")).unwrap(), Some(applied_node));
-    slave.send(cas_accept(mtime_id, "src", "/src/hello.txt", Some(mtime_node)));
+    let s1 = slave.alloc_seq();
+    slave.send(cas_accept_seq(mtime_id, "src", "/src/hello.txt", Some(mtime_node), s1));
 
     // An immediate chmod announces right away too.
     std::fs::set_permissions(local.join("hello.txt"), std::fs::Permissions::from_mode(0o700)).unwrap();
     let mode_msgs = slave.note_local("src", LocalEvent::Metadata(p("/src/hello.txt"))).unwrap();
     let (mode_id, mode_node) = match &slave.settle_offers(mode_msgs)[..] {
-        [ProtocolMessage::FileAnnounce { transfer_id, path, new, basis, .. }] => {
-            assert_eq!(path, &p("/src/hello.txt"));
+        [ProtocolMessage::Commit { transfer_id, ops, .. }] if ops.len() == 1 => {
+            let op = &ops[0];
+            let new = op.new.as_ref().unwrap();
+            assert_eq!(op.path, p("/src/hello.txt"));
             assert_eq!(new.mode() & 0o7777, 0o700);
-            assert_eq!(*basis, Some(mtime_node));
+            assert_eq!(op.base_seq, Some(s1));
             (*transfer_id, file_node(new))
         }
-        other => panic!("expected mode FileAnnounce, got {other:?}"),
+        other => panic!("expected mode Commit, got {other:?}"),
     };
-    slave.send(cas_accept(mode_id, "src", "/src/hello.txt", Some(mode_node)));
+    let s2 = slave.alloc_seq();
+    slave.send(cas_accept_seq(mode_id, "src", "/src/hello.txt", Some(mode_node), s2));
 
-    // And a content edit announces with the updated basis.
+    // And a content edit announces with the updated base_seq.
     sandbox.tree(&local).file("hello.txt", b"edited");
     let edit_msgs = slave.note_local("src", LocalEvent::Changed(p("/src/hello.txt"))).unwrap();
     match &slave.settle_offers(edit_msgs)[..] {
-        [ProtocolMessage::FileAnnounce { path, new, basis, .. }] => {
-            assert_eq!(path, &p("/src/hello.txt"));
+        [ProtocolMessage::Commit { ops, .. }] if ops.len() == 1 => {
+            let op = &ops[0];
+            let new = op.new.as_ref().unwrap();
+            assert_eq!(op.path, p("/src/hello.txt"));
             assert_eq!(new.content_hash(), hash_bytes(b"edited"));
-            assert_eq!(*basis, Some(mode_node));
+            assert_eq!(op.base_seq, Some(s2));
         }
-        other => panic!("expected FileAnnounce, got {other:?}"),
+        other => panic!("expected Commit, got {other:?}"),
     }
     assert_eq!(slave.last_synced("src", &p("/src/hello.txt")).unwrap(), Some(mode_node));
 }
@@ -278,14 +287,14 @@ fn restricted_slave_cannot_subscribe_root_or_announce_outside_src() {
         other => panic!("expected filtered Subscribe, got {other:?}"),
     }
 
-    master.expect_error(ALICE, announce("src", "/src/hello.txt", file_meta(b"hello"), None), "not_subscribed");
+    master.expect_error(ALICE, commit_create("src", "/src/hello.txt", file_meta(b"hello")), "not_subscribed");
     assert!(matches!(
         master.handle([0xEE; 32], subscribe("dev-alice", &[("src", "/src")])).unwrap(),
         MasterReply::Hangup { ref reason, rate_limit: true } if reason == "unknown static key"
     ));
 
     master.sub_alice();
-    master.expect_error(ALICE, announce("src", "/docs/secret.txt", file_meta(b"secret"), None), "outside_central");
+    master.expect_error(ALICE, commit_create("src", "/docs/secret.txt", file_meta(b"secret")), "outside_central");
     assert!(!sandbox.central_exists("docs/secret.txt"));
 }
 
@@ -331,7 +340,7 @@ fn slave_rescan_then_reconcile_announces_a_file_the_watcher_never_saw() {
         m, ProtocolMessage::RootReport { path, root, .. } if path == &p("/src") && *root != empty_dir_node().into()
     )));
     assert!(scanned.iter().any(|m| matches!(
-        m, ProtocolMessage::FileAnnounce { path, .. } if path == &p("/src/leftover.txt")
+        m, ProtocolMessage::Commit { ops, .. } if ops.len() == 1 && ops[0].path == p("/src/leftover.txt")
     )));
     assert_eq!(slave.meta("src", &p("/src/leftover.txt")).unwrap().unwrap().content_hash(), hash_bytes(b"mine"));
     assert_eq!(slave.last_synced("src", &p("/src/leftover.txt")).unwrap(), None);
@@ -353,8 +362,12 @@ fn slave_rescan_then_reconcile_announces_a_file_the_watcher_never_saw() {
     assert!(
         slave.settle_offers(snap_reply).iter().any(|m| matches!(
             m,
-            ProtocolMessage::FileAnnounce { checkout_id, path, new, basis: None, .. }
-                if checkout_id == "src" && path == &p("/src/leftover.txt") && new.content_hash() == hash_bytes(b"mine")
+            ProtocolMessage::Commit { checkout_id, ops, .. }
+                if checkout_id == "src"
+                    && ops.len() == 1
+                    && ops[0].path == p("/src/leftover.txt")
+                    && ops[0].base_seq.is_none()
+                    && ops[0].new.as_ref().is_some_and(|n| n.content_hash() == hash_bytes(b"mine"))
         ))
     );
 }
@@ -369,17 +382,20 @@ fn slave_can_cas_a_new_directory_and_later_delete_it() {
     let local = slave.local("src");
     sandbox.tree(&local).mkdir("nested");
     let msg = slave.note_local("src", LocalEvent::Changed(p("/src/nested"))).unwrap().pop().unwrap();
-    let ProtocolMessage::FileAnnounce { transfer_id, ref new, basis, .. } = msg else { panic!("expected FileAnnounce") };
-    assert_eq!((new.kind(), basis), (EntryKind::Dir, None));
+    let ProtocolMessage::Commit { transfer_id, ref ops, .. } = msg else { panic!("expected Commit") };
+    assert_eq!(ops.len(), 1);
+    let new = ops[0].new.as_ref().unwrap();
+    assert_eq!((new.kind(), ops[0].base_seq), (EntryKind::Dir, None));
     let node = file_node(new);
 
     assert_eq!(master.expect_cas_accept(ALICE, msg), Some(node));
-    slave.send(cas_accept(transfer_id, "src", "/src/nested", Some(node)));
+    let dir_seq = master.entry_seq("/src/nested").unwrap();
+    slave.send(cas_accept_seq(transfer_id, "src", "/src/nested", Some(node), dir_seq));
     assert_eq!(slave.last_synced("src", &p("/src/nested")).unwrap(), Some(node));
 
     std::fs::remove_dir(local.join("nested")).unwrap();
     let del = slave.note_local("src", LocalEvent::Removed(p("/src/nested"))).unwrap().pop().unwrap();
-    assert!(matches!(&del, ProtocolMessage::Delete { basis, .. } if *basis == node));
+    assert!(matches!(&del, ProtocolMessage::Commit { ops, .. } if ops.len() == 1 && ops[0].new.is_none() && ops[0].base_seq == Some(dir_seq)));
     assert_eq!(master.expect_cas_accept(ALICE, del), None);
     assert!(!sandbox.central_exists("src/nested"));
 }
@@ -395,10 +411,11 @@ fn same_window_rename_is_one_message_and_moves_central() {
     sandbox.tree(&local).file("old.txt", b"moved");
     let created_msgs = slave.note_local("src", LocalEvent::Changed(p("/src/old.txt"))).unwrap();
     let created = slave.settle_offers(created_msgs).pop().unwrap();
-    let ProtocolMessage::FileAnnounce { transfer_id, ref new, .. } = created else { panic!("expected FileAnnounce") };
-    let node = file_node(new);
+    let ProtocolMessage::Commit { transfer_id, ref ops, .. } = created else { panic!("expected Commit") };
+    let node = file_node(ops[0].new.as_ref().unwrap());
     assert_eq!(master.expect_cas_accept(ALICE, created), Some(node));
-    slave.send(cas_accept(transfer_id, "src", "/src/old.txt", Some(node)));
+    let old_seq = master.entry_seq("/src/old.txt").unwrap();
+    slave.send(cas_accept_seq(transfer_id, "src", "/src/old.txt", Some(node), old_seq));
     let _ = master.poll(BACKUP);
     let (_, seq_before_rename) = fetch_changes(&mut master, BACKUP, "bak", 0);
 
@@ -408,11 +425,15 @@ fn same_window_rename_is_one_message_and_moves_central() {
         .unwrap()
         .pop()
         .unwrap();
-    let ProtocolMessage::Rename { ref from, ref to, from_basis, ref to_new, .. } = ren else {
-        panic!("expected Rename");
+    let ProtocolMessage::Commit { ref ops, .. } = ren else {
+        panic!("expected 2-op Commit");
     };
-    assert_eq!((from, to, from_basis, to_new.content_hash()), (&p("/src/old.txt"), &p("/src/new.txt"), node, hash_bytes(b"moved")));
-    let to_node = file_node(to_new);
+    assert_eq!(ops.len(), 2);
+    assert_eq!(
+        (&ops[0].path, ops[0].base_seq, &ops[1].path, ops[1].new.as_ref().unwrap().content_hash()),
+        (&p("/src/old.txt"), Some(old_seq), &p("/src/new.txt"), hash_bytes(b"moved"))
+    );
+    let to_node = file_node(ops[1].new.as_ref().unwrap());
 
     assert_eq!(master.expect_rename_accept(ALICE, ren, "/src/old.txt", "/src/new.txt"), Some(to_node));
     assert!(sandbox.central_exists("src/new.txt") && !sandbox.central_exists("src/old.txt"));
@@ -436,10 +457,11 @@ fn alice_replaces_a_synced_file_with_a_directory_and_backup_applies() {
     sandbox.tree(&local).file("hello.txt", hello);
     let created_msgs = alice.note_local("src", LocalEvent::Changed(p("/src/hello.txt"))).unwrap();
     let created = alice.settle_offers(created_msgs).pop().unwrap();
-    let ProtocolMessage::FileAnnounce { transfer_id: create_id, ref new, .. } = created else { panic!("expected FileAnnounce") };
-    let old_meta = new.clone();
+    let ProtocolMessage::Commit { transfer_id: create_id, ref ops, .. } = created else { panic!("expected Commit") };
+    let old_meta = ops[0].new.clone().unwrap();
     assert_eq!(master.expect_cas_accept(ALICE, created), Some(file_node(&old_meta)));
-    alice.send(cas_accept(create_id, "src", "/src/hello.txt", Some(file_node(&old_meta))));
+    let create_seq = master.entry_seq("/src/hello.txt").unwrap();
+    alice.send(cas_accept_seq(create_id, "src", "/src/hello.txt", Some(file_node(&old_meta)), create_seq));
     let initial_pushed = master.poll(BACKUP);
     assert!(matches!(&initial_pushed[..], [ProtocolMessage::ChangesAvailable { .. }]));
     deliver_changes(&mut master, BACKUP, &mut backup, initial_pushed);
@@ -449,14 +471,15 @@ fn alice_replaces_a_synced_file_with_a_directory_and_backup_applies() {
     std::fs::remove_file(local.join("hello.txt")).unwrap();
     std::fs::create_dir(local.join("hello.txt")).unwrap();
     let changed = alice.note_local("src", LocalEvent::Changed(p("/src/hello.txt"))).unwrap().pop().unwrap();
-    let ProtocolMessage::FileAnnounce { transfer_id: change_id, ref new, basis, .. } = changed else { panic!("expected FileAnnounce") };
-    let as_dir = new.clone();
-    assert_eq!((as_dir.kind(), basis), (EntryKind::Dir, Some(file_node(&old_meta))));
+    let ProtocolMessage::Commit { transfer_id: change_id, ref ops, .. } = changed else { panic!("expected Commit") };
+    let as_dir = ops[0].new.clone().unwrap();
+    assert_eq!((as_dir.kind(), ops[0].base_seq), (EntryKind::Dir, Some(create_seq)));
 
     assert_eq!(master.expect_cas_accept(ALICE, changed), Some(file_node(&as_dir)));
+    let change_seq = master.entry_seq("/src/hello.txt").unwrap();
     assert!(sandbox.central_root().join("src/hello.txt").is_dir());
     assert!(!sandbox.central_exists(RESERVED_CONFLICTS));
-    alice.send(cas_accept(change_id, "src", "/src/hello.txt", Some(file_node(&as_dir))));
+    alice.send(cas_accept_seq(change_id, "src", "/src/hello.txt", Some(file_node(&as_dir)), change_seq));
 
     let pushed = master.poll(BACKUP);
     assert!(matches!(&pushed[..], [ProtocolMessage::ChangesAvailable { .. }]));
@@ -569,7 +592,7 @@ fn delete_in_flight_followed_by_recreate_waits_for_cas_accept() {
 
     std::fs::remove_dir_all(pair.local.join("app")).unwrap();
     let mut outbound = pair.slave.note_local("src", LocalEvent::Removed(p("/src/app"))).unwrap();
-    assert!(outbound.iter().any(|m| matches!(m, ProtocolMessage::Delete { path, .. } if path == &p("/src/app"))));
+    assert!(outbound.iter().any(|m| matches!(m, ProtocolMessage::Commit { ops, .. } if ops.len() == 1 && ops[0].path == p("/src/app") && ops[0].new.is_none())));
 
     std::fs::create_dir_all(pair.local.join("app/release")).unwrap();
     std::fs::write(pair.local.join("app/COMMIT"), b"v2").unwrap();
@@ -704,7 +727,7 @@ fn file_delete_while_announce_in_flight_waits_for_cas_accept_and_deletes_cleanly
     assert!(pair.slave.note_local("src", LocalEvent::Removed(p("/src/ephemeral.txt"))).unwrap().is_empty());
 
     let follow = slave_msgs(pair.slave.handle(cas_accept_v1).unwrap());
-    assert!(follow.iter().any(|m| matches!(m, ProtocolMessage::Delete { path, .. } if path == &p("/src/ephemeral.txt"))));
+    assert!(follow.iter().any(|m| matches!(m, ProtocolMessage::Commit { ops, .. } if ops.len() == 1 && ops[0].path == p("/src/ephemeral.txt") && ops[0].new.is_none())));
     pair.drive_ok(follow, "delete follow-up");
     assert!(!pair.sandbox.central_exists("src/ephemeral.txt") && !pair.local.join("ephemeral.txt").exists());
     pair.assert_roots_converged("file_delete_while_announce_in_flight");
@@ -727,7 +750,8 @@ fn file_rename_while_announce_in_flight_waits_for_cas_accept_and_renames_cleanly
     let follow = slave_msgs(pair.slave.handle(cas_accept_v1).unwrap());
     assert!(follow.iter().any(|m| matches!(
         m,
-        ProtocolMessage::Rename { from, to, .. } if from == &p("/src/draft.txt") && to == &p("/src/final.txt")
+        ProtocolMessage::Commit { ops, .. }
+            if ops.len() == 2 && ops[0].path == p("/src/draft.txt") && ops[1].path == p("/src/final.txt")
     )));
     pair.drive_ok(follow, "rename follow-up");
     assert!(!pair.sandbox.central_exists("src/draft.txt"));
@@ -763,8 +787,10 @@ fn plan_local_batch_handles_scrambled_dir_rename_and_recreate_atomically() {
         .unwrap();
     assert!(matches!(
         &first_wave[..],
-        [ProtocolMessage::Rename { from, to, .. }]
-            if from == &p("/src/frt/store-bin-head") && to == &p("/src/frt/store-bin-head.old")
+        [ProtocolMessage::Commit { ops, .. }]
+            if ops.len() == 2
+                && ops[0].path == p("/src/frt/store-bin-head")
+                && ops[1].path == p("/src/frt/store-bin-head.old")
     ));
     pair.drive_ok(first_wave, "scrambled batch");
 

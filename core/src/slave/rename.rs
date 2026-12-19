@@ -1,241 +1,15 @@
 use std::fs;
 use std::path::Path;
 
-use crate::apply;
-use crate::hash::FileNode;
 use crate::index;
-use crate::merkle::file_node;
-use crate::meta::{self, FileMetadata, Observation, PathPresence};
-use crate::path::{
-    CanonicalPath, RESERVED_CONFLICTS, canonical_to_host, confine_host, conflict_sidecar_path,
-    fold_case_nfc, strip_central,
-};
-use crate::protocol::{ProtocolMessage, TransferFailure, TransferId};
+use crate::meta::{self, PathPresence};
+use crate::path::{CanonicalPath, canonical_to_host, confine_host, strip_central};
+use crate::protocol::ProtocolMessage;
 
 use super::cycle::DirtyMode;
-use super::{
-    RenameAction, Reply, SidecarPolicy, Slave, SlaveError, SlaveStep, decide_rename, is_reserved,
-};
+use super::{Slave, SlaveError, is_reserved};
 
 impl Slave {
-    pub(super) fn on_rename(
-        &mut self,
-        transfer_id: TransferId,
-        checkout_id: String,
-        from: CanonicalPath,
-        to: CanonicalPath,
-        from_basis: FileNode,
-        to_new: FileMetadata,
-    ) -> Result<SlaveStep, SlaveError> {
-        let central = self.checkout(&checkout_id)?.central.clone();
-        if from == central
-            || to == central
-            || self.reserved_inbound(&checkout_id, &from)?
-            || self.reserved_inbound(&checkout_id, &to)?
-        {
-            return Ok(SlaveStep::Reply(Reply::Send(Vec::new())));
-        }
-        if from.covers(&to) || to.covers(&from) {
-            return Ok(SlaveStep::Reply(Reply::Send(vec![
-                ProtocolMessage::transfer_failed(
-                    transfer_id,
-                    checkout_id,
-                    to,
-                    TransferFailure::InvalidRename,
-                ),
-            ])));
-        }
-        self.clear_pending_under(&checkout_id, &from);
-        self.clear_pending_under(&checkout_id, &to);
-        self.clear_dirty_for_path(&checkout_id, &from, false);
-        self.clear_dirty_for_path(&checkout_id, &to, to_new.is_dir());
-
-        let from_indexed = self.meta(&checkout_id, &from)?;
-        let from_obs = self.observe_live(&checkout_id, &from)?;
-        let to_indexed = self.meta(&checkout_id, &to)?;
-        let to_obs = self.observe_live(&checkout_id, &to)?;
-        if matches!(from_obs, Observation::Unreadable) {
-            return Err(self.unreadable_err(&checkout_id, &from)?);
-        }
-        if matches!(to_obs, Observation::Unreadable) {
-            return Err(self.unreadable_err(&checkout_id, &to)?);
-        }
-        let from_live = from_obs.as_meta();
-        let to_live = to_obs.as_meta();
-        let last_synced_from = self.last_synced(&checkout_id, &from)?;
-        let last_synced_from_content = self.last_synced_content(&checkout_id, &from)?;
-        let can_move_local = from_live
-            .is_some_and(|local| local.kind() == to_new.kind() && local.content() == to_new.content());
-
-        let same_folded_parent =
-            from.parent() == to.parent() && fold_case_nfc(from.name()) == fold_case_nfc(to.name());
-        if !same_folded_parent {
-            if let Some(existing) = self.detect_on_disk_case_collision(&checkout_id, &to)? {
-                let local = self.checkout(&checkout_id)?.local.clone();
-                let sidecar = conflict_sidecar_path(&local, &to, &to_new.content_hash());
-                log::warn!(
-                    "case-insensitive collision on checkout {}: incoming rename {} -> {} collides with existing '{}'; diverting to {} ({})",
-                    checkout_id,
-                    from.as_str(),
-                    to.as_str(),
-                    existing,
-                    sidecar.display(),
-                    RESERVED_CONFLICTS
-                );
-                if can_move_local {
-                    let from_host = self.host_for(&checkout_id, &from)?;
-                    if to_new.is_dir() {
-                        apply::write_incoming_sidecar(
-                            &sidecar,
-                            &to_new,
-                            apply::LiveSource::Bytes(&[]),
-                        )?;
-                    } else {
-                        apply::write_sidecar(&from_host, &sidecar, to_new.kind())?;
-                    }
-                    self.remove_path_with_policy(
-                        &checkout_id,
-                        &from,
-                        SidecarPolicy::IfChangedFrom(last_synced_from_content),
-                    )?;
-                    return Ok(SlaveStep::Reply(Reply::Send(self.advance_cycles_to_pending()?)));
-                }
-                self.remove_path_with_policy(
-                    &checkout_id,
-                    &from,
-                    SidecarPolicy::IfChangedFrom(last_synced_from_content),
-                )?;
-                return self.apply_new(
-                    &checkout_id,
-                    to,
-                    to_new,
-                    SidecarPolicy::AlwaysIfDiffers,
-                    None,
-                );
-            }
-        }
-
-        match decide_rename(
-            from_live,
-            to_live,
-            from_basis,
-            last_synced_from,
-            &to_new,
-        ) {
-            RenameAction::NoopRefresh => {
-                let ck = self.checkout(&checkout_id)?.id.clone();
-                if from_indexed.is_some() {
-                    self.write_index(&ck, &from, None, index::LastSynced::AdoptLeaf)?;
-                } else {
-                    self.write_last_synced(&checkout_id, &from, None, None, None)?;
-                    self.invalidate_hash_prefix(&checkout_id, &from);
-                }
-                if to_indexed.as_ref() != Some(&to_new) {
-                    self.index_ancestors(&checkout_id, &to, index::LastSynced::AdoptLeaf)?;
-                    self.write_index(&ck, &to, Some(&to_new), index::LastSynced::AdoptLeaf)?;
-                } else {
-                    self.write_last_synced(
-                        &checkout_id,
-                        &to,
-                        Some(file_node(&to_new)),
-                        Some(to_new.content_hash()),
-                        Some(&to_new),
-                    )?;
-                    self.invalidate_hash_for_write(&checkout_id, &to, to_new.is_dir());
-                }
-                Ok(SlaveStep::Reply(Reply::Send(self.advance_cycles_to_pending()?)))
-            }
-            RenameAction::CreateAtTo => {
-                if from_indexed.is_some() {
-                    let ck = self.checkout(&checkout_id)?.id.clone();
-                    self.write_index(&ck, &from, None, index::LastSynced::AdoptLeaf)?;
-                } else {
-                    self.write_last_synced(&checkout_id, &from, None, None, None)?;
-                    self.invalidate_hash_prefix(&checkout_id, &from);
-                }
-                self.apply_new(
-                    &checkout_id,
-                    to,
-                    to_new,
-                    SidecarPolicy::AlwaysIfDiffers,
-                    None,
-                )
-            }
-            action @ (RenameAction::SidecarThenApply | RenameAction::Apply) => {
-                if can_move_local {
-                    let expected_from = from_live.map(apply::ExpectedEntry::from_meta);
-                    if self.apply_rename(
-                        &checkout_id,
-                        &from,
-                        &to,
-                        expected_from.as_ref(),
-                        &to_new,
-                    )? {
-                        return Ok(SlaveStep::Reply(Reply::Send(self.advance_cycles_to_pending()?)));
-                    }
-                }
-                let from_policy = if action == RenameAction::SidecarThenApply {
-                    SidecarPolicy::AlwaysIfDiffers
-                } else {
-                    SidecarPolicy::IfChangedFrom(last_synced_from_content)
-                };
-                self.remove_path_with_policy(&checkout_id, &from, from_policy)?;
-                self.apply_new(
-                    &checkout_id,
-                    to,
-                    to_new,
-                    SidecarPolicy::AlwaysIfDiffers,
-                    None,
-                )
-            }
-        }
-    }
-
-    fn apply_rename(
-        &mut self,
-        checkout_id: &str,
-        from: &CanonicalPath,
-        to: &CanonicalPath,
-        expected_from: Option<&apply::ExpectedEntry>,
-        to_new: &FileMetadata,
-    ) -> Result<bool, SlaveError> {
-        let (local, from_rel, to_rel) = {
-            let checkout = self.checkout(checkout_id)?;
-            (
-                checkout.local.clone(),
-                strip_central(&checkout.central, from)?,
-                strip_central(&checkout.central, to)?,
-            )
-        };
-        let applied = match apply::mutate_force_rename(
-            &local,
-            &from_rel,
-            &to_rel,
-            expected_from,
-            to_new,
-        )? {
-            apply::RenameMutationResult::Applied(applied) => applied,
-            apply::RenameMutationResult::DivergedFrom(_)
-            | apply::RenameMutationResult::DivergedTo(_) => {
-                return Ok(false);
-            }
-        };
-        if let Some(old_to) = applied.old() {
-            self.preserve_displaced(
-                checkout_id,
-                to,
-                old_to,
-                Some(to_new.kind()),
-                to_new.content_hash(),
-                SidecarPolicy::AlwaysIfDiffers,
-            )?;
-        }
-        let ck = self.checkout(checkout_id)?.id.clone();
-        self.index_ancestors(checkout_id, to, index::LastSynced::AdoptLeaf)?;
-        self.rename_index(&ck, from, to, to_new, index::LastSynced::AdoptLeaf)?;
-        Ok(true)
-    }
-
     pub(super) fn dispatch_rename(
         &mut self,
         checkout_id: &str,
@@ -265,9 +39,8 @@ impl Slave {
             }
             return Ok(Vec::new());
         };
-        let from_basis = self
-            .last_synced(checkout_id, &from)?
-            .unwrap_or_else(|| file_node(&from_prev));
+        let from_row = self.last_synced_row(checkout_id, &from)?;
+        let to_row = self.last_synced_row(checkout_id, &to)?;
 
         let found = match meta::collect_for_rescan_status(&host, Some(&from_prev))
             .map_err(SlaveError::io(&host))?
@@ -280,7 +53,7 @@ impl Slave {
             meta::Collected::Skipped => return Ok(Vec::new()),
         };
         let same_content = found.kind() == from_prev.kind() && found.content() == from_prev.content();
-        let agreed_matches = match self.last_synced_content(checkout_id, &from)? {
+        let agreed_matches = match from_row.as_ref().and_then(|r| r.content_hash) {
             Some(agreed) if !found.is_dir() => agreed == found.content_hash(),
             _ => true,
         };
@@ -303,16 +76,21 @@ impl Slave {
         if from_present {
             self.mark_dirty(checkout_id, from.clone(), DirtyMode::CHANGED);
         }
-        let base_seq = self.last_synced_base_seq(checkout_id, &from)?;
-        Ok(vec![ProtocolMessage::Rename {
+        let from_seq = from_row.as_ref().and_then(|r| r.base_seq);
+        let from_base = from_row.and_then(|r| r.meta);
+        let to_seq = to_row.as_ref().and_then(|r| r.base_seq);
+        let to_base = to_row.and_then(|r| r.meta);
+        Ok(vec![ProtocolMessage::commit_rename(
             transfer_id,
-            checkout_id: checkout_id.into(),
+            checkout_id,
             from,
+            from_seq,
+            from_base,
             to,
-            from_basis,
-            to_new: found,
-            base_seq,
-        }])
+            to_seq,
+            to_base,
+            found,
+        )])
     }
 
     fn fallback_rename_dirty(

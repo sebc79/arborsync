@@ -21,8 +21,8 @@ use crate::path::{
     CanonicalPath, EntryName, RESERVED_CONFLICTS, RESERVED_TMP, conflict_sidecar_path,
 };
 use crate::protocol::{
-    BulkHeader, CheckoutAck, CheckoutRef, ProtocolMessage, TransferFailure, TransferId,
-    TransferOutcome, TransferResult,
+    BulkHeader, ChangeEntry, ChangeKind, CheckoutAck, CheckoutRef, CommitOp, ProtocolMessage,
+    TransferFailure, TransferId, TransferOutcome, TransferResult,
 };
 use crate::slave::{Reply as SlaveReply, RescanStat, Slave, SlaveError};
 use crate::storage::RedbStorage;
@@ -100,16 +100,20 @@ impl TestMaster {
         self.sub_backup(&[("bak", "/")]);
     }
 
+    pub fn entry_seq(&self, path: &str) -> Option<u64> {
+        self.inner.storage_handle().entry_seq(&p(path)).unwrap()
+    }
+
     pub fn seed_file(&mut self, peer: [u8; 32], ck: &str, path: &str, bytes: &[u8]) -> FileMetadata {
         self.offer(bytes);
         let meta = file_meta(bytes);
-        self.expect_cas_accept(peer, announce(ck, path, meta.clone(), None));
+        self.expect_cas_accept(peer, commit_create(ck, path, meta.clone()));
         meta
     }
 
     pub fn seed_dir(&mut self, peer: [u8; 32], ck: &str, path: &str) -> FileMetadata {
         let meta = dir_meta();
-        self.expect_cas_accept(peer, announce(ck, path, meta.clone(), None));
+        self.expect_cas_accept(peer, commit_create(ck, path, meta.clone()));
         meta
     }
 
@@ -174,31 +178,33 @@ impl TestMaster {
     }
 
     pub fn handle(&mut self, peer: [u8; 32], msg: ProtocolMessage) -> Result<MasterReply, MasterError> {
-        // Upload-then-commit: if `FileAnnounce` carries a non-empty blob known to `self.bodies`,
+        // Upload-then-commit: if a 1-op `Commit` carries a non-empty blob known to `self.bodies`,
         // stage it on master via the real `BlobOffer` -> `NeedChunks` -> `apply_bulk` flow first.
-        if let ProtocolMessage::FileAnnounce { ref new, ref path, .. } = msg {
-            if !new.is_dir() && new.size() > 0 {
-                let want_hash = new.content_hash();
-                if let Some(body) = self.bodies.get(&want_hash).map(|b| b.to_vec()) {
-                    let manifest = FastCdc::default().chunk_bytes(&body);
-                    let offer_reply = self.inner.handle(
-                        peer,
-                        ProtocolMessage::BlobOffer {
-                            content_hash: manifest.content_hash,
-                            size: manifest.size,
-                            chunks: manifest.chunks,
-                            hint_path: Some(path.clone()),
-                        },
-                    )?;
-                    if let MasterReply::Send(ProtocolMessage::NeedChunks {
-                        content_hash,
-                        missing,
-                    }) = offer_reply
-                    {
-                        if let Some(xfer) =
-                            crate::transfer::fulfill_bytes(content_hash, &body, &missing)
+        if let ProtocolMessage::Commit { ref ops, .. } = msg {
+            if let [CommitOp { path, new: Some(new), .. }] = ops.as_slice() {
+                if !new.is_dir() && new.size() > 0 {
+                    let want_hash = new.content_hash();
+                    if let Some(body) = self.bodies.get(&want_hash).map(|b| b.to_vec()) {
+                        let manifest = FastCdc::default().chunk_bytes(&body);
+                        let offer_reply = self.inner.handle(
+                            peer,
+                            ProtocolMessage::BlobOffer {
+                                content_hash: manifest.content_hash,
+                                size: manifest.size,
+                                chunks: manifest.chunks,
+                                hint_path: Some(path.clone()),
+                            },
+                        )?;
+                        if let MasterReply::Send(ProtocolMessage::NeedChunks {
+                            content_hash,
+                            missing,
+                        }) = offer_reply
                         {
-                            let _ = self.inner.apply_bulk(peer, xfer.header, &xfer.body)?;
+                            if let Some(xfer) =
+                                crate::transfer::fulfill_bytes(content_hash, &body, &missing)
+                            {
+                                let _ = self.inner.apply_bulk(peer, xfer.header, &xfer.body)?;
+                            }
                         }
                     }
                 }
@@ -228,11 +234,22 @@ impl DerefMut for TestMaster {
 pub struct TestSlave {
     inner: Slave,
     bodies: MemoryContent,
+    next_seq: u64,
 }
 
 impl TestSlave {
     pub fn new(inner: Slave, bodies: MemoryContent) -> Self {
-        Self { inner, bodies }
+        Self {
+            inner,
+            bodies,
+            next_seq: 1,
+        }
+    }
+
+    pub fn alloc_seq(&mut self) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        seq
     }
 
     pub fn into_inner(self) -> Slave {
@@ -273,13 +290,15 @@ impl TestSlave {
     pub fn seed_remote_file(&mut self, ck: &str, path: &str, bytes: &[u8]) -> FileMetadata {
         self.offer(bytes);
         let meta = file_meta(bytes);
-        self.send(announce(ck, path, meta.clone(), None));
+        let seq = self.alloc_seq();
+        self.send(changes_present(ck, path, seq, meta.clone()));
         meta
     }
 
     pub fn seed_remote_dir(&mut self, ck: &str, path: &str) -> FileMetadata {
         let meta = dir_meta();
-        self.send(announce(ck, path, meta.clone(), None));
+        let seq = self.alloc_seq();
+        self.send(changes_present(ck, path, seq, meta.clone()));
         meta
     }
 
@@ -294,7 +313,7 @@ impl TestSlave {
             .inner
             .note_local("src", LocalEvent::Changed(p(&path_str)))
             .unwrap();
-        let announces = match created.first() {
+        let commits = match created.first() {
             Some(ProtocolMessage::BlobOffer { content_hash, .. }) => {
                 self.send(ProtocolMessage::BlobReady {
                     content_hash: *content_hash,
@@ -302,14 +321,21 @@ impl TestSlave {
             }
             _ => created,
         };
-        let ProtocolMessage::FileAnnounce {
-            transfer_id, new, ..
-        } = &announces[0]
+        let ProtocolMessage::Commit {
+            transfer_id, ops, ..
+        } = &commits[0]
         else {
-            panic!("expected FileAnnounce, got {announces:?}");
+            panic!("expected Commit, got {commits:?}");
         };
-        let meta = new.clone();
-        self.send(cas_accept(*transfer_id, "src", &path_str, Some(file_node(&meta))));
+        let meta = ops[0].new.clone().expect("put op has new metadata");
+        let seq = self.alloc_seq();
+        self.send(cas_accept_seq(
+            *transfer_id,
+            "src",
+            &path_str,
+            Some(file_node(&meta)),
+            seq,
+        ));
         meta
     }
 
@@ -840,58 +866,75 @@ pub fn symlink_meta(target: &[u8]) -> FileMetadata {
 
 pub fn msg_transfer_id(msg: &ProtocolMessage) -> TransferId {
     match msg {
-        ProtocolMessage::FileAnnounce { transfer_id, .. }
-        | ProtocolMessage::Delete { transfer_id, .. }
-        | ProtocolMessage::Rename { transfer_id, .. } => *transfer_id,
+        ProtocolMessage::Commit { transfer_id, .. } => *transfer_id,
         ProtocolMessage::TransferResult(res) => res.id,
         other => panic!("message has no TransferId: {other:?}"),
     }
 }
 
-pub fn announce(
+pub fn commit_create(ck: &str, path: &str, new: FileMetadata) -> ProtocolMessage {
+    commit_put(ck, path, None, None, new)
+}
+
+pub fn commit_put(
     ck: &str,
     path: &str,
+    base_seq: Option<u64>,
+    base: Option<FileMetadata>,
     new: FileMetadata,
-    basis: Option<FileNode>,
 ) -> ProtocolMessage {
-    ProtocolMessage::FileAnnounce {
-        transfer_id: TransferId::NONE,
-        checkout_id: ck.into(),
-        path: p(path),
-        new,
-        basis,
-        basis_meta: None,
-        base_seq: None,
-        authoritative: false,
-    }
+    ProtocolMessage::commit_put(TransferId::NONE, ck, p(path), base_seq, base, new)
 }
 
-pub fn delete_msg(ck: &str, path: &str, basis: FileNode) -> ProtocolMessage {
-    ProtocolMessage::Delete {
-        transfer_id: TransferId::NONE,
-        checkout_id: ck.into(),
-        path: p(path),
-        basis,
-        base_seq: None,
-        authoritative: false,
-    }
+pub fn commit_delete(ck: &str, path: &str, base_seq: Option<u64>) -> ProtocolMessage {
+    ProtocolMessage::commit_delete(TransferId::NONE, ck, p(path), base_seq, None)
 }
 
-pub fn rename_msg(
+pub fn commit_rename(
     ck: &str,
     from: &str,
+    from_seq: Option<u64>,
     to: &str,
-    from_basis: FileNode,
     to_new: FileMetadata,
 ) -> ProtocolMessage {
-    ProtocolMessage::Rename {
-        transfer_id: TransferId::NONE,
-        checkout_id: ck.into(),
-        from: p(from),
-        to: p(to),
-        from_basis,
+    ProtocolMessage::commit_rename(
+        TransferId::NONE,
+        ck,
+        p(from),
+        from_seq,
+        None,
+        p(to),
+        None,
+        None,
         to_new,
-        base_seq: None,
+    )
+}
+
+pub fn changes_present(ck: &str, path: &str, seq: u64, meta: FileMetadata) -> ProtocolMessage {
+    ProtocolMessage::ChangesResponse {
+        checkout_id: ck.into(),
+        entries: vec![ChangeEntry {
+            path: p(path),
+            seq,
+            kind: ChangeKind::Present(meta),
+        }],
+        next_seq: seq,
+        master_seq: seq,
+        truncated: false,
+    }
+}
+
+pub fn changes_deleted(ck: &str, path: &str, seq: u64) -> ProtocolMessage {
+    ProtocolMessage::ChangesResponse {
+        checkout_id: ck.into(),
+        entries: vec![ChangeEntry {
+            path: p(path),
+            seq,
+            kind: ChangeKind::Deleted,
+        }],
+        next_seq: seq,
+        master_seq: seq,
+        truncated: false,
     }
 }
 
@@ -904,13 +947,23 @@ pub fn cas_accept(
     ProtocolMessage::transfer_accepted(id, ck, p(path), node)
 }
 
+pub fn cas_accept_seq(
+    id: TransferId,
+    ck: &str,
+    path: &str,
+    node: Option<FileNode>,
+    seq: u64,
+) -> ProtocolMessage {
+    ProtocolMessage::transfer_accepted_seq(id, ck, p(path), node, seq)
+}
+
 pub fn cas_reject(
     id: TransferId,
     ck: &str,
     path: &str,
     current: Option<FileMetadata>,
 ) -> ProtocolMessage {
-    ProtocolMessage::transfer_rejected(id, ck, p(path), current)
+    ProtocolMessage::transfer_rejected(id, ck, p(path), current, 0)
 }
 
 pub fn transfer_failed(
@@ -1056,7 +1109,6 @@ impl TestPair {
                 }
                 match self.master.handle(ALICE, msg).unwrap() {
                     MasterReply::Send(reply) => to_slave.push_back(reply),
-                    MasterReply::SendMany(replies) => to_slave.extend(replies),
                     MasterReply::Quiet => {}
                     MasterReply::Bulk(xfer) => {
                         match self.slave.apply_bulk(xfer.header, &xfer.body).unwrap() {
@@ -1099,7 +1151,6 @@ impl TestPair {
                             .unwrap()
                         {
                             MasterReply::Send(reply) => to_slave.push_back(reply),
-                            MasterReply::SendMany(replies) => to_slave.extend(replies),
                             MasterReply::Quiet => {}
                             other => panic!("unexpected master bulk reply: {other:?}"),
                         }
@@ -1151,9 +1202,9 @@ impl TestPair {
                 }
                 other => panic!("expected NeedChunks or BlobReady, got {other:?}"),
             };
-            let mut announces = slave_send(self.slave.handle(blob_ready).unwrap());
-            assert_eq!(announces.len(), 1, "expected 1 FileAnnounce after BlobReady, got {announces:?}");
-            msg = announces.pop().unwrap();
+            let mut commits = slave_send(self.slave.handle(blob_ready).unwrap());
+            assert_eq!(commits.len(), 1, "expected 1 Commit after BlobReady, got {commits:?}");
+            msg = commits.pop().unwrap();
         }
         match self.master.handle(ALICE, msg).unwrap() {
             MasterReply::Send(

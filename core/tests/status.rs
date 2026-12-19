@@ -1,13 +1,13 @@
 use arborsync_core::LocalEvent;
 use arborsync_core::hash::{ContentHash, SubtreeRoot};
 use arborsync_core::master::Reply;
-use arborsync_core::merkle::file_node;
 use arborsync_core::meta::{FileMetadata, hash_bytes};
 use arborsync_core::protocol::{ProtocolMessage, TransferId, TransferOutcome, TransferResult};
 use arborsync_core::slave::LinkState;
 use arborsync_core::status::{Flow, Health, Queues, classify};
 use arborsync_core::test_support::{
-    ALICE, MTIME, MemoryContent, SyncSandbox, alice_slave, p, subscribe, two_slave_master,
+    ALICE, MTIME, MemoryContent, SyncSandbox, alice_slave, changes_present, p, subscribe,
+    two_slave_master,
 };
 
 fn online() -> LinkState {
@@ -70,16 +70,14 @@ fn file_announce_cas_accept_is_busy_then_idle() {
     match master
         .handle(
             ALICE,
-            ProtocolMessage::FileAnnounce {
-                transfer_id: TransferId::NONE,
-                checkout_id: "src".into(),
-                path: p("/src/hello.txt"),
-                new: FileMetadata::file(hello.len() as u64, MTIME, 0o100644, hash),
-                basis: None,
-                basis_meta: None,
-                base_seq: None,
-                authoritative: false,
-            },
+            ProtocolMessage::commit_put(
+                TransferId::NONE,
+                "src",
+                p("/src/hello.txt"),
+                None,
+                None,
+                FileMetadata::file(hello.len() as u64, MTIME, 0o100644, hash),
+            ),
         )
         .unwrap()
     {
@@ -117,16 +115,14 @@ fn stale_basis_file_announce_records_cas_reject() {
     master
         .handle(
             ALICE,
-            ProtocolMessage::FileAnnounce {
-                transfer_id: TransferId::NONE,
-                checkout_id: "src".into(),
-                path: p("/src/hello.txt"),
-                new: previous,
-                basis: None,
-                basis_meta: None,
-                base_seq: None,
-                authoritative: false,
-            },
+            ProtocolMessage::commit_put(
+                TransferId::NONE,
+                "src",
+                p("/src/hello.txt"),
+                None,
+                None,
+                previous,
+            ),
         )
         .unwrap();
     let _setup = master.take_status();
@@ -134,21 +130,19 @@ fn stale_basis_file_announce_records_cas_reject() {
     match master
         .handle(
             ALICE,
-            ProtocolMessage::FileAnnounce {
-                transfer_id: TransferId::NONE,
-                checkout_id: "src".into(),
-                path: p("/src/hello.txt"),
-                new: FileMetadata::file(3, MTIME, 0o100644, ContentHash::from_bytes([9; 32])),
-                basis: Some(file_node(&FileMetadata::file(
+            ProtocolMessage::commit_put(
+                TransferId::NONE,
+                "src",
+                p("/src/hello.txt"),
+                Some(999),
+                Some(FileMetadata::file(
                     3,
                     MTIME,
                     0o100644,
                     ContentHash::from_bytes([2; 32]),
-                ))),
-                basis_meta: None,
-                base_seq: None,
-                authoritative: false,
-            },
+                )),
+                FileMetadata::file(3, MTIME, 0o100644, ContentHash::from_bytes([9; 32])),
+            ),
         )
         .unwrap()
     {
@@ -270,16 +264,12 @@ fn slave_waiting_on_master_bytes_reports_pending_and_stuck() {
     let _ = slave.take_status(online());
 
     match slave
-        .handle(ProtocolMessage::FileAnnounce {
-            transfer_id: TransferId::NONE,
-            checkout_id: "src".into(),
-            path: p("/src/big.bin"),
-            new: FileMetadata::file(body.len() as u64, MTIME, 0o100644, hash_bytes(body)),
-            basis: None,
-            basis_meta: None,
-            base_seq: None,
-            authoritative: false,
-        })
+        .handle(changes_present(
+            "src",
+            "/src/big.bin",
+            1,
+            FileMetadata::file(body.len() as u64, MTIME, 0o100644, hash_bytes(body)),
+        ))
         .unwrap()
     {
         arborsync_core::slave::Reply::Send(msgs)
@@ -290,6 +280,6 @@ fn slave_waiting_on_master_bytes_reports_pending_and_stuck() {
     let status = slave.take_status(online());
     assert_eq!(
         status.line(5),
-        "status 5s health=stuck connected=true in=1 out=1 cas_ok=0 cas_rej=0 apply_ok=0 apply_fail=0 bulk_in=0 bulk_out=0 bytes_in=0 bytes_out=0 changes=0 root=0 local=0 rescan=0 flushed=0 pending=1 pending_renames=0 parked=0 sending=0 work=0 last_error=-"
+        "status 5s health=stuck connected=true in=1 out=1 cas_ok=0 cas_rej=0 apply_ok=0 apply_fail=0 bulk_in=0 bulk_out=0 bytes_in=0 bytes_out=0 changes=1 root=0 local=0 rescan=0 flushed=0 pending=1 pending_renames=0 parked=0 sending=0 work=0 last_error=-"
     );
 }

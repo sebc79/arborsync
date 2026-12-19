@@ -11,8 +11,8 @@ use arborsync_core::protocol::{
 use arborsync_core::test_support::p;
 
 #[test]
-fn preamble_is_ascii_arborsync_v6() {
-    assert_eq!(PROTOCOL_PREAMBLE, b"arborsync-v6");
+fn preamble_is_ascii_arborsync_v7() {
+    assert_eq!(PROTOCOL_PREAMBLE, b"arborsync-v7");
 }
 
 #[test]
@@ -40,17 +40,15 @@ fn decode_rejects_truncated_and_oversized_frames() {
 }
 
 #[test]
-fn file_announce_round_trips_through_the_frame() {
-    let msg = ProtocolMessage::FileAnnounce {
-        transfer_id: TransferId(7),
-        checkout_id: "src".into(),
-        path: p("/src/foo.rs"),
-        new: FileMetadata::file(3, 0, 0o100644, ContentHash::from_bytes([9; 32])),
-        basis: None,
-        basis_meta: None,
-        base_seq: None,
-        authoritative: false,
-    };
+fn commit_round_trips_through_the_frame() {
+    let msg = ProtocolMessage::commit_put(
+        TransferId(7),
+        "src",
+        p("/src/foo.rs"),
+        Some(3),
+        None,
+        FileMetadata::file(3, 0, 0o100644, ContentHash::from_bytes([9; 32])),
+    );
     let frame = encode_control(&msg).unwrap();
     let (decoded, _) = decode_control(&frame).unwrap();
     assert_eq!(decoded, msg);
@@ -141,7 +139,7 @@ fn wire_paths_and_names_are_parsed_not_trusted() {
 }
 
 #[test]
-fn envelope_version_constant_is_six() {
+fn envelope_version_constant_is_seven() {
     let env = Envelope {
         version: PROTOCOL_VERSION,
         msg: ProtocolMessage::Error {
@@ -149,7 +147,7 @@ fn envelope_version_constant_is_six() {
             message: "y".into(),
         },
     };
-    assert_eq!(env.version, 6);
+    assert_eq!(env.version, 7);
 }
 
 #[test]

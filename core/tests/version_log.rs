@@ -1,9 +1,6 @@
-//! Dedicated integration tests for Slice 5 (Fix 1):
-//! 1. Master `seq` monotonicity, tombstones, `CHANGE_LOG` prefix pagination, and idempotent replay.
-//! 2. Tombstone GC horizon truncation -> Merkle fallback without delete resurrection.
-//! 3. Authoritative push flag bypassing `base_seq`/CAS.
-//! 4. `--safe` preview/plan mode: read-only plan computation, saving to redb, normal-start
-//!    execution when unchanged, and hold-on-drift when master `seq` or local fingerprint changed.
+//! Dedicated integration tests for master seq monotonicity, tombstones,
+//! seq-only CAS (including ABA rejection), `CHANGE_LOG` prefix pagination,
+//! tombstone GC horizon truncation, and `--safe` preview/plan mode.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -12,7 +9,6 @@ use std::path::Path;
 
 use arborsync_core::LoadedSlave;
 use arborsync_core::config::CheckoutConfig;
-use arborsync_core::hash::FileNode;
 use arborsync_core::keys::format_hex_key;
 use arborsync_core::master::{Master, Reply as MasterReply};
 use arborsync_core::merkle::file_node;
@@ -20,13 +16,14 @@ use arborsync_core::meta::{FileMetadata, hash_bytes};
 use arborsync_core::path::CanonicalPath;
 use arborsync_core::plan::PlanAction;
 use arborsync_core::protocol::{
-    ChangeEntry, ChangeKind, ProtocolMessage, TransferId, TransferOutcome, TransferResult,
+    ChangeEntry, ChangeKind, CommitOp, ProtocolMessage, TransferFailure, TransferId,
+    TransferOutcome, TransferResult,
 };
 use arborsync_core::slave::Slave;
 use arborsync_core::storage::{CheckoutId, LastSyncedRow, RedbStorage, TOMBSTONE_MAX_AGE_SECS};
 use arborsync_core::test_support::{
-    ALICE, BACKUP, MASTER_PIN, MemoryContent, SyncSandbox, TestMaster, TestSlave, file_meta, p,
-    slave_acl, two_slave_master,
+    ALICE, BACKUP, MASTER_PIN, MemoryContent, SyncSandbox, TestMaster, TestSlave, commit_delete,
+    file_meta, p, slave_acl, two_slave_master,
 };
 use arborsync_core::LoadedMaster;
 use redb::{Database, ReadableTableMetadata, TableDefinition};
@@ -44,21 +41,18 @@ fn commit_file_with(
     checkout_id: &str,
     path: &str,
     bytes: &[u8],
-    basis: Option<FileNode>,
+    base: Option<FileMetadata>,
     base_seq: Option<u64>,
-    authoritative: bool,
 ) -> (TransferOutcome, u64) {
     master.offer(bytes);
-    let msg = ProtocolMessage::FileAnnounce {
-        transfer_id: TransferId(1),
-        checkout_id: checkout_id.into(),
-        path: p(path),
-        new: file_meta(bytes),
-        basis,
-        basis_meta: None,
+    let msg = ProtocolMessage::commit_put(
+        TransferId(1),
+        checkout_id,
+        p(path),
         base_seq,
-        authoritative,
-    };
+        base,
+        file_meta(bytes),
+    );
     match master.handle(peer, msg).unwrap() {
         MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
             outcome,
@@ -133,7 +127,6 @@ fn pump_pair(
             SlaveReply::Bulk(b) => {
                 match master.apply_bulk(peer, b.header, &b.body).unwrap() {
                     MasterReply::Send(m) => to_slave.push_back(m),
-                    MasterReply::SendMany(ms) => to_slave.extend(ms),
                     MasterReply::Quiet | MasterReply::Hangup { .. } | MasterReply::Bulk(_) => {}
                 }
             }
@@ -151,7 +144,6 @@ fn pump_pair(
             sent_by_slave.push(msg.clone());
             match master.handle(peer, msg).unwrap() {
                 MasterReply::Send(m) => to_slave.push_back(m),
-                MasterReply::SendMany(ms) => to_slave.extend(ms),
                 MasterReply::Bulk(b) => {
                     let reply = slave.apply_bulk(b.header, &b.body).unwrap();
                     handle_slave_reply(reply, master, &mut to_master, &mut to_slave);
@@ -183,47 +175,35 @@ fn master_seq_monotonicity_tombstones_prefix_pagination_and_idempotent_replay() 
     master.sub_alice();
 
     // 1. Create files across two prefixes; verify strictly monotonic seqs.
-    let (o1, s1) = commit_file_with(&mut master, BACKUP, "root", "/src/a.txt", b"a-v1", None, None, false);
+    let (o1, s1) = commit_file_with(&mut master, BACKUP, "root", "/src/a.txt", b"a-v1", None, None);
     assert!(matches!(o1, TransferOutcome::Accepted(_)));
     assert!(s1 > seq0);
 
-    let (o2, s2) = commit_file_with(&mut master, BACKUP, "root", "/docs/readme.md", b"doc-v1", None, None, false);
+    let (o2, s2) = commit_file_with(&mut master, BACKUP, "root", "/docs/readme.md", b"doc-v1", None, None);
     assert!(matches!(o2, TransferOutcome::Accepted(_)));
     assert!(s2 > s1);
 
-    let (o3, s3) = commit_file_with(&mut master, BACKUP, "root", "/src/b.txt", b"b-v1", None, None, false);
+    let (o3, s3) = commit_file_with(&mut master, BACKUP, "root", "/src/b.txt", b"b-v1", None, None);
     assert!(matches!(o3, TransferOutcome::Accepted(_)));
     assert!(s3 > s2);
 
     // Update /src/a.txt using base_seq = Some(s1); old seq for /src/a.txt is superseded.
-    let basis_a1 = file_node(&file_meta(b"a-v1"));
+    let base_a1 = file_meta(b"a-v1");
     let (o4, s4) = commit_file_with(
         &mut master,
         BACKUP,
         "root",
         "/src/a.txt",
         b"a-v2",
-        Some(basis_a1),
+        Some(base_a1.clone()),
         Some(s1),
-        false,
     );
     assert!(matches!(o4, TransferOutcome::Accepted(_)));
     assert!(s4 > s3);
 
     // Delete /src/b.txt; creates a tombstone at s5.
-    let basis_b1 = file_node(&file_meta(b"b-v1"));
     let del_reply = master
-        .handle(
-            BACKUP,
-            ProtocolMessage::Delete {
-                transfer_id: TransferId(99),
-                checkout_id: "root".into(),
-                path: p("/src/b.txt"),
-                basis: basis_b1,
-                base_seq: Some(s3),
-                authoritative: false,
-            },
-        )
+        .handle(BACKUP, commit_delete("root", "/src/b.txt", Some(s3)))
         .unwrap();
     let s5 = match del_reply {
         MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
@@ -244,9 +224,8 @@ fn master_seq_monotonicity_tombstones_prefix_pagination_and_idempotent_replay() 
         "root",
         "/src/a.txt",
         b"a-v2",
-        Some(basis_a1),
+        Some(base_a1),
         Some(s1),
-        false,
     );
     assert!(matches!(o_replay, TransferOutcome::Accepted(_)));
     assert_eq!(s_replay, s4, "idempotent replay must return the existing entry_seq");
@@ -323,8 +302,8 @@ fn tombstone_gc_truncation_falls_back_to_merkle_without_resurrecting_delete() {
     pump_pair(&sandbox, &mut master, ALICE, &mut alice, vec![sub_msg]);
 
     // Seed two files from Backup and let Alice pull them via change feed.
-    let _ = commit_file_with(&mut master, BACKUP, "root", "/src/keep.txt", b"keep-v1", None, None, false);
-    let (_, s_doomed) = commit_file_with(&mut master, BACKUP, "root", "/src/doomed.txt", b"goodbye", None, None, false);
+    let (_, s_keep) = commit_file_with(&mut master, BACKUP, "root", "/src/keep.txt", b"keep-v1", None, None);
+    let (_, s_doomed) = commit_file_with(&mut master, BACKUP, "root", "/src/doomed.txt", b"goodbye", None, None);
     pump_pair(&sandbox, &mut master, ALICE, &mut alice, Vec::new());
     assert_eq!(fs::read(local_alice.join("keep.txt")).unwrap(), b"keep-v1");
     assert_eq!(fs::read(local_alice.join("doomed.txt")).unwrap(), b"goodbye");
@@ -337,30 +316,17 @@ fn tombstone_gc_truncation_falls_back_to_merkle_without_resurrecting_delete() {
     alice.reset_session_state();
 
     // While Alice is offline, Backup deletes /src/doomed.txt and updates /src/keep.txt.
-    let del_basis = file_node(&file_meta(b"goodbye"));
     let _ = master
-        .handle(
-            BACKUP,
-            ProtocolMessage::Delete {
-                transfer_id: TransferId(10),
-                checkout_id: "root".into(),
-                path: p("/src/doomed.txt"),
-                basis: del_basis,
-                base_seq: Some(s_doomed),
-                authoritative: false,
-            },
-        )
+        .handle(BACKUP, commit_delete("root", "/src/doomed.txt", Some(s_doomed)))
         .unwrap();
-    let keep_basis = file_node(&file_meta(b"keep-v1"));
     let _ = commit_file_with(
         &mut master,
         BACKUP,
         "root",
         "/src/keep.txt",
         b"keep-v2",
-        Some(keep_basis),
-        None,
-        false,
+        Some(file_meta(b"keep-v1")),
+        Some(s_keep),
     );
     assert!(!sandbox.central_exists("src/doomed.txt"));
 
@@ -409,107 +375,118 @@ fn tombstone_gc_truncation_falls_back_to_merkle_without_resurrecting_delete() {
 }
 
 // =========================================================================
-// Test 3: Authoritative push flag bypassing base_seq / CAS
+// Test 3: Seq-only CAS rejects ABA cycles and malformed Commit ops
 // =========================================================================
 
 #[test]
-fn authoritative_push_and_delete_bypass_stale_base_seq_and_cas() {
+fn seq_only_cas_rejects_aba_cycle_despite_equal_live_and_base_metadata() {
     let sandbox = SyncSandbox::new();
     let mut master = two_slave_master(&sandbox, MemoryContent::new());
     master.sub_alice();
 
-    // Seed /src/config.toml at v1, then advance to v2.
-    let (_, s1) = commit_file_with(&mut master, ALICE, "src", "/src/config.toml", b"v1", None, None, false);
-    let basis_v1 = file_node(&file_meta(b"v1"));
+    // 1. Seed /src/aba.txt at content "A" (seq = s1); slave records (base_seq = s1, base = A).
+    let meta_a = file_meta(b"A");
+    let (o1, s1) = commit_file_with(&mut master, ALICE, "src", "/src/aba.txt", b"A", None, None);
+    assert!(matches!(o1, TransferOutcome::Accepted(_)));
+
+    // 2. Master advances /src/aba.txt to "X" (seq = s2), then reverts back to "A"
+    //    (seq = s3, identical content & metadata to s1!).
     let (o2, s2) = commit_file_with(
         &mut master,
         ALICE,
         "src",
-        "/src/config.toml",
-        b"v2",
-        Some(basis_v1),
+        "/src/aba.txt",
+        b"X",
+        Some(meta_a.clone()),
         Some(s1),
-        false,
     );
     assert!(matches!(o2, TransferOutcome::Accepted(_)));
     assert!(s2 > s1);
 
-    // Non-authoritative push with stale basis_v1 & stale base_seq=s1 MUST be CAS-rejected.
-    let (o_rej, _) = commit_file_with(
+    let (o3, s3) = commit_file_with(
         &mut master,
         ALICE,
         "src",
-        "/src/config.toml",
-        b"v3-non-auth",
-        Some(basis_v1),
-        Some(s1),
-        false,
+        "/src/aba.txt",
+        b"A",
+        Some(file_meta(b"X")),
+        Some(s2),
     );
-    assert!(matches!(o_rej, TransferOutcome::Rejected { .. }));
-    assert_eq!(sandbox.read_central("src/config.toml"), b"v2");
-
-    // Authoritative push with the SAME stale basis_v1 & base_seq=s1 MUST succeed!
-    let (o_auth, s3) = commit_file_with(
-        &mut master,
-        ALICE,
-        "src",
-        "/src/config.toml",
-        b"v3-authoritative",
-        Some(basis_v1),
-        Some(s1),
-        true,
-    );
-    assert!(matches!(o_auth, TransferOutcome::Accepted(_)));
+    assert!(matches!(o3, TransferOutcome::Accepted(_)));
     assert!(s3 > s2);
-    assert_eq!(sandbox.read_central("src/config.toml"), b"v3-authoritative");
+    assert_eq!(master.meta(&p("/src/aba.txt")).unwrap(), Some(meta_a.clone()));
+    assert_eq!(master.entry_seq("/src/aba.txt"), Some(s3));
 
-    // Non-authoritative delete with stale basis_v1 MUST be CAS-rejected.
-    let rej_del = master
-        .handle(
-            ALICE,
-            ProtocolMessage::Delete {
-                transfer_id: TransferId(50),
-                checkout_id: "src".into(),
-                path: p("/src/config.toml"),
-                basis: basis_v1,
-                base_seq: Some(s1),
-                authoritative: false,
-            },
-        )
-        .unwrap();
+    // 3. Stale slave commit with base_seq = s1 and base = A MUST BE REJECTED as ABA
+    //    even though live == base!
+    let (o_aba, rej_seq) = commit_file_with(
+        &mut master,
+        ALICE,
+        "src",
+        "/src/aba.txt",
+        b"B",
+        Some(meta_a.clone()),
+        Some(s1),
+    );
+    assert_eq!(
+        o_aba,
+        TransferOutcome::Rejected(Some(meta_a.clone())),
+        "ABA cycle (base_seq={s1} != live_seq={s3}) must reject even when live == base"
+    );
+    assert_eq!(rej_seq, s3, "CAS reject must report live_seq");
+    assert_eq!(sandbox.read_central("src/aba.txt"), b"A");
+    assert_eq!(master.master_seq().unwrap(), s3);
+
+    // 4. Stale delete with base_seq = s1 must also be rejected!
     assert!(matches!(
-        rej_del,
+        master.handle(ALICE, commit_delete("src", "/src/aba.txt", Some(s1))).unwrap(),
         MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
-            outcome: TransferOutcome::Rejected { .. },
-            ..
-        }))
-    ));
-    assert!(sandbox.central_exists("src/config.toml"));
-
-    // Authoritative delete with stale basis_v1 MUST succeed!
-    let auth_del = master
-        .handle(
-            ALICE,
-            ProtocolMessage::Delete {
-                transfer_id: TransferId(51),
-                checkout_id: "src".into(),
-                path: p("/src/config.toml"),
-                basis: basis_v1,
-                base_seq: Some(s1),
-                authoritative: true,
-            },
-        )
-        .unwrap();
-    let s4 = match auth_del {
-        MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
-            outcome: TransferOutcome::Accepted(None),
+            outcome: TransferOutcome::Rejected(Some(cur)),
             master_seq,
             ..
-        })) => master_seq,
-        other => panic!("expected authoritative delete accept, got {other:?}"),
-    };
+        })) if cur == meta_a && master_seq == s3
+    ));
+
+    // 5. Commit with current base_seq = s3 succeeds cleanly.
+    let (o_ok, s4) = commit_file_with(
+        &mut master,
+        ALICE,
+        "src",
+        "/src/aba.txt",
+        b"B",
+        Some(meta_a),
+        Some(s3),
+    );
+    assert!(matches!(o_ok, TransferOutcome::Accepted(_)));
     assert!(s4 > s3);
-    assert!(!sandbox.central_exists("src/config.toml"));
+    assert_eq!(sandbox.read_central("src/aba.txt"), b"B");
+
+    // 6. Malformed Commit ops (empty or >2 ops) fail cleanly with InvalidCommit.
+    for ops in [
+        Vec::new(),
+        vec![
+            CommitOp { path: p("/src/a"), base_seq: None, base: None, new: None },
+            CommitOp { path: p("/src/b"), base_seq: None, base: None, new: None },
+            CommitOp { path: p("/src/c"), base_seq: None, base: None, new: None },
+        ],
+    ] {
+        assert!(matches!(
+            master
+                .handle(
+                    ALICE,
+                    ProtocolMessage::Commit {
+                        transfer_id: TransferId(99),
+                        checkout_id: "src".into(),
+                        ops,
+                    },
+                )
+                .unwrap(),
+            MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+                outcome: TransferOutcome::Failed(TransferFailure::InvalidCommit),
+                ..
+            }))
+        ));
+    }
 }
 
 // =========================================================================
@@ -523,8 +500,8 @@ fn safe_mode_previews_without_mutating_executes_when_unchanged_and_holds_on_drif
     master.sub_backup(&[("root", "/")]);
 
     // Seed /src/to_delete.txt and /src/remote_new.txt on master, then delete /src/to_delete.txt.
-    let (_, s1) = commit_file_with(&mut master, BACKUP, "root", "/src/to_delete.txt", b"old", None, None, false);
-    let (_, _) = commit_file_with(&mut master, BACKUP, "root", "/src/remote_new.txt", b"new-from-master", None, None, false);
+    let (_, s1) = commit_file_with(&mut master, BACKUP, "root", "/src/to_delete.txt", b"old", None, None);
+    let (_, _) = commit_file_with(&mut master, BACKUP, "root", "/src/remote_new.txt", b"new-from-master", None, None);
 
     // Prepare Alice's checkout & persistent redb database.
     let local_alice = sandbox.add_checkout("dev-alice", "src");
@@ -544,19 +521,8 @@ fn safe_mode_previews_without_mutating_executes_when_unchanged_and_holds_on_drif
     fs::write(local_alice.join("local_edit.txt"), b"edited-locally").unwrap();
 
     // Delete /src/to_delete.txt on master so master has a tombstone for it.
-    let del_basis = file_node(&file_meta(b"old"));
     let _ = master
-        .handle(
-            BACKUP,
-            ProtocolMessage::Delete {
-                transfer_id: TransferId(20),
-                checkout_id: "root".into(),
-                path: p("/src/to_delete.txt"),
-                basis: del_basis,
-                base_seq: Some(s1),
-                authoritative: false,
-            },
-        )
+        .handle(BACKUP, commit_delete("root", "/src/to_delete.txt", Some(s1)))
         .unwrap();
 
     // Seed Alice's redb with last_synced for /src/to_delete.txt so she knows it was previously synced.
@@ -599,12 +565,7 @@ fn safe_mode_previews_without_mutating_executes_when_unchanged_and_holds_on_drif
 
         assert!(alice.safe_plans_ready(), "safe mode must finish computing plan");
         assert!(
-            !sent.iter().any(|msg| matches!(
-                msg,
-                ProtocolMessage::FileAnnounce { .. }
-                    | ProtocolMessage::Delete { .. }
-                    | ProtocolMessage::Rename { .. }
-            )),
+            !sent.iter().any(|msg| matches!(msg, ProtocolMessage::Commit { .. })),
             "safe mode must never send commits to master"
         );
         assert!(local_alice.join("to_delete.txt").exists(), "safe mode must not delete local files");
@@ -643,7 +604,7 @@ fn safe_mode_previews_without_mutating_executes_when_unchanged_and_holds_on_drif
 
     // 2. Drift case A: Master advances seq before normal start -> Alice MUST stay HELD!
     let (_, mseq_drifted) =
-        commit_file_with(&mut master, BACKUP, "root", "/src/extra.txt", b"surprise", None, None, false);
+        commit_file_with(&mut master, BACKUP, "root", "/src/extra.txt", b"surprise", None, None);
     assert!(mseq_drifted > mseq_preview);
     {
         let mut alice = TestSlave::new(
@@ -660,10 +621,7 @@ fn safe_mode_previews_without_mutating_executes_when_unchanged_and_holds_on_drif
 
         assert!(alice.is_held("src"), "normal start must stay held when master_seq drifted");
         assert!(
-            !sent.iter().any(|msg| matches!(
-                msg,
-                ProtocolMessage::FileAnnounce { .. } | ProtocolMessage::Delete { .. }
-            )),
+            !sent.iter().any(|msg| matches!(msg, ProtocolMessage::Commit { .. })),
             "held slave must not send commits"
         );
         assert!(local_alice.join("to_delete.txt").exists(), "held slave must not delete local files");
@@ -698,10 +656,7 @@ fn safe_mode_previews_without_mutating_executes_when_unchanged_and_holds_on_drif
 
         assert!(alice.is_held("src"), "normal start must stay held when local fingerprint changed");
         assert!(
-            !sent.iter().any(|msg| matches!(
-                msg,
-                ProtocolMessage::FileAnnounce { .. } | ProtocolMessage::Delete { .. }
-            )),
+            !sent.iter().any(|msg| matches!(msg, ProtocolMessage::Commit { .. })),
             "held slave must not send commits on local drift"
         );
         assert!(local_alice.join("to_delete.txt").exists());
@@ -936,21 +891,9 @@ fn master_open_prunes_removed_peers_and_enforces_tombstone_age_cap() {
             b"temp",
             None,
             None,
-            false,
         );
-        let del_basis = file_node(&file_meta(b"temp"));
         let _ = master
-            .handle(
-                ALICE,
-                ProtocolMessage::Delete {
-                    transfer_id: TransferId(77),
-                    checkout_id: "src".into(),
-                    path: p("/src/ephemeral.txt"),
-                    basis: del_basis,
-                    base_seq: Some(s_put),
-                    authoritative: false,
-                },
-            )
+            .handle(ALICE, commit_delete("src", "/src/ephemeral.txt", Some(s_put)))
             .unwrap();
         s_tomb1 = master.master_seq().unwrap();
         assert!(s_tomb1 > s_base);
@@ -1025,21 +968,9 @@ fn master_open_prunes_removed_peers_and_enforces_tombstone_age_cap() {
             b"old-data",
             None,
             None,
-            false,
         );
-        let del_basis = file_node(&file_meta(b"old-data"));
         let _ = master
-            .handle(
-                ALICE,
-                ProtocolMessage::Delete {
-                    transfer_id: TransferId(78),
-                    checkout_id: "src".into(),
-                    path: p("/src/aged.txt"),
-                    basis: del_basis,
-                    base_seq: Some(s_put),
-                    authoritative: false,
-                },
-            )
+            .handle(ALICE, commit_delete("src", "/src/aged.txt", Some(s_put)))
             .unwrap();
         s_tomb2 = master.master_seq().unwrap();
         let _ = get_changes(&mut master, ALICE, "src", s_tomb2, 100);
@@ -1138,7 +1069,7 @@ fn root_report_lagging_seq_pulls_incrementally_and_same_seq_drift_resnapshots_fr
     let sub = alice.subscribe();
     pump_pair(&sandbox, &mut master, ALICE, &mut alice, vec![sub]);
 
-    let (_, s1) = commit_file_with(&mut master, BACKUP, "root", "/src/a.txt", b"a-v1", None, None, false);
+    let (_, s1) = commit_file_with(&mut master, BACKUP, "root", "/src/a.txt", b"a-v1", None, None);
     pump_pair(&sandbox, &mut master, ALICE, &mut alice, Vec::new());
     assert_eq!(fs::read(local_alice.join("a.txt")).unwrap(), b"a-v1");
     let ck_src = CheckoutId::new("src");
@@ -1147,7 +1078,7 @@ fn root_report_lagging_seq_pulls_incrementally_and_same_seq_drift_resnapshots_fr
     // 1. Lagging RootReport: Backup commits /src/b.txt (advancing master_seq to s2 > s1).
     //    Drop master's ChangesAvailable notification so Alice still believes synced_seq == s1,
     //    then trigger a rescan RootReport at seq=s1.
-    let (_, s2) = commit_file_with(&mut master, BACKUP, "root", "/src/b.txt", b"b-v1", None, None, false);
+    let (_, s2) = commit_file_with(&mut master, BACKUP, "root", "/src/b.txt", b"b-v1", None, None);
     assert!(s2 > s1);
     let _ = master.poll(ALICE); // discard ChangesAvailable wake-up
 
@@ -1250,7 +1181,7 @@ fn safe_mode_previews_truncated_tombstone_gc_via_feed_snapshot() {
     let alice_db = local_alice.parent().unwrap().join("alice-safe-trunc.redb");
 
     master.sub_backup(&[("root", "/")]);
-    {
+    let s_old = {
         let mut alice = TestSlave::new(
             Slave::open(
                 LoadedSlave::load(&cfg_alice).unwrap(),
@@ -1261,29 +1192,19 @@ fn safe_mode_previews_truncated_tombstone_gc_via_feed_snapshot() {
         );
         let sub = alice.subscribe();
         pump_pair(&sandbox, &mut master, ALICE, &mut alice, vec![sub]);
-        let _ = commit_file_with(&mut master, BACKUP, "root", "/src/old.txt", b"old-data", None, None, false);
+        let (_, s_old) = commit_file_with(&mut master, BACKUP, "root", "/src/old.txt", b"old-data", None, None);
         pump_pair(&sandbox, &mut master, ALICE, &mut alice, Vec::new());
         assert_eq!(fs::read(local_alice.join("old.txt")).unwrap(), b"old-data");
         master.disconnect(ALICE);
-    }
+        s_old
+    };
 
     // While Alice is offline: delete /src/old.txt, create /src/fresh.txt, and GC tombstones!
-    let old_basis = file_node(&file_meta(b"old-data"));
     let _ = master
-        .handle(
-            BACKUP,
-            ProtocolMessage::Delete {
-                transfer_id: TransferId(91),
-                checkout_id: "root".into(),
-                path: p("/src/old.txt"),
-                basis: old_basis,
-                base_seq: None,
-                authoritative: false,
-            },
-        )
+        .handle(BACKUP, commit_delete("root", "/src/old.txt", Some(s_old)))
         .unwrap();
     let (_, mseq_after) =
-        commit_file_with(&mut master, BACKUP, "root", "/src/fresh.txt", b"fresh-data", None, None, false);
+        commit_file_with(&mut master, BACKUP, "root", "/src/fresh.txt", b"fresh-data", None, None);
     master
         .storage_handle()
         .gc_tombstones(mseq_after, TOMBSTONE_MAX_AGE_SECS, 0)

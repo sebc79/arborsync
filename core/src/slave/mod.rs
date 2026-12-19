@@ -47,8 +47,7 @@ struct StagedAnnounce {
     path: CanonicalPath,
     found: FileMetadata,
     stat: Option<meta::StatFingerprint>,
-    last_synced: Option<FileNode>,
-    last_synced_meta: Option<FileMetadata>,
+    base: Option<FileMetadata>,
     base_seq: Option<u64>,
     dirty: bool,
 }
@@ -110,8 +109,8 @@ impl SlaveError {
 }
 
 pub use crate::rules::{
-    DeleteAction, RenameAction, ReplicaAction, decide_incoming, decide_incoming_with_base,
-    decide_master_won_delete, decide_rename,
+    DeleteAction, ReplicaAction, decide_incoming, decide_incoming_with_base,
+    decide_master_won_delete,
 };
 
 pub(super) enum PlanGate {
@@ -142,7 +141,7 @@ impl PlanGate {
 
 pub(super) struct SnapshotState {
     pub(super) seen: HashSet<CanonicalPath>,
-    pub(super) absent_synced: Vec<(CanonicalPath, FileNode, Option<u64>)>,
+    pub(super) absent_synced: Vec<(CanonicalPath, Option<FileMetadata>, Option<u64>)>,
     pub(super) target_seq: u64,
     pub(super) safe_only: bool,
 }
@@ -823,7 +822,7 @@ impl Slave {
         to_new: &FileMetadata,
         last_synced: index::LastSynced,
     ) -> Result<(), SlaveError> {
-        index::rename_subtree(&self.store, ck, from, to, to_new, last_synced)
+        index::rename_subtree(&self.store, ck, from, to, to_new, &[], last_synced)
             .map_err(SlaveError::index)?;
         let checkout_id = ck.as_str();
         self.invalidate_hash_prefix(checkout_id, from);
@@ -977,37 +976,6 @@ impl Slave {
                 master_root,
                 seq,
             )?)),
-            ProtocolMessage::FileAnnounce {
-                transfer_id: _,
-                checkout_id,
-                path,
-                new,
-                basis,
-                basis_meta: _,
-                base_seq,
-                authoritative: _,
-            } => self.on_announce(checkout_id, path, new, basis, base_seq),
-            ProtocolMessage::Delete {
-                transfer_id: _,
-                checkout_id,
-                path,
-                basis,
-                base_seq: _,
-                authoritative: _,
-            } => Ok(SlaveStep::Reply(self.on_delete(
-                checkout_id,
-                path,
-                basis,
-            )?)),
-            ProtocolMessage::Rename {
-                transfer_id,
-                checkout_id,
-                from,
-                to,
-                from_basis,
-                to_new,
-                base_seq: _,
-            } => self.on_rename(transfer_id, checkout_id, from, to, from_basis, to_new),
             ProtocolMessage::TransferResult(result) => self.on_transfer_result(result),
             ProtocolMessage::Disconnect { reason } => {
                 self.reset_session_state();
@@ -1081,17 +1049,6 @@ impl Slave {
             .map_err(SlaveError::index)
     }
 
-    pub(super) fn last_synced_meta(
-        &self,
-        checkout_id: &str,
-        path: &CanonicalPath,
-    ) -> Result<Option<FileMetadata>, SlaveError> {
-        let checkout = self.checkout(checkout_id)?;
-        self.store
-            .get_last_synced_meta(&checkout.id, path)
-            .map_err(SlaveError::index)
-    }
-
     pub(super) fn last_synced_row(
         &self,
         checkout_id: &str,
@@ -1103,14 +1060,6 @@ impl Slave {
             .map_err(SlaveError::index)?
             .get_last_synced_row(&checkout.id, path)
             .map_err(SlaveError::index)
-    }
-
-    pub(super) fn last_synced_base_seq(
-        &self,
-        checkout_id: &str,
-        path: &CanonicalPath,
-    ) -> Result<Option<u64>, SlaveError> {
-        Ok(self.last_synced_row(checkout_id, path)?.and_then(|r| r.base_seq))
     }
 
     pub fn synced_seq(&self, checkout_id: &str) -> Result<u64, SlaveError> {
@@ -1344,29 +1293,26 @@ impl Slave {
         Ok(SlaveStep::Reply(Reply::Send(out)))
     }
 
-    pub(super) fn on_announce(
+    pub(super) fn apply_remote_present(
         &mut self,
         checkout_id: String,
         path: CanonicalPath,
         new: FileMetadata,
-        basis: Option<FileNode>,
-        incoming_seq: Option<u64>,
+        incoming_seq: u64,
     ) -> Result<SlaveStep, SlaveError> {
         if self.reserved_inbound(&checkout_id, &path)? {
             return Ok(SlaveStep::Reply(Reply::Send(Vec::new())));
         }
         let indexed = self.meta(&checkout_id, &path)?;
-        let last_synced_meta = self.last_synced_meta(&checkout_id, &path)?;
+        let last_synced_row = self.last_synced_row(&checkout_id, &path)?;
+        let effective_basis = last_synced_row.as_ref().map(|r| r.node);
+        let last_synced_meta = last_synced_row.and_then(|r| r.meta);
         let live_obs = self.observe_live(&checkout_id, &path)?;
         if matches!(live_obs, Observation::Unreadable) {
             return Err(self.unreadable_err(&checkout_id, &path)?);
         }
         let current = live_obs.as_meta();
-        let effective_basis = if incoming_seq.is_some() && basis.is_none() {
-            self.last_synced(&checkout_id, &path)?
-        } else {
-            basis
-        };
+        let incoming_seq = Some(incoming_seq);
         let keep_strict_descendants = new.is_dir();
         match decide_incoming_with_base(
             current,
@@ -1400,16 +1346,14 @@ impl Slave {
                 self.drop_pending_checkout_path(&checkout_id, &path);
                 self.clear_dirty_for_path(&checkout_id, &path, keep_strict_descendants);
                 if self.apply_meta(&checkout_id, &path, &new)? {
-                    if incoming_seq.is_some() {
-                        self.write_last_synced_seq(
-                            &checkout_id,
-                            &path,
-                            Some(file_node(&new)),
-                            Some(new.content_hash()),
-                            Some(&new),
-                            incoming_seq,
-                        )?;
-                    }
+                    self.write_last_synced_seq(
+                        &checkout_id,
+                        &path,
+                        Some(file_node(&new)),
+                        Some(new.content_hash()),
+                        Some(&new),
+                        incoming_seq,
+                    )?;
                     Ok(SlaveStep::Reply(Reply::Send(
                         self.advance_cycles_to_pending()?,
                     )))
@@ -1450,7 +1394,7 @@ impl Slave {
         }
     }
 
-    pub(super) fn on_delete(
+    pub(super) fn apply_remote_deleted(
         &mut self,
         checkout_id: String,
         path: CanonicalPath,
@@ -1537,7 +1481,7 @@ impl Slave {
         match outcome {
             TransferOutcome::Accepted(node) => {
                 let base_seq = (master_seq > 0).then_some(master_seq);
-                let accepted_ck = match op {
+                let (accepted_ck, can_fast_forward) = match op {
                     Some((claim_ck, InFlightOp::Rename { from, to })) => {
                         self.write_last_synced(&claim_ck, &from, None, None, None)?;
                         let matched_local = match node {
@@ -1554,32 +1498,39 @@ impl Slave {
                             matched_local.as_ref(),
                             base_seq,
                         )?;
-                        Some(claim_ck)
+                        let ff = node.is_none() || matched_local.is_some();
+                        (Some(claim_ck), ff)
                     }
                     Some((
                         claim_ck,
                         InFlightOp::Announce {
-                            path: claim_path, ..
-                        }
-                        | InFlightOp::Delete {
-                            path: claim_path, ..
+                            path: claim_path,
+                            sent,
                         },
                     )) => {
-                        let matched_local = match node {
-                            Some(accepted) => self
-                                .meta(&claim_ck, &claim_path)?
-                                .filter(|local| file_node(local) == accepted),
-                            None => None,
-                        };
-                        self.write_last_synced_seq(
-                            &claim_ck,
-                            &claim_path,
-                            node,
-                            matched_local.as_ref().map(FileMetadata::content_hash),
-                            matched_local.as_ref(),
-                            base_seq,
-                        )?;
-                        Some(claim_ck)
+                        let accepted_exact = node == Some(file_node(&sent));
+                        if accepted_exact {
+                            self.write_last_synced_seq(
+                                &claim_ck,
+                                &claim_path,
+                                node,
+                                Some(sent.content_hash()),
+                                Some(&sent),
+                                base_seq,
+                            )?;
+                        }
+                        (Some(claim_ck), accepted_exact)
+                    }
+                    Some((
+                        claim_ck,
+                        InFlightOp::Delete {
+                            path: claim_path,
+                            had_base_seq,
+                            ..
+                        },
+                    )) => {
+                        self.write_last_synced_seq(&claim_ck, &claim_path, None, None, None, base_seq)?;
+                        (Some(claim_ck), had_base_seq)
                     }
                     None => {
                         if self.checkouts.contains_key(&checkout_id) {
@@ -1589,17 +1540,20 @@ impl Slave {
                                     .filter(|local| file_node(local) == accepted),
                                 None => None,
                             };
-                            self.write_last_synced_seq(
-                                &checkout_id,
-                                &path,
-                                node,
-                                matched_local.as_ref().map(FileMetadata::content_hash),
-                                matched_local.as_ref(),
-                                base_seq,
-                            )?;
-                            Some(checkout_id.clone())
+                            let ff = matched_local.is_some();
+                            if ff {
+                                self.write_last_synced_seq(
+                                    &checkout_id,
+                                    &path,
+                                    node,
+                                    matched_local.as_ref().map(FileMetadata::content_hash),
+                                    matched_local.as_ref(),
+                                    base_seq,
+                                )?;
+                            }
+                            (Some(checkout_id.clone()), ff)
                         } else {
-                            None
+                            (None, false)
                         }
                     }
                 };
@@ -1608,7 +1562,8 @@ impl Slave {
                     if master_seq > 0 {
                         if let Some(ck) = self.checkouts.get_mut(&ck_name) {
                             ck.known_master_seq = ck.known_master_seq.max(master_seq);
-                            if master_seq == ck.synced_seq.saturating_add(1)
+                            if can_fast_forward
+                                && master_seq == ck.synced_seq.saturating_add(1)
                                 && !ck.changes_in_flight
                                 && ck.snapshot.is_none()
                             {
@@ -1723,7 +1678,7 @@ impl Slave {
                         path,
                         winner,
                         SidecarPolicy::AlwaysIfDiffers,
-                        None,
+                        (master_seq > 0).then_some(master_seq),
                     )?,
                 };
                 let mut pumped = self.advance_cycles_to_pending()?;

@@ -344,16 +344,14 @@ async fn bulk_survives_select_tick_and_control_survives_cancel(kind: TransportKi
     let dir = tempfile::tempdir().unwrap();
     let (client_conn, server_conn, _, _) = connect_pair(dir.path(), kind).await;
 
-    let msg = ProtocolMessage::FileAnnounce {
-        transfer_id: TransferId(1),
-        checkout_id: "src".into(),
-        path: p("/src/pico/obj/c/err.txt"),
-        new: FileMetadata::file(3, 0, 0o100644, ContentHash::from_bytes([9; 32])),
-        basis: None,
-        basis_meta: None,
-        base_seq: None,
-        authoritative: false,
-    };
+    let msg = ProtocolMessage::commit_put(
+        TransferId(1),
+        "src",
+        p("/src/pico/obj/c/err.txt"),
+        None,
+        None,
+        FileMetadata::file(3, 0, 0o100644, ContentHash::from_bytes([9; 32])),
+    );
     let frame = encode_control(&msg).unwrap();
     let at = frame
         .windows(4)
@@ -561,17 +559,16 @@ async fn receive_bulk_outcome_oversized_and_valid_delta(kind: TransportKind) {
         .unwrap();
     master.expect_cas_accept(
         ALICE,
-        ProtocolMessage::FileAnnounce {
-            transfer_id: TransferId::NONE,
-            checkout_id: "src".into(),
-            path: p("/src/delta.bin"),
-            new: basis_meta.clone(),
-            basis: None,
-            basis_meta: None,
-            base_seq: None,
-            authoritative: false,
-        },
+        ProtocolMessage::commit_put(
+            TransferId::NONE,
+            "src",
+            p("/src/delta.bin"),
+            None,
+            None,
+            basis_meta.clone(),
+        ),
     );
+    let basis_seq = master.entry_seq("/src/delta.bin");
 
     // Edit 16 bytes -> offer new blob; master requests only the changed chunk(s).
     let mut next = basis.clone();
@@ -621,16 +618,14 @@ async fn receive_bulk_outcome_oversized_and_valid_delta(kind: TransportKind) {
     }
     master.expect_cas_accept(
         ALICE,
-        ProtocolMessage::FileAnnounce {
-            transfer_id: TransferId::NONE,
-            checkout_id: "src".into(),
-            path: p("/src/delta.bin"),
-            new: next_meta,
-            basis: Some(arborsync_core::merkle::file_node(&basis_meta)),
-            basis_meta: Some(basis_meta),
-            base_seq: None,
-            authoritative: false,
-        },
+        ProtocolMessage::commit_put(
+            TransferId::NONE,
+            "src",
+            p("/src/delta.bin"),
+            basis_seq,
+            Some(basis_meta),
+            next_meta,
+        ),
     );
     assert_eq!(
         std::fs::read(sandbox.central_root().join("src/delta.bin")).unwrap(),

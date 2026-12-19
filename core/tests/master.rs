@@ -6,20 +6,18 @@ use arborsync_core::hash::ContentHash;
 use arborsync_core::hashing::{HashDone, HashKey, HashOutcome};
 use arborsync_core::keys::format_hex_key;
 use arborsync_core::master::{
-    CasDecision, CentralWalk, Master, MasterStep, Reply, decide_cas, reclaim_trash,
-    recompute_index, survey_central,
+    CentralWalk, Master, MasterStep, Reply, reclaim_trash, recompute_index, survey_central,
 };
 use arborsync_core::merkle::{self, file_node};
 use arborsync_core::meta::{EntryKind, FileMetadata, hash_bytes};
 use arborsync_core::path::RESERVED_CONFLICTS;
 use arborsync_core::protocol::{
-    ChangeEntry, ChangeKind, ProtocolMessage, TransferFailure, TransferId, TransferOutcome,
-    TransferResult,
+    ChangeEntry, ChangeKind, ProtocolMessage, TransferFailure, TransferOutcome, TransferResult,
 };
 use arborsync_core::test_support::{
-    ALICE, BACKUP, MTIME, MemoryContent, SyncSandbox, announce, delete_msg, dir_file, dir_meta,
-    dir_meta_at, fake_file, file_meta, file_meta_at, mem_store, p, rename_msg,
-    root_report as mk_root_report, slave_acl, subscribe, symlink_meta, two_slave_master,
+    ALICE, BACKUP, MTIME, MemoryContent, SyncSandbox, commit_create, commit_delete, commit_put,
+    commit_rename, dir_file, dir_meta, dir_meta_at, fake_file, file_meta, file_meta_at, mem_store,
+    p, root_report as mk_root_report, slave_acl, subscribe, symlink_meta, two_slave_master,
 };
 use arborsync_core::{LoadedMaster, LocalEvent, RedbStorage};
 
@@ -37,45 +35,16 @@ fn ready_with(master: &Master, extra: &[(&str, FileMetadata)]) -> CentralWalk {
 }
 
 #[test]
-fn cas_accepts_a_create_on_absence_or_a_matching_basis() {
-    let (live, rival, live_dir) = (fake_file(1), fake_file(2), dir_meta());
-    let stale_dir = dir_meta_at(MTIME, 0o040700);
-    let (lf, rf, ld, sd) = (file_node(&live), file_node(&rival), file_node(&live_dir), file_node(&stale_dir));
-    let rej_live = || CasDecision::Reject { current: Some(live.clone()) };
-    let rej_dir = || CasDecision::Reject { current: Some(live_dir.clone()) };
-
-    let cases = [
-        ("create absent file", None, None, Some(EntryKind::File), CasDecision::Accept),
-        ("create absent dir", None, None, Some(EntryKind::Dir), CasDecision::Accept),
-        ("create over live file", Some(&live), None, Some(EntryKind::File), rej_live()),
-        ("update matching basis", Some(&live), Some(lf), Some(EntryKind::File), CasDecision::Accept),
-        ("update stale basis", Some(&live), Some(rf), Some(EntryKind::File), rej_live()),
-        ("delete matching basis", Some(&live), Some(lf), None, CasDecision::Accept),
-        ("basis for gone path", None, Some(lf), Some(EntryKind::File), CasDecision::Reject { current: None }),
-        ("file -> dir", Some(&live), Some(lf), Some(EntryKind::Dir), CasDecision::Accept),
-        ("dir -> file", Some(&live_dir), Some(ld), Some(EntryKind::File), CasDecision::Accept),
-        ("file -> symlink", Some(&live), Some(lf), Some(EntryKind::Symlink), CasDecision::Accept),
-        ("kind change stale basis", Some(&live), Some(rf), Some(EntryKind::Dir), rej_live()),
-        ("update dir matching basis", Some(&live_dir), Some(ld), Some(EntryKind::Dir), CasDecision::Accept),
-        ("update dir stale basis", Some(&live_dir), Some(sd), Some(EntryKind::Dir), rej_dir()),
-        ("delete dir matching basis", Some(&live_dir), Some(ld), None, CasDecision::Accept),
-        ("delete dir stale basis", Some(&live_dir), Some(sd), None, rej_dir()),
-    ];
-    for (label, current, basis, new_kind, expected) in cases {
-        assert_eq!(decide_cas(current, basis, new_kind), expected, "{label}");
-    }
-}
-
-#[test]
 fn successful_content_replace_writes_no_sidecar() {
     let sandbox = SyncSandbox::new();
     let mut master = two_slave_master(&sandbox, MemoryContent::with_bodies(&[b"new"]));
     master.sub_alice();
 
     let prev = master.seed_file(ALICE, "src", "/src/hello.txt", b"old");
+    let seq = master.entry_seq("/src/hello.txt");
     let incoming = file_meta(b"new");
     assert_eq!(
-        master.expect_cas_accept(ALICE, announce("src", "/src/hello.txt", incoming.clone(), Some(file_node(&prev)))),
+        master.expect_cas_accept(ALICE, commit_put("src", "/src/hello.txt", seq, Some(prev), incoming.clone())),
         Some(file_node(&incoming))
     );
     assert_eq!(sandbox.read_central("src/hello.txt"), b"new");
@@ -115,10 +84,11 @@ fn handle_type_change_file_to_dir_accepts_and_fans_out() {
     let prev = master.seed_file(ALICE, "src", "/src/hello.txt", b"hello");
     assert_eq!(master.poll(BACKUP).len(), 1);
     let seq0 = master.master_seq().unwrap();
+    let prev_seq = master.entry_seq("/src/hello.txt");
 
     let new = dir_meta();
     assert_eq!(
-        master.expect_cas_accept(ALICE, announce("src", "/src/hello.txt", new.clone(), Some(file_node(&prev)))),
+        master.expect_cas_accept(ALICE, commit_put("src", "/src/hello.txt", prev_seq, Some(prev), new.clone())),
         Some(file_node(&new))
     );
     let host = sandbox.central_root().join("src/hello.txt");
@@ -144,9 +114,10 @@ fn handle_type_change_file_to_symlink_and_back() {
     master.sub_alice();
 
     let prev = master.seed_file(ALICE, "src", "/src/hello.txt", b"hello");
+    let prev_seq = master.entry_seq("/src/hello.txt");
     let link = symlink_meta(b"somewhere");
     assert_eq!(
-        master.expect_cas_accept(ALICE, announce("src", "/src/hello.txt", link.clone(), Some(file_node(&prev)))),
+        master.expect_cas_accept(ALICE, commit_put("src", "/src/hello.txt", prev_seq, Some(prev), link.clone())),
         Some(file_node(&link))
     );
     let host = sandbox.central_root().join("src/hello.txt");
@@ -154,9 +125,10 @@ fn handle_type_change_file_to_symlink_and_back() {
     assert_eq!(std::fs::read_link(&host).unwrap(), std::path::Path::new("somewhere"));
     assert_eq!(master.meta(&p("/src/hello.txt")).unwrap(), Some(link.clone()));
 
+    let link_seq = master.entry_seq("/src/hello.txt");
     let again = file_meta(b"hello");
     assert_eq!(
-        master.expect_cas_accept(ALICE, announce("src", "/src/hello.txt", again.clone(), Some(file_node(&link)))),
+        master.expect_cas_accept(ALICE, commit_put("src", "/src/hello.txt", link_seq, Some(link), again.clone())),
         Some(file_node(&again))
     );
     assert_eq!(std::fs::read(&host).unwrap(), b"hello");
@@ -170,13 +142,15 @@ fn handle_type_change_dir_to_file_drops_children() {
     master.sub_alice();
 
     let nested = master.seed_dir(ALICE, "src", "/src/nested");
-    let kid = master.seed_file(ALICE, "src", "/src/nested/kid.txt", b"kid");
+    let _kid = master.seed_file(ALICE, "src", "/src/nested/kid.txt", b"kid");
     assert!(sandbox.central_root().join("src/nested/kid.txt").is_file());
-    master.expect_cas_accept(ALICE, delete_msg("src", "/src/nested/kid.txt", file_node(&kid)));
+    let kid_seq = master.entry_seq("/src/nested/kid.txt");
+    master.expect_cas_accept(ALICE, commit_delete("src", "/src/nested/kid.txt", kid_seq));
 
+    let nested_seq = master.entry_seq("/src/nested");
     let replacement = file_meta(b"now-a-file");
     assert_eq!(
-        master.expect_cas_accept(ALICE, announce("src", "/src/nested", replacement.clone(), Some(file_node(&nested)))),
+        master.expect_cas_accept(ALICE, commit_put("src", "/src/nested", nested_seq, Some(nested), replacement.clone())),
         Some(file_node(&replacement))
     );
     assert!(!sandbox.central_exists("src/nested/kid.txt"));
@@ -193,7 +167,7 @@ fn handle_type_change_stale_basis_is_cas_reject() {
     master.sub_alice();
     let prev = master.seed_file(ALICE, "src", "/src/hello.txt", b"hello");
 
-    let (path, current) = master.expect_cas_reject(ALICE, announce("src", "/src/hello.txt", dir_meta(), Some(file_node(&fake_file(9)))));
+    let (path, current) = master.expect_cas_reject(ALICE, commit_put("src", "/src/hello.txt", Some(999), Some(fake_file(9)), dir_meta()));
     assert_eq!((path, current), (p("/src/hello.txt"), Some(prev.clone())));
     assert_eq!(sandbox.read_central("src/hello.txt"), b"hello");
     assert_eq!(master.meta(&p("/src/hello.txt")).unwrap(), Some(prev));
@@ -247,7 +221,7 @@ fn subscribe_cas_fanout() {
     master.sub_backup(&[("src", "/src"), ("bak", "/")]);
 
     let new = file_meta_at(hello, MTIME, 0o644);
-    assert_eq!(master.expect_cas_accept(ALICE, announce("src", "/src/hello.txt", new.clone(), None)), Some(file_node(&new)));
+    assert_eq!(master.expect_cas_accept(ALICE, commit_create("src", "/src/hello.txt", new.clone())), Some(file_node(&new)));
     assert_eq!(sandbox.read_central("src/hello.txt"), hello);
     assert_eq!(master.meta(&p("/src/hello.txt")).unwrap(), Some(new.clone()));
 
@@ -263,7 +237,7 @@ fn subscribe_cas_fanout() {
 
     // Idempotent replay with identical content + metadata is accepted without bumping seq.
     let seq_before = master.master_seq().unwrap();
-    assert_eq!(master.expect_cas_accept(ALICE, announce("src", "/src/hello.txt", new, None)), Some(file_node(&file_meta_at(hello, MTIME, 0o644))));
+    assert_eq!(master.expect_cas_accept(ALICE, commit_create("src", "/src/hello.txt", new)), Some(file_node(&file_meta_at(hello, MTIME, 0o644))));
     assert_eq!(master.master_seq().unwrap(), seq_before);
     assert_eq!(sandbox.read_central("src/hello.txt"), hello);
     assert!(master.poll(BACKUP).is_empty());
@@ -289,24 +263,26 @@ fn directory_cas_create_chmod_and_delete() {
     }
     assert!(master.poll(ALICE).is_empty());
 
+    let created_seq = master.entry_seq("/src/nested");
     let chmodded = dir_meta_at(MTIME, 0o040700);
     assert_eq!(
-        master.expect_cas_accept(ALICE, announce("src", "/src/nested", chmodded.clone(), Some(file_node(&created)))),
+        master.expect_cas_accept(ALICE, commit_put("src", "/src/nested", created_seq, Some(created.clone()), chmodded.clone())),
         Some(file_node(&chmodded))
     );
     assert_eq!(master.meta(&p("/src/nested")).unwrap().unwrap().mode(), 0o040700);
     let _ = master.poll(BACKUP);
 
-    let (_, cur) = master.expect_cas_reject(ALICE, announce("src", "/src/nested", dir_meta_at(MTIME, 0o040711), Some(file_node(&created))));
+    let (_, cur) = master.expect_cas_reject(ALICE, commit_put("src", "/src/nested", created_seq, Some(created), dir_meta_at(MTIME, 0o040711)));
     assert_eq!(cur, Some(chmodded.clone()));
     assert!(master.poll(BACKUP).is_empty());
 
-    let (_, cur) = master.expect_cas_reject(ALICE, delete_msg("src", "/src/nested", file_node(&created)));
-    assert_eq!(cur, Some(chmodded.clone()));
+    let (_, cur) = master.expect_cas_reject(ALICE, commit_delete("src", "/src/nested", created_seq));
+    assert_eq!(cur, Some(chmodded));
     assert!(sandbox.central_root().join("src/nested").is_dir());
 
+    let chmodded_seq = master.entry_seq("/src/nested");
     let seq_before_del = master.master_seq().unwrap();
-    assert_eq!(master.expect_cas_accept(ALICE, delete_msg("src", "/src/nested", file_node(&chmodded))), None);
+    assert_eq!(master.expect_cas_accept(ALICE, commit_delete("src", "/src/nested", chmodded_seq)), None);
     assert!(!sandbox.central_exists("src/nested") && master.meta(&p("/src/nested")).unwrap().is_none());
 
     assert!(matches!(&master.poll(BACKUP)[..], [ProtocolMessage::ChangesAvailable { .. }]));
@@ -382,9 +358,10 @@ fn handle_rename_moves_the_file_accepts_both_paths_and_fans_out() {
     let (_, _) = (master.poll(BACKUP), master.poll(ALICE));
     let seq0 = master.master_seq().unwrap();
     let from_m = master.meta(&p("/src/old.txt")).unwrap().unwrap();
+    let from_seq = master.entry_seq("/src/old.txt");
 
     assert_eq!(
-        master.expect_rename_accept(ALICE, rename_msg("src", "/src/old.txt", "/src/new.txt", file_node(&from_m), from_m.clone()), "/src/old.txt", "/src/new.txt"),
+        master.expect_rename_accept(ALICE, commit_rename("src", "/src/old.txt", from_seq, "/src/new.txt", from_m.clone()), "/src/old.txt", "/src/new.txt"),
         Some(file_node(&from_m))
     );
     assert!(sandbox.central_exists("src/new.txt") && !sandbox.central_exists("src/old.txt"));
@@ -404,7 +381,7 @@ fn handle_rename_rejects_a_stale_from_basis_and_leaves_disk() {
     master.note_local(LocalEvent::Changed(p("/src/old.txt"))).unwrap();
     let from_m = master.meta(&p("/src/old.txt")).unwrap().unwrap();
 
-    let (path, _) = master.expect_cas_reject(ALICE, rename_msg("src", "/src/old.txt", "/src/new.txt", file_node(&fake_file(9)), from_m));
+    let (path, _) = master.expect_cas_reject(ALICE, commit_rename("src", "/src/old.txt", Some(999), "/src/new.txt", from_m));
     assert_eq!(path, p("/src/old.txt"));
     assert!(sandbox.central_exists("src/old.txt") && !sandbox.central_exists("src/new.txt"));
 }
@@ -419,8 +396,9 @@ fn handle_rename_rejects_when_to_already_exists() {
     master.note_local(LocalEvent::Changed(p("/src/old.txt"))).unwrap();
     master.note_local(LocalEvent::Changed(p("/src/new.txt"))).unwrap();
     let from_m = master.meta(&p("/src/old.txt")).unwrap().unwrap();
+    let from_seq = master.entry_seq("/src/old.txt");
 
-    let (path, _) = master.expect_cas_reject(ALICE, rename_msg("src", "/src/old.txt", "/src/new.txt", file_node(&from_m), from_m));
+    let (path, _) = master.expect_cas_reject(ALICE, commit_rename("src", "/src/old.txt", from_seq, "/src/new.txt", from_m));
     assert_eq!(path, p("/src/new.txt"));
     assert!(sandbox.central_exists("src/old.txt") && sandbox.central_exists("src/new.txt"));
 }
@@ -446,8 +424,8 @@ fn multiple_commits_coalesce_into_single_changes_available_notification() {
     master.sub_both();
     master.offer(b"hello");
 
-    master.expect_cas_accept(ALICE, announce("src", "/src/first.txt", file_meta(b"hello"), None));
-    master.expect_cas_accept(ALICE, announce("src", "/src/second.txt", file_meta(b"hello"), None));
+    master.expect_cas_accept(ALICE, commit_create("src", "/src/first.txt", file_meta(b"hello")));
+    master.expect_cas_accept(ALICE, commit_create("src", "/src/second.txt", file_meta(b"hello")));
     let flushed = master.poll(BACKUP);
     assert!(matches!(
         &flushed[..],
@@ -467,7 +445,7 @@ fn an_announce_outside_the_subscribed_central_is_an_error_not_a_cas_reject() {
     let sandbox = SyncSandbox::new();
     let mut master = two_slave_master(&sandbox, MemoryContent::with_bodies(&[b"hello"]));
     master.sub_alice();
-    master.expect_error(ALICE, announce("src", "/docs/hello.txt", file_meta(b"hello"), None), "outside_central");
+    master.expect_error(ALICE, commit_create("src", "/docs/hello.txt", file_meta(b"hello")), "outside_central");
     assert!(!sandbox.central_exists("docs/hello.txt"));
 }
 
@@ -480,14 +458,14 @@ fn a_later_commit_loses_cas_against_the_live_node() {
 
     let (alice_m, bak_m) = (file_meta(alice_b), file_meta(bak_b));
     assert!(matches!(
-        master.handle(BACKUP, announce("bak", "/src/hello.txt", bak_m.clone(), None)).unwrap(),
+        master.handle(BACKUP, commit_create("bak", "/src/hello.txt", bak_m.clone())).unwrap(),
         Reply::Send(ProtocolMessage::TransferResult(TransferResult {
             outcome: TransferOutcome::Accepted(n),
             ..
         })) if n == Some(file_node(&bak_m))
     ));
     assert!(matches!(
-        master.handle(ALICE, announce("src", "/src/hello.txt", alice_m, None)).unwrap(),
+        master.handle(ALICE, commit_create("src", "/src/hello.txt", alice_m)).unwrap(),
         Reply::Send(ProtocolMessage::TransferResult(TransferResult {
             outcome: TransferOutcome::Rejected(current),
             ..
@@ -507,13 +485,13 @@ fn a_reserved_name_on_the_wire_is_rejected_and_not_indexed() {
         (BACKUP, "bak", "/.arborsync-tmp/scratch", ".arborsync-tmp/scratch"),
         (ALICE, "src", "/src/.arborsync-conflicts/noise", "src/.arborsync-conflicts/noise"),
     ] {
-        master.expect_error(peer, announce(ck, canon, dir_meta(), None), "reserved_name");
+        master.expect_error(peer, commit_create(ck, canon, dir_meta()), "reserved_name");
         assert_eq!(master.meta(&p(canon)).unwrap(), None);
         assert!(!sandbox.central_exists(host));
     }
     for msg in [
-        delete_msg("bak", "/.arborsync-tmp", file_node(&dir_meta())),
-        rename_msg("bak", "/keep.txt", "/.arborsync-conflicts/keep.txt", file_node(&fake_file(1)), fake_file(1)),
+        commit_delete("bak", "/.arborsync-tmp", Some(1)),
+        commit_rename("bak", "/keep.txt", Some(1), "/.arborsync-conflicts/keep.txt", fake_file(1)),
     ] {
         master.expect_error(BACKUP, msg, "reserved_name");
     }
@@ -533,7 +511,7 @@ fn resubscribing_from_a_rotated_key_makes_the_old_key_inert() {
     master.handle(ALICE, subscribe("dev-alice", &[("src", "/src")])).unwrap();
     master.handle(ALICE_NEW, subscribe("dev-alice", &[("src", "/src")])).unwrap();
     assert!(matches!(
-        master.handle(ALICE, announce("src", "/src/hello.txt", fake_file(1), None)).unwrap(),
+        master.handle(ALICE, commit_create("src", "/src/hello.txt", fake_file(1))).unwrap(),
         Reply::Send(ProtocolMessage::TransferResult(TransferResult {
             outcome: TransferOutcome::Failed(f),
             ..
@@ -542,10 +520,10 @@ fn resubscribing_from_a_rotated_key_makes_the_old_key_inert() {
 
     master.disconnect(ALICE);
     assert!(matches!(
-        master.handle(ALICE_NEW, delete_msg("src", "/src/absent.txt", file_node(&fake_file(1)))).unwrap(),
+        master.handle(ALICE_NEW, commit_delete("src", "/src/absent.txt", Some(1))).unwrap(),
         Reply::Send(ProtocolMessage::TransferResult(TransferResult {
             path,
-            outcome: TransferOutcome::Rejected(_),
+            outcome: TransferOutcome::Accepted(None),
             ..
         })) if path == p("/src/absent.txt")
     ));
@@ -675,14 +653,14 @@ fn disconnect_rejects_that_peer_and_keeps_the_other() {
     let new = file_meta_at(hello, MTIME, 0o644);
     master.disconnect(ALICE);
     assert!(matches!(
-        master.handle(ALICE, announce("src", "/src/alice.txt", new.clone(), None)).unwrap(),
+        master.handle(ALICE, commit_create("src", "/src/alice.txt", new.clone())).unwrap(),
         Reply::Send(ProtocolMessage::TransferResult(TransferResult {
             outcome: TransferOutcome::Failed(f),
             ..
         })) if f.code() == "not_subscribed"
     ));
     assert!(matches!(
-        master.handle(BACKUP, announce("bak", "/backup.txt", new, None)).unwrap(),
+        master.handle(BACKUP, commit_create("bak", "/backup.txt", new)).unwrap(),
         Reply::Send(ProtocolMessage::TransferResult(TransferResult {
             path,
             outcome: TransferOutcome::Accepted(_),
@@ -781,9 +759,10 @@ fn directory_cas_survives_when_dir_metadata_is_eperm() {
 
     let announced = dir_meta();
     let path = "/src/arborsync/.git/objects/39";
+    let existing_seq = master.entry_seq(path);
     let res = master.handle(
         ALICE,
-        announce("src", path, announced.clone(), Some(file_node(&existing))),
+        commit_put("src", path, existing_seq, Some(existing), announced.clone()),
     );
     let _ = std::process::Command::new("chflags").args(["nouchg", objects.to_str().unwrap()]).status();
     assert!(matches!(
@@ -841,32 +820,24 @@ fn adopt_survey_drops_a_file_that_is_gone() {
 #[test]
 fn directory_delete_reclaims_off_the_index_commit() {
     let sandbox = SyncSandbox::new();
-    let mut master = two_slave_master(&sandbox, MemoryContent::new());
+    let mut master = two_slave_master(&sandbox, MemoryContent::with_bodies(&[b"doomed"]));
     master.sub_alice();
 
     let directory = master.seed_dir(ALICE, "src", "/src/big");
+    let big_seq = master.entry_seq("/src/big");
     std::fs::create_dir(sandbox.central_root().join("src/big/leaf")).unwrap();
 
-    // Steady-state Delete must refuse to remove a directory with an unindexed child.
+    // Delete must refuse to remove a directory with an unindexed child.
     let (rejected_path, _) =
-        master.expect_cas_reject(ALICE, delete_msg("src", "/src/big", file_node(&directory)));
+        master.expect_cas_reject(ALICE, commit_delete("src", "/src/big", big_seq));
     assert_eq!(rejected_path, p("/src/big"));
     assert!(sandbox.central_root().join("src/big/leaf").is_dir());
 
-    // Authoritative recursive delete isolates the subtree into trash off the index commit.
+    // Regular delete isolates the removed path into trash off the index commit.
+    master.seed_file(ALICE, "src", "/src/doomed.txt", b"doomed");
+    let doomed_seq = master.entry_seq("/src/doomed.txt");
     let MasterStep::ReclaimTrash { reply, trash } = master
-        .step_session(
-            None,
-            ALICE,
-            ProtocolMessage::Delete {
-                transfer_id: TransferId::NONE,
-                checkout_id: "src".into(),
-                path: p("/src/big"),
-                basis: file_node(&directory),
-                base_seq: None,
-                authoritative: true,
-            },
-        )
+        .step_session(None, ALICE, commit_delete("src", "/src/doomed.txt", doomed_seq))
         .unwrap()
     else {
         panic!("expected ReclaimTrash");
@@ -878,44 +849,20 @@ fn directory_delete_reclaims_off_the_index_commit() {
             ..
         })
     ));
-    assert!(master.meta(&p("/src/big")).unwrap().is_none() && !sandbox.central_exists("src/big") && trash.join("leaf").is_dir());
+    assert!(master.meta(&p("/src/doomed.txt")).unwrap().is_none() && !sandbox.central_exists("src/doomed.txt") && trash.exists());
 
-    master.expect_cas_accept(
-        ALICE,
-        ProtocolMessage::FileAnnounce {
-            transfer_id: TransferId::NONE,
-            checkout_id: "src".into(),
-            path: p("/src/other"),
-            new: directory.clone(),
-            basis: None,
-            basis_meta: None,
-            base_seq: None,
-            authoritative: true,
-        },
-    );
+    master.expect_cas_accept(ALICE, commit_create("src", "/src/other", directory.clone()));
     assert!(sandbox.central_root().join("src/other").is_dir());
 
     master.rescan().unwrap();
-    assert!(master.meta(&p("/src/big")).unwrap().is_none() && master.meta(&p("/src/big/leaf")).unwrap().is_none());
+    assert!(master.meta(&p("/src/doomed.txt")).unwrap().is_none());
     assert!(master.meta(&p("/src/other")).unwrap().is_some());
 
-    master.expect_cas_accept(
-        ALICE,
-        ProtocolMessage::FileAnnounce {
-            transfer_id: TransferId::NONE,
-            checkout_id: "src".into(),
-            path: p("/src/big/again"),
-            new: directory,
-            basis: None,
-            basis_meta: None,
-            base_seq: None,
-            authoritative: true,
-        },
-    );
-    assert!(sandbox.central_root().join("src/big/again").is_dir());
+    master.expect_cas_accept(ALICE, commit_create("src", "/src/doomed.txt", directory));
+    assert!(sandbox.central_root().join("src/doomed.txt").is_dir());
 
     reclaim_trash(&trash).unwrap();
-    assert!(!trash.exists() && sandbox.central_root().join("src/big/again").is_dir() && master.meta(&p("/src/other")).unwrap().is_some());
+    assert!(!trash.exists() && sandbox.central_root().join("src/doomed.txt").is_dir() && master.meta(&p("/src/other")).unwrap().is_some());
 }
 
 #[test]
@@ -929,11 +876,12 @@ fn directory_rename_reindexes_only_that_subtree() {
     master.note_local(LocalEvent::Changed(p("/src/dir/child.txt"))).unwrap();
     master.note_local(LocalEvent::Changed(p("/src/blocked/secret.txt"))).unwrap();
     let dir_m = master.meta(&p("/src/dir")).unwrap().unwrap();
+    let dir_seq = master.entry_seq("/src/dir");
 
     let blocked = sandbox.central_root().join("src/blocked");
     std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o000)).unwrap();
     assert_eq!(
-        master.expect_rename_accept(ALICE, rename_msg("src", "/src/dir", "/src/moved", file_node(&dir_m), dir_m.clone()), "/src/dir", "/src/moved"),
+        master.expect_rename_accept(ALICE, commit_rename("src", "/src/dir", dir_seq, "/src/moved", dir_m.clone()), "/src/dir", "/src/moved"),
         Some(file_node(&dir_m))
     );
     assert!(master.meta(&p("/src/moved/child.txt")).unwrap().is_some());
@@ -961,7 +909,7 @@ fn failed_publish_does_not_suppress_subsequent_local_change() {
     // and leaves the path unindexed so subsequent local changes still announce.
     let (rejected, current) = master.expect_cas_reject(
         ALICE,
-        announce("src", "/src/hello.txt", file_meta(b"hello"), None),
+        commit_create("src", "/src/hello.txt", file_meta(b"hello")),
     );
     assert_eq!(rejected, p("/src/hello.txt"));
     assert!(current.is_some_and(|m| m.is_dir()));
@@ -997,11 +945,13 @@ fn directory_delete_rejects_when_children_exist() {
     master.sub_both();
 
     let project = master.seed_dir(ALICE, "src", "/src/project");
+    let project_seq = master.entry_seq("/src/project");
     let doc_v1 = master.seed_file(ALICE, "src", "/src/project/doc.txt", b"v1");
+    let doc_seq = master.entry_seq("/src/project/doc.txt");
     let doc_v2 = file_meta_at(b"v2-from-backup", MTIME + 1, 0o100644);
-    master.expect_cas_accept(BACKUP, announce("bak", "/src/project/doc.txt", doc_v2.clone(), Some(file_node(&doc_v1))));
+    master.expect_cas_accept(BACKUP, commit_put("bak", "/src/project/doc.txt", doc_seq, Some(doc_v1), doc_v2.clone()));
 
-    let (path, cur) = master.expect_cas_reject(ALICE, delete_msg("src", "/src/project", file_node(&project)));
+    let (path, cur) = master.expect_cas_reject(ALICE, commit_delete("src", "/src/project", project_seq));
     assert_eq!((path, cur), (p("/src/project"), Some(project)));
     assert_eq!(sandbox.read_central("src/project/doc.txt"), b"v2-from-backup");
     assert_eq!(master.meta(&p("/src/project/doc.txt")).unwrap(), Some(doc_v2));
@@ -1013,9 +963,10 @@ fn directory_type_change_to_file_rejects_when_children_exist() {
     let mut master = two_slave_master(&sandbox, MemoryContent::with_bodies(&[b"now-a-file"]));
     master.sub_alice();
     let nested = master.seed_dir(ALICE, "src", "/src/nested");
+    let nested_seq = master.entry_seq("/src/nested");
     let kid = master.seed_file(ALICE, "src", "/src/nested/kid.txt", b"important-child");
 
-    let (path, cur) = master.expect_cas_reject(ALICE, announce("src", "/src/nested", file_meta(b"now-a-file"), Some(file_node(&nested))));
+    let (path, cur) = master.expect_cas_reject(ALICE, commit_put("src", "/src/nested", nested_seq, Some(nested.clone()), file_meta(b"now-a-file")));
     assert_eq!((path, cur), (p("/src/nested"), Some(nested)));
     assert_eq!(sandbox.read_central("src/nested/kid.txt"), b"important-child");
     assert_eq!(master.meta(&p("/src/nested/kid.txt")).unwrap(), Some(kid));
@@ -1027,9 +978,10 @@ fn handle_rename_rejects_content_mismatch_instead_of_indexing_stale_bytes() {
     let mut master = two_slave_master(&sandbox, MemoryContent::new());
     master.sub_alice();
     let from_m = master.seed_file(ALICE, "src", "/src/a.txt", b"v1-bytes");
+    let from_seq = master.entry_seq("/src/a.txt");
 
     let edited_to = file_meta_at(b"v2-edited-bytes", MTIME + 1, 0o100644);
-    let (path, cur) = master.expect_cas_reject(ALICE, rename_msg("src", "/src/a.txt", "/src/b.txt", file_node(&from_m), edited_to));
+    let (path, cur) = master.expect_cas_reject(ALICE, commit_rename("src", "/src/a.txt", from_seq, "/src/b.txt", edited_to));
     assert_eq!((path, cur), (p("/src/a.txt"), Some(from_m)));
     assert_eq!(sandbox.read_central("src/a.txt"), b"v1-bytes");
     assert!(!sandbox.central_exists("src/b.txt") && master.meta(&p("/src/b.txt")).unwrap().is_none());
@@ -1053,7 +1005,7 @@ fn unreadable_central_file_on_watch_event_does_not_delete_or_fanout() {
     std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o644)).unwrap();
     res.unwrap();
     assert!(master.meta(&p("/src/secret.txt")).unwrap().is_some());
-    assert!(!master.poll(BACKUP).iter().any(|m| matches!(m, ProtocolMessage::Delete { .. })));
+    assert!(master.poll(BACKUP).is_empty());
 
     let gated = sandbox.central_root().join("src/gated");
     std::fs::set_permissions(&gated, std::fs::Permissions::from_mode(0o000)).unwrap();
@@ -1061,7 +1013,7 @@ fn unreadable_central_file_on_watch_event_does_not_delete_or_fanout() {
     std::fs::set_permissions(&gated, std::fs::Permissions::from_mode(0o755)).unwrap();
     res.unwrap();
     assert!(master.meta(&p("/src/gated/inner.txt")).unwrap().is_some());
-    assert!(!master.poll(BACKUP).iter().any(|m| matches!(m, ProtocolMessage::Delete { .. })));
+    assert!(master.poll(BACKUP).is_empty());
 }
 
 #[test]
@@ -1075,8 +1027,9 @@ fn master_refuses_delete_and_type_change_of_root() {
     std::fs::write(&saved, b"precious-conflict").unwrap();
 
     let root_m = master.meta(&p("/")).unwrap().expect("root indexed");
+    let root_seq = master.entry_seq("/");
     assert!(matches!(
-        master.handle(BACKUP, delete_msg("bak", "/", file_node(&root_m))).unwrap(),
+        master.handle(BACKUP, commit_delete("bak", "/", root_seq)).unwrap(),
         Reply::Send(ProtocolMessage::TransferResult(TransferResult {
             outcome: TransferOutcome::Failed(TransferFailure::InvalidRoot),
             ..
@@ -1085,7 +1038,7 @@ fn master_refuses_delete_and_type_change_of_root() {
     assert!(sandbox.central_root().is_dir() && std::fs::read(&saved).unwrap() == b"precious-conflict");
 
     assert!(matches!(
-        master.handle(BACKUP, announce("bak", "/", file_meta(b"not-a-dir"), Some(file_node(&root_m)))).unwrap(),
+        master.handle(BACKUP, commit_put("bak", "/", root_seq, Some(root_m), file_meta(b"not-a-dir"))).unwrap(),
         Reply::Send(ProtocolMessage::TransferResult(TransferResult {
             outcome: TransferOutcome::Failed(TransferFailure::InvalidRoot),
             ..
@@ -1104,7 +1057,7 @@ fn two_slaves_sharing_checkout_id_settle_cas_cleanly() {
 
     let (meta_a, meta_b) = (file_meta(body_a), file_meta_at(body_b, MTIME + 1, 0o100644));
     assert!(matches!(
-        master.handle(ALICE, announce("src", "/src/shared.txt", meta_a.clone(), None)).unwrap(),
+        master.handle(ALICE, commit_create("src", "/src/shared.txt", meta_a.clone())).unwrap(),
         Reply::Send(ProtocolMessage::TransferResult(TransferResult {
             path,
             outcome: TransferOutcome::Accepted(_),
@@ -1113,7 +1066,7 @@ fn two_slaves_sharing_checkout_id_settle_cas_cleanly() {
     ));
     assert_eq!(sandbox.read_central("src/shared.txt"), body_a);
     assert!(matches!(
-        master.handle(BACKUP, announce("src", "/src/shared.txt", meta_b, None)).unwrap(),
+        master.handle(BACKUP, commit_create("src", "/src/shared.txt", meta_b)).unwrap(),
         Reply::Send(ProtocolMessage::TransferResult(TransferResult {
             outcome: TransferOutcome::Rejected(current),
             ..
@@ -1253,8 +1206,9 @@ fn directory_rename_remaps_descendants_without_rehashing_disk() {
     std::fs::set_permissions(root.join("src/dir/nested/child.txt"), std::fs::Permissions::from_mode(0o000)).unwrap();
 
     let seq0 = master.master_seq().unwrap();
+    let dir_seq = master.entry_seq("/src/dir");
     // 1. Remote rename from Alice.
-    master.expect_rename_accept(ALICE, rename_msg("src", "/src/dir", "/src/moved", file_node(&dir_m), dir_m.clone()), "/src/dir", "/src/moved");
+    master.expect_rename_accept(ALICE, commit_rename("src", "/src/dir", dir_seq, "/src/moved", dir_m.clone()), "/src/dir", "/src/moved");
     for gone in ["/src/dir", "/src/dir/nested", "/src/dir/nested/child.txt"] {
         assert_eq!(master.meta(&p(gone)).unwrap(), None);
     }
@@ -1290,14 +1244,16 @@ fn handle_rename_rejects_self_descendant_and_returns_send_many_even_when_unwrita
     master.rescan().unwrap();
     let _ = master.poll(ALICE);
     let dir_m = master.meta(&p("/src/dir")).unwrap().unwrap();
+    let dir_seq = master.entry_seq("/src/dir");
     let file_m = master.meta(&p("/src/dir/a.txt")).unwrap().unwrap();
+    let file_seq = master.entry_seq("/src/dir/a.txt");
 
     for (from, to) in [("/src/dir", "/src/dir/sub"), ("/src/dir", "/src/dir"), ("/src/dir/a.txt", "/src/dir")] {
-        master.expect_error(ALICE, rename_msg("src", from, to, file_node(&dir_m), dir_m.clone()), "invalid_rename");
+        master.expect_error(ALICE, commit_rename("src", from, dir_seq, to, dir_m.clone()), "invalid_rename");
     }
 
     assert_eq!(
-        master.expect_rename_accept(ALICE, rename_msg("src", "/src/dir/a.txt", "/src/dir/b.txt", file_node(&file_m), file_m.clone()), "/src/dir/a.txt", "/src/dir/b.txt"),
+        master.expect_rename_accept(ALICE, commit_rename("src", "/src/dir/a.txt", file_seq, "/src/dir/b.txt", file_m.clone()), "/src/dir/a.txt", "/src/dir/b.txt"),
         Some(file_node(&file_m))
     );
     assert!(master.poll(ALICE).is_empty());
@@ -1462,7 +1418,7 @@ fn announce_under_regular_file_ancestor_returns_cas_reject_not_io_error() {
     master.sub_backup(&[("src", "/src")]);
 
     master.seed_file(ALICE, "src", "/src/node", b"i am a file, not a dir");
-    let (_, current) = master.expect_cas_reject(BACKUP, announce("src", "/src/node/child.txt", file_meta_at(b"cannot live under a file", MTIME + 1, 0o100644), None));
+    let (_, current) = master.expect_cas_reject(BACKUP, commit_create("src", "/src/node/child.txt", file_meta_at(b"cannot live under a file", MTIME + 1, 0o100644)));
     assert_eq!(current, None);
     assert!(master.meta(&p("/src/node/child.txt")).unwrap().is_none());
 }
@@ -1496,10 +1452,11 @@ fn master_refuses_case_colliding_commits_when_case_insensitive_checkout_covers_p
     master.seed_file(ALICE, "src", "/src/README", b"upper");
     master.seed_file(ALICE, "src", "/src/caf\u{00e9}.txt", b"coffee");
     let other_meta = master.seed_file(ALICE, "src", "/src/other.txt", b"other");
+    let other_seq = master.entry_seq("/src/other.txt");
 
-    // 1. Remote FileAnnounce creating /src/readme is refused with CaseCollision.
+    // 1. Remote Commit creating /src/readme is refused with CaseCollision.
     let reply = master
-        .handle(ALICE, announce("src", "/src/readme", file_meta(b"lower"), None))
+        .handle(ALICE, commit_create("src", "/src/readme", file_meta(b"lower")))
         .unwrap();
     assert!(matches!(
         reply,
@@ -1509,9 +1466,9 @@ fn master_refuses_case_colliding_commits_when_case_insensitive_checkout_covers_p
         })) if existing == "/src/README"
     ));
 
-    // 2. Remote FileAnnounce creating /src/CAF\u{00c9}.txt (case+NFC collision) is refused.
+    // 2. Remote Commit creating /src/CAF\u{00c9}.txt (case+NFC collision) is refused.
     let reply = master
-        .handle(ALICE, announce("src", "/src/CAF\u{00c9}.txt", file_meta(b"COFFEE"), None))
+        .handle(ALICE, commit_create("src", "/src/CAF\u{00c9}.txt", file_meta(b"COFFEE")))
         .unwrap();
     assert!(matches!(
         reply,
@@ -1525,7 +1482,7 @@ fn master_refuses_case_colliding_commits_when_case_insensitive_checkout_covers_p
     let reply = master
         .handle(
             ALICE,
-            rename_msg("src", "/src/other.txt", "/src/readme", file_node(&other_meta), other_meta.clone()),
+            commit_rename("src", "/src/other.txt", other_seq, "/src/readme", other_meta),
         )
         .unwrap();
     assert!(matches!(
@@ -1539,9 +1496,9 @@ fn master_refuses_case_colliding_commits_when_case_insensitive_checkout_covers_p
     // 4. Local commit on master for a colliding directory /src/README_DIR vs /src/readme_dir is refused.
     master.seed_file(ALICE, "src", "/src/Docs/a.txt", b"a");
     std::fs::create_dir_all(sandbox.central_root().join("src/Docs")).unwrap();
-    // Announcing a colliding subdir /src/docs/b.txt is refused because /src/Docs collides with /src/docs.
+    // Committing a colliding subdir /src/docs/b.txt is refused because /src/Docs collides with /src/docs.
     let reply = master
-        .handle(ALICE, announce("src", "/src/docs/b.txt", file_meta(b"b"), None))
+        .handle(ALICE, commit_create("src", "/src/docs/b.txt", file_meta(b"b")))
         .unwrap();
     assert!(matches!(
         reply,
@@ -1573,7 +1530,7 @@ fn master_refuses_case_colliding_commits_when_case_insensitive_checkout_covers_p
     // is NOT refused with CaseCollision (proceeds past collision check to MissingBlob).
     master.seed_file(ALICE, "other", "/other/README", b"upper-other");
     let reply = master
-        .handle(ALICE, announce("other", "/other/readme", file_meta(b"lower-other"), None))
+        .handle(ALICE, commit_create("other", "/other/readme", file_meta(b"lower-other")))
         .unwrap();
     assert!(
         matches!(

@@ -34,7 +34,7 @@ use arborsync_core::rules::roots_match_for_checkout;
 use arborsync_core::slave::{Reply as SlaveReply, RescanStat, Slave};
 use arborsync_core::storage::{CheckoutId, RedbStorage};
 use arborsync_core::test_support::{
-    ALICE, SyncSandbox, announce, delete_msg, file_meta, p, rename_msg, root_report,
+    ALICE, SyncSandbox, commit_create, commit_delete, commit_rename, file_meta, p, root_report,
     slave_acl,
 };
 use arborsync_core::watch::LocalEvent;
@@ -205,9 +205,7 @@ impl ChaosCluster {
 
     fn assert_acl_outbound_ctrl(&self, peer: [u8; 32], msg: &ProtocolMessage) {
         match msg {
-            ProtocolMessage::FileAnnounce { path, .. }
-            | ProtocolMessage::Delete { path, .. }
-            | ProtocolMessage::RootAck { path, .. } => self.assert_acl_path(peer, path, "ctrl"),
+            ProtocolMessage::RootAck { path, .. } => self.assert_acl_path(peer, path, "ctrl"),
             ProtocolMessage::TransferResult(res) => {
                 if !matches!(
                     res.outcome,
@@ -219,10 +217,6 @@ impl ChaosCluster {
                 ) {
                     self.assert_acl_path(peer, &res.path, "transfer_result");
                 }
-            }
-            ProtocolMessage::Rename { from, to, .. } => {
-                self.assert_acl_path(peer, from, "rename.from");
-                self.assert_acl_path(peer, to, "rename.to");
             }
             ProtocolMessage::SubscribeAck { checkouts, .. } => {
                 for ck in checkouts { self.assert_acl_path(peer, &ck.central, "sub_ack"); }
@@ -354,9 +348,6 @@ impl ChaosCluster {
     fn handle_master_reply(&mut self, peer: [u8; 32], reply: MasterReply) {
         match reply {
             MasterReply::Send(msg) => self.push_from_master(peer, Frame::CtrlToSlave(msg)),
-            MasterReply::SendMany(msgs) => {
-                for msg in msgs { self.push_from_master(peer, Frame::CtrlToSlave(msg)); }
-            }
             MasterReply::Quiet => {}
             MasterReply::Hangup { .. } => self.disconnect_slave(peer),
             MasterReply::Bulk(x) => self.push_from_master(peer, Frame::BulkToSlave(x.header, x.body)),
@@ -434,13 +425,10 @@ impl ChaosCluster {
                 self.log(format!("S({:02x})<-M: {tag}", peer[0]));
                 let mutates = matches!(
                     msg,
-                    ProtocolMessage::FileAnnounce { .. }
-                        | ProtocolMessage::Delete { .. }
-                        | ProtocolMessage::Rename { .. }
-                        | ProtocolMessage::TransferResult(TransferResult {
-                            outcome: TransferOutcome::Rejected(_),
-                            ..
-                        })
+                    ProtocolMessage::TransferResult(TransferResult {
+                        outcome: TransferOutcome::Rejected(_),
+                        ..
+                    })
                         | ProtocolMessage::ChangesResponse { .. }
                         | ProtocolMessage::RootAck { .. }
                 );
@@ -922,9 +910,9 @@ fn acl_confinement_blocks_every_unauthorized_operation() {
     let meta_before = c.master_store().range_meta(&CheckoutId::master(), &CanonicalPath::root()).unwrap();
     let bogus = b"pwned";
     let forged = [
-        announce("src", "/secret/key.txt", file_meta(bogus), None),
-        delete_msg("src", "/secret/key.txt", file_node(&secret_meta)),
-        rename_msg("src", "/secret/key.txt", "/src/stolen.txt", file_node(&secret_meta), secret_meta),
+        commit_create("src", "/secret/key.txt", file_meta(bogus)),
+        commit_delete("src", "/secret/key.txt", Some(1)),
+        commit_rename("src", "/secret/key.txt", Some(1), "/src/stolen.txt", secret_meta),
         root_report("src", "/secret", empty_dir_node().into(), 0),
     ];
     let is_outside_central = |reply: &MasterReply| {
@@ -1063,10 +1051,10 @@ fn online_delete_and_master_trash_crash_restart_prevent_resurrection() {
     c.quiesce_and_assert_converged(20);
     fs::remove_file(alice_src.join("crash_file")).unwrap();
     fs::remove_file(bob_src.join("crash_file")).unwrap();
-    let file_m = c.master().meta(&p("/src/crash_file")).unwrap().unwrap();
+    let file_seq = c.master_store().entry_seq(&p("/src/crash_file")).unwrap();
     let MasterStep::ReclaimTrash { trash, .. } = c
         .master_mut()
-        .step_session(None, ALICE, delete_msg("src", "/src/crash_file", file_node(&file_m)))
+        .step_session(None, ALICE, commit_delete("src", "/src/crash_file", file_seq))
         .unwrap()
     else {
         panic!("expected MasterStep::ReclaimTrash for regular file delete");
@@ -1084,13 +1072,13 @@ fn online_delete_and_master_trash_crash_restart_prevent_resurrection() {
     c.quiesce_and_assert_converged(20);
     fs::remove_dir(alice_src.join("empty_dir")).unwrap();
     fs::remove_dir(bob_src.join("empty_dir")).unwrap();
-    let dir_m = c.master().meta(&p("/src/empty_dir")).unwrap().unwrap();
+    let dir_seq = c.master_store().entry_seq(&p("/src/empty_dir")).unwrap();
     let MasterStep::Reply(MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
         outcome: TransferOutcome::Accepted(None),
         ..
     }))) = c
         .master_mut()
-        .step_session(None, ALICE, delete_msg("src", "/src/empty_dir", file_node(&dir_m)))
+        .step_session(None, ALICE, commit_delete("src", "/src/empty_dir", dir_seq))
         .unwrap()
     else {
         panic!("expected direct MasterStep::Reply Accepted(None) for empty dir rmdir");

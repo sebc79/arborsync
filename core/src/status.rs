@@ -448,6 +448,7 @@ fn note_kind(flow: &mut Flow, msg: &ProtocolMessage) {
         ProtocolMessage::GetChanges { .. } | ProtocolMessage::ChangesResponse { .. } => {
             flow.changes += 1
         }
+        ProtocolMessage::Commit { .. } => {}
         _ => {}
     }
 }

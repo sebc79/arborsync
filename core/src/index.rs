@@ -92,6 +92,7 @@ pub fn rename_subtree(
     from: &CanonicalPath,
     to: &CanonicalPath,
     to_new: &FileMetadata,
+    ancestors: &[(CanonicalPath, FileMetadata)],
     last_synced: LastSynced,
 ) -> Result<(), RedbStoreError> {
     store.write_batch(|batch| {
@@ -119,7 +120,15 @@ pub fn rename_subtree(
             (Vec::new(), Vec::new())
         };
 
-        let mut changes: Vec<LeafChange<'_>> = Vec::with_capacity(descendant_meta.len() + 3);
+        let mut changes: Vec<LeafChange<'_>> =
+            Vec::with_capacity(ancestors.len() + descendant_meta.len() + 3);
+        for (dir, found) in ancestors {
+            changes.push(LeafChange {
+                path: dir,
+                meta: Some(found),
+                last_synced,
+            });
+        }
         changes.push(LeafChange {
             path: from,
             meta: None,

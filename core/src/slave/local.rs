@@ -247,12 +247,12 @@ impl Slave {
         if is_reserved(&central, &path) {
             return Ok(None);
         }
-        let last_synced = self.last_synced(checkout_id, &path)?;
-        let last_synced_meta = self.last_synced_meta(checkout_id, &path)?;
-        let base_seq = self.last_synced_base_seq(checkout_id, &path)?;
-        if last_synced == Some(file_node(&found)) {
+        let last_synced = self.last_synced_row(checkout_id, &path)?;
+        if last_synced.as_ref().is_some_and(|r| r.node == file_node(&found)) {
             return Ok(None);
         }
+        let base_seq = last_synced.as_ref().and_then(|r| r.base_seq);
+        let base = last_synced.and_then(|r| r.meta);
         let dirty = self.meta(checkout_id, &path)?.as_ref() != Some(&found);
         let ck = self.checkout(checkout_id)?.id.clone();
         Ok(Some(StagedAnnounce {
@@ -261,8 +261,7 @@ impl Slave {
             path,
             found,
             stat: None,
-            last_synced,
-            last_synced_meta,
+            base,
             base_seq,
             dirty,
         }))
@@ -313,9 +312,9 @@ impl Slave {
             let transfer_id = self.alloc_transfer_id();
             if let Some(ck) = self.checkouts.get_mut(&row.checkout_id) {
                 ck.cycle
-                    .record_announce(transfer_id, row.path.clone(), row.found.is_dir());
+                    .record_announce(transfer_id, row.path.clone(), row.found.clone());
             }
-            let same_synced_content = row.last_synced_meta.as_ref().is_some_and(|base| {
+            let same_synced_content = row.base.as_ref().is_some_and(|base| {
                 base.kind() == row.found.kind() && base.content() == row.found.content()
             });
             let needs_blob = !row.found.is_dir() && row.found.size() > 0 && !same_synced_content;
@@ -323,18 +322,16 @@ impl Slave {
             let path = row.path;
             let found = row.found;
             let content_hash = found.content_hash();
-            let announce = ProtocolMessage::FileAnnounce {
+            let commit = ProtocolMessage::commit_put(
                 transfer_id,
-                checkout_id: checkout_id.clone(),
-                path: path.clone(),
-                new: found,
-                basis: row.last_synced,
-                basis_meta: row.last_synced_meta,
-                base_seq: row.base_seq,
-                authoritative: false,
-            };
+                checkout_id.clone(),
+                path.clone(),
+                row.base_seq,
+                row.base,
+                found,
+            );
             if !needs_blob {
-                out.push(announce);
+                out.push(commit);
                 continue;
             }
             if let Some(queue) = self.pending_uploads.get_mut(&content_hash) {
@@ -342,7 +339,7 @@ impl Slave {
                     checkout_id,
                     path,
                     transfer_id,
-                    announce,
+                    commit,
                 });
                 continue;
             }
@@ -362,7 +359,7 @@ impl Slave {
                             checkout_id,
                             path,
                             transfer_id,
-                            announce,
+                            commit,
                         }],
                     );
                     out.push(ProtocolMessage::BlobOffer {
@@ -415,24 +412,26 @@ impl Slave {
             vec![(path.clone(), previous)]
         };
         let mut msgs = Vec::with_capacity(entries.len());
-        for (entry_path, entry_meta) in entries {
-            let basis = self
-                .last_synced(checkout_id, &entry_path)?
-                .unwrap_or_else(|| file_node(&entry_meta));
-            let base_seq = self.last_synced_base_seq(checkout_id, &entry_path)?;
+        for (entry_path, _) in entries {
+            let row = self.last_synced_row(checkout_id, &entry_path)?;
+            let base_seq = row.as_ref().and_then(|r| r.base_seq);
+            let base = row.and_then(|r| r.meta);
             let transfer_id = self.alloc_transfer_id();
             if let Some(ck) = self.checkouts.get_mut(checkout_id) {
-                ck.cycle
-                    .record_delete(transfer_id, path.clone(), entry_path.clone());
+                ck.cycle.record_delete(
+                    transfer_id,
+                    path.clone(),
+                    entry_path.clone(),
+                    base_seq.is_some(),
+                );
             }
-            msgs.push(ProtocolMessage::Delete {
+            msgs.push(ProtocolMessage::commit_delete(
                 transfer_id,
-                checkout_id: checkout_id.into(),
-                path: entry_path,
-                basis,
+                checkout_id,
+                entry_path,
                 base_seq,
-                authoritative: false,
-            });
+                base,
+            ));
         }
         self.write_index(&ck, path, None, index::LastSynced::Keep)?;
         Ok(msgs)

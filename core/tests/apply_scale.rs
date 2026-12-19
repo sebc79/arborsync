@@ -60,16 +60,7 @@ fn apply_one(master: &mut Master, path: CanonicalPath, body: &[u8]) {
     match master
         .handle(
             ALICE,
-            ProtocolMessage::FileAnnounce {
-                transfer_id: TransferId::NONE,
-                checkout_id: "src".into(),
-                path,
-                new: new.clone(),
-                basis: None,
-                basis_meta: None,
-                base_seq: None,
-                authoritative: false,
-            },
+            ProtocolMessage::commit_put(TransferId::NONE, "src", path, None, None, new.clone()),
         )
         .unwrap()
     {

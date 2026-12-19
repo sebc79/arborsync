@@ -23,7 +23,7 @@ fn remote_create_preserves_a_racing_central_create() {
     fs::create_dir_all(f.parent().unwrap()).unwrap();
     fs::write(&f, b"local").unwrap();
     let r = m
-        .handle(ALICE, announce("src", P, file_meta(b"incoming"), None))
+        .handle(ALICE, commit_create("src", P, file_meta(b"incoming")))
         .unwrap();
     assert!(matches!(
         r,
@@ -40,13 +40,14 @@ fn remote_create_preserves_a_racing_central_create() {
 fn delete_preserves_local_edit_with_same_size_and_mtime() {
     let s = SyncSandbox::new();
     let mut a = alice_slave(&s, MemoryContent::new());
-    let old = a.seed_remote_file("src", P, b"abc");
+    let _old = a.seed_remote_file("src", P, b"abc");
     let root = a.local("src");
     let f = root.join("x");
     let t = filetime::FileTime::from_last_modification_time(&fs::metadata(&f).unwrap());
     fs::write(&f, b"xyz").unwrap();
     filetime::set_file_mtime(&f, t).unwrap();
-    a.send(delete_msg("src", P, file_node(&old)));
+    let seq = a.alloc_seq();
+    a.send(changes_deleted("src", P, seq));
     assert!(!f.exists());
     let sidecar = conflict_sidecar_path(&root, &p(P), &hash_bytes(b"xyz"));
     assert!(sidecar.exists());
@@ -58,10 +59,11 @@ fn directory_delete_preserves_unindexed_child() {
     let s = SyncSandbox::new();
     let mut m = two_slave_master(&s, MemoryContent::new());
     m.sub_alice();
-    let d = m.seed_dir(ALICE, "src", P);
+    let _d = m.seed_dir(ALICE, "src", P);
+    let d_seq = m.entry_seq(P);
     let f = s.central_root().join("src/x/child");
     fs::write(&f, b"local").unwrap();
-    let r = m.handle(ALICE, delete_msg("src", P, file_node(&d))).unwrap();
+    let r = m.handle(ALICE, commit_delete("src", P, d_seq)).unwrap();
     assert!(matches!(
         r,
         arborsync_core::master::Reply::Send(ProtocolMessage::TransferResult(TransferResult {
@@ -77,12 +79,12 @@ fn directory_delete_preserves_unindexed_child() {
 fn missing_blob_does_not_cancel_another_checkout() {
     let s = SyncSandbox::new();
     let mut a = backup_slave(&s, MemoryContent::new());
-    let req_src = a.send(announce("src", P, file_meta(b"old"), None));
+    let req_src = a.send(changes_present("src", P, 1, file_meta(b"old")));
     let hash_src = match &req_src[..] {
         [ProtocolMessage::NeedBlob { content_hash }] => *content_hash,
         other => panic!("expected NeedBlob for src, got {other:?}"),
     };
-    let req_bak = a.send(announce("bak", P, file_meta(b"new"), None));
+    let req_bak = a.send(changes_present("bak", P, 1, file_meta(b"new")));
     let hash_bak = match &req_bak[..] {
         [ProtocolMessage::NeedBlob { content_hash }] => *content_hash,
         other => panic!("expected NeedBlob for bak, got {other:?}"),
@@ -117,8 +119,8 @@ fn keep_live_unblocks_next_local_edit() {
     let first = a.note_local("src", LocalEvent::Changed(p(P))).unwrap();
     let first = a.settle_offers(first);
     let id = match &first[..] {
-        [ProtocolMessage::FileAnnounce { transfer_id, .. }] => *transfer_id,
-        other => panic!("expected FileAnnounce, got {other:?}"),
+        [ProtocolMessage::Commit { transfer_id, .. }] => *transfer_id,
+        other => panic!("expected Commit, got {other:?}"),
     };
 
     a.send(ProtocolMessage::TransferResult(TransferResult {
@@ -132,11 +134,13 @@ fn keep_live_unblocks_next_local_edit() {
     fs::write(&f, b"new").unwrap();
     let next = a.note_local("src", LocalEvent::Changed(p(P))).unwrap();
     let next = a.settle_offers(next);
-    assert_eq!(next.len(), 1, "expected 1 FileAnnounce, got {next:?}");
+    assert_eq!(next.len(), 1, "expected 1 Commit, got {next:?}");
     assert!(matches!(
         &next[0],
-        ProtocolMessage::FileAnnounce { path, new, .. }
-            if path == &p(P) && new.content_hash() == hash_bytes(b"new")
+        ProtocolMessage::Commit { ops, .. }
+            if ops.len() == 1
+                && ops[0].path == p(P)
+                && ops[0].new.as_ref().is_some_and(|n| n.content_hash() == hash_bytes(b"new"))
     ));
 }
 
@@ -162,7 +166,7 @@ fn slave_delayed_stale_hash_is_dropped_after_remote_update_aba_and_delete() {
     let local = a.local("src");
 
     // 1. Remote update `v2` arrives before delayed local `v1` hash completes.
-    let v0 = a.seed_remote_file("src", P, b"v0-initial");
+    let _v0 = a.seed_remote_file("src", P, b"v0-initial");
     fs::write(local.join("x"), b"v1-local-edit-longer").unwrap();
     let plan = a.plan_local("src", LocalEvent::Changed(p(P))).unwrap();
     assert_eq!(plan.hash.len(), 1);
@@ -173,7 +177,8 @@ fn slave_delayed_stale_hash_is_dropped_after_remote_update_aba_and_delete() {
 
     let v2 = file_meta_at(b"v2-remote-winner", MTIME + 10_000_000_000, 0o100644);
     a.offer(b"v2-remote-winner");
-    a.send(announce("src", P, v2.clone(), Some(file_node(&v0))));
+    let seq = a.alloc_seq();
+    a.send(changes_present("src", P, seq, v2.clone()));
     assert_eq!(a.meta("src", &p(P)).unwrap(), Some(v2.clone()));
 
     // Delivering the stale completion must be a no-op and must not leak the hashing lock.
@@ -188,8 +193,10 @@ fn slave_delayed_stale_hash_is_dropped_after_remote_update_aba_and_delete() {
     let next = a.settle_offers(next);
     assert!(matches!(
         &next[..],
-        [ProtocolMessage::FileAnnounce { path, new, .. }]
-            if path == &p(P) && new.content_hash() == hash_bytes(b"v3-followup")
+        [ProtocolMessage::Commit { ops, .. }]
+            if ops.len() == 1
+                && ops[0].path == p(P)
+                && ops[0].new.as_ref().is_some_and(|n| n.content_hash() == hash_bytes(b"v3-followup"))
     ));
 
     // 2. ABA case: v0 -> local v1 hashed -> remote v2 -> remote v0 back -> stale HashDone(v1).
@@ -207,9 +214,11 @@ fn slave_delayed_stale_hash_is_dropped_after_remote_update_aba_and_delete() {
 
     let aba_v2 = file_meta_at(b"aba-remote-v2", MTIME + 20_000_000_000, 0o100644);
     a.offer(b"aba-remote-v2");
-    a.send(announce("src", aba, aba_v2.clone(), Some(file_node(&aba_v0))));
+    let s2 = a.alloc_seq();
+    a.send(changes_present("src", aba, s2, aba_v2));
     a.offer(b"aba-v0");
-    a.send(announce("src", aba, aba_v0.clone(), Some(file_node(&aba_v2))));
+    let s3 = a.alloc_seq();
+    a.send(changes_present("src", aba, s3, aba_v0.clone()));
     assert_eq!(a.meta("src", &p(aba)).unwrap(), Some(aba_v0.clone()));
 
     let aba_out = a.commit_hashed_batch([aba_stale]).unwrap();
@@ -218,7 +227,7 @@ fn slave_delayed_stale_hash_is_dropped_after_remote_update_aba_and_delete() {
     assert_eq!(fs::read(local.join("aba")).unwrap(), b"aba-v0");
 
     // 3. Remote parent directory Delete invalidates in-flight descendant hash.
-    let dir = a.seed_remote_dir("src", "/src/dir");
+    let _dir = a.seed_remote_dir("src", "/src/dir");
     a.seed_remote_file("src", "/src/dir/child", b"child-v0");
     fs::write(local.join("dir/child"), b"child-v1-edited").unwrap();
     let child_need = a
@@ -230,7 +239,8 @@ fn slave_delayed_stale_hash_is_dropped_after_remote_update_aba_and_delete() {
         .unwrap();
     let child_stale = child_need.run();
 
-    a.send(delete_msg("src", "/src/dir", file_node(&dir)));
+    let s_del = a.alloc_seq();
+    a.send(changes_deleted("src", "/src/dir", s_del));
     let del_out = a.commit_hashed_batch([child_stale]).unwrap();
     assert!(del_out.is_empty(), "descendant stale hash must be ignored: {del_out:?}");
     assert_eq!(a.meta("src", &p("/src/dir/child")).unwrap(), None);
@@ -257,7 +267,7 @@ fn master_delayed_stale_hash_is_dropped_after_remote_update_and_aba() {
     fs::remove_file(root.join("src/x")).unwrap();
     let v2 = file_meta_at(b"remote-v2", MTIME + 10_000_000_000, 0o100644);
     m.offer(b"remote-v2");
-    m.expect_cas_accept(ALICE, announce("src", P, v2.clone(), None));
+    m.expect_cas_accept(ALICE, commit_create("src", P, v2.clone()));
     let _ = m.poll(BACKUP);
 
     let follow = m.commit_hashed_batch([stale_done]).unwrap();
@@ -281,8 +291,9 @@ fn master_delayed_stale_hash_is_dropped_after_remote_update_and_aba() {
     fs::remove_file(root.join("src/aba")).unwrap();
     let aba_v2 = file_meta_at(b"aba-remote-v2", MTIME + 20_000_000_000, 0o100644);
     m.offer(b"aba-remote-v2");
-    m.expect_cas_accept(ALICE, announce("src", aba, aba_v2.clone(), None));
-    m.expect_cas_accept(ALICE, delete_msg("src", aba, file_node(&aba_v2)));
+    m.expect_cas_accept(ALICE, commit_create("src", aba, aba_v2));
+    let aba_seq = m.entry_seq(aba);
+    m.expect_cas_accept(ALICE, commit_delete("src", aba, aba_seq));
     let _ = m.poll(BACKUP);
     assert_eq!(m.meta(&p(aba)).unwrap(), None);
 
@@ -293,6 +304,7 @@ fn master_delayed_stale_hash_is_dropped_after_remote_update_and_aba() {
 
     // 3. Remote parent directory Rename invalidates in-flight descendant hash on master via prefix.
     let dir = m.seed_dir(ALICE, "src", "/src/dir");
+    let dir_seq = m.entry_seq("/src/dir");
     m.seed_file(ALICE, "src", "/src/dir/child", b"child-v0");
     let _ = m.poll(BACKUP);
     s.tree(&root).file("src/dir/child", b"child-v1-edited");
@@ -315,7 +327,7 @@ fn master_delayed_stale_hash_is_dropped_after_remote_update_and_aba() {
     );
     m.expect_cas_accept(
         ALICE,
-        rename_msg("src", "/src/dir", "/src/dir2", file_node(&dir_live), dir_live),
+        commit_rename("src", "/src/dir", dir_seq, "/src/dir2", dir_live),
     );
     let _ = m.poll(BACKUP);
 
@@ -340,28 +352,33 @@ fn directory_metadata_echo_is_silent_and_immediate_chmod_announces() {
     let host = a.local("src").join("d");
     fs::set_permissions(&host, fs::Permissions::from_mode(0o700)).unwrap();
     let (id1, node1) = match &a.note_local("src", LocalEvent::Metadata(p(dir_path))).unwrap()[..] {
-        [ProtocolMessage::FileAnnounce { transfer_id, path, new, basis, .. }] => {
-            assert_eq!(path, &p(dir_path));
+        [ProtocolMessage::Commit { transfer_id, ops, .. }] if ops.len() == 1 => {
+            let op = &ops[0];
+            let new = op.new.as_ref().expect("put op");
+            assert_eq!(op.path, p(dir_path));
             assert!(new.is_dir());
             assert_eq!(new.mode() & 0o7777, 0o700);
-            assert_eq!(*basis, Some(file_node(&dir)));
+            assert_eq!(op.base.as_ref(), Some(&dir));
             (*transfer_id, file_node(new))
         }
-        other => panic!("expected dir FileAnnounce on slave Metadata, got {other:?}"),
+        other => panic!("expected dir Commit on slave Metadata, got {other:?}"),
     };
-    a.send(cas_accept(id1, "src", dir_path, Some(node1)));
+    let s1 = a.alloc_seq();
+    a.send(cas_accept_seq(id1, "src", dir_path, Some(node1), s1));
     assert!(a.note_local("src", LocalEvent::Metadata(p(dir_path))).unwrap().is_empty());
     assert!(a.note_local("src", LocalEvent::Changed(p(dir_path))).unwrap().is_empty());
 
     fs::set_permissions(&host, fs::Permissions::from_mode(0o750)).unwrap();
     match &a.note_local("src", LocalEvent::Changed(p(dir_path))).unwrap()[..] {
-        [ProtocolMessage::FileAnnounce { path, new, basis, .. }] => {
-            assert_eq!(path, &p(dir_path));
+        [ProtocolMessage::Commit { ops, .. }] if ops.len() == 1 => {
+            let op = &ops[0];
+            let new = op.new.as_ref().expect("put op");
+            assert_eq!(op.path, p(dir_path));
             assert!(new.is_dir());
             assert_eq!(new.mode() & 0o7777, 0o750);
-            assert_eq!(*basis, Some(node1));
+            assert_eq!(op.base_seq, Some(s1));
         }
-        other => panic!("expected dir FileAnnounce on slave Changed, got {other:?}"),
+        other => panic!("expected dir Commit on slave Changed, got {other:?}"),
     }
 
     // Master: unmodified dir echo is silent; immediate chmod fans out via Metadata and Changed.
@@ -499,20 +516,21 @@ fn large_independent_batch_end_to_end_schedules_and_settles_linearly() {
 
     let settle_start = Instant::now();
     for msg in plan.send.into_iter().chain(file_msgs.into_iter()) {
-        let ProtocolMessage::FileAnnounce {
+        let ProtocolMessage::Commit {
             transfer_id,
-            path,
-            new,
+            ops,
             ..
         } = msg
         else {
-            panic!("expected FileAnnounce, got {msg:?}");
+            panic!("expected Commit, got {msg:?}");
         };
+        let op = &ops[0];
+        let new = op.new.as_ref().expect("put op");
         let follow = a.send(cas_accept(
             transfer_id,
             "src",
-            path.as_str(),
-            Some(file_node(&new)),
+            op.path.as_str(),
+            Some(file_node(new)),
         ));
         assert!(follow.is_empty(), "unexpected follow-up on settle: {follow:?}");
     }
@@ -535,9 +553,10 @@ fn large_independent_batch_end_to_end_schedules_and_settles_linearly() {
     let next = a.settle_offers(next);
     assert!(matches!(
         &next[..],
-        [ProtocolMessage::FileAnnounce { path, new, .. }]
-            if path == &p("/src/pkg_00/file_000.txt")
-                && new.content_hash() == hash_bytes(b"updated-after-batch")
+        [ProtocolMessage::Commit { ops, .. }]
+            if ops.len() == 1
+                && ops[0].path == p("/src/pkg_00/file_000.txt")
+                && ops[0].new.as_ref().is_some_and(|n| n.content_hash() == hash_bytes(b"updated-after-batch"))
     ));
 }
 
@@ -550,7 +569,7 @@ fn inbound_pending_and_pending_pull_block_local_dirty_until_settled() {
     // 1. Inbound pending bulk transfer blocks local dirty on the same path while
     //    allowing unrelated sibling files in the same batch to dispatch immediately.
     let incoming_meta = file_meta(b"master-v1");
-    let need_req = a.send(announce("src", "/src/locked.txt", incoming_meta, None));
+    let need_req = a.send(changes_present("src", "/src/locked.txt", 1, incoming_meta));
     let pending_hash = match &need_req[..] {
         [ProtocolMessage::NeedBlob { content_hash }] => *content_hash,
         other => panic!("expected NeedBlob, got {other:?}"),
@@ -821,16 +840,14 @@ fn check_mode(mode: u32) {
         .handle(
             ALICE,
             decode_control(
-                &encode_control(&ProtocolMessage::FileAnnounce {
-                    transfer_id: TransferId(11),
-                    checkout_id: "src".into(),
-                    path: p(P),
-                    new: file_meta_at(body, MTIME, mode),
-                    basis: None,
-                    basis_meta: None,
-                    base_seq: None,
-                    authoritative: false,
-                })
+                &encode_control(&ProtocolMessage::commit_put(
+                    TransferId(11),
+                    "src",
+                    p(P),
+                    None,
+                    None,
+                    file_meta_at(body, MTIME, mode),
+                ))
                 .unwrap(),
             )
             .unwrap()
@@ -878,16 +895,14 @@ fn raw_non_canonical_wire_announcements_normalize_all_entry_kinds_across_rescan(
         raw: &RawWireFileMetadata,
     ) -> Vec<u8> {
         let cfg = bincode::config::standard();
-        let mut frame = encode_control(&ProtocolMessage::FileAnnounce {
-            transfer_id: TransferId(transfer_id),
-            checkout_id: "src".into(),
-            path: p(path),
-            new: canonical.clone(),
-            basis: None,
-            basis_meta: None,
-            base_seq: None,
-            authoritative: false,
-        })
+        let mut frame = encode_control(&ProtocolMessage::commit_put(
+            TransferId(transfer_id),
+            "src",
+            p(path),
+            None,
+            None,
+            canonical.clone(),
+        ))
         .unwrap();
         let canonical_bytes = bincode::serde::encode_to_vec(canonical, cfg).unwrap();
         let raw_bytes = bincode::serde::encode_to_vec(raw, cfg).unwrap();

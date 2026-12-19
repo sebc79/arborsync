@@ -15,7 +15,7 @@ use arborsync_core::protocol::{
 use arborsync_core::slave::{Reply as SlaveReply, Slave};
 use arborsync_core::test_support::{
     self, ALICE, MASTER_PIN, MemoryContent, SyncSandbox, TestMaster, TestPair, TestSlave,
-    announce, bulk_chunks_for_bytes, file_meta, mem_store, p, slave_acl,
+    bulk_chunks_for_bytes, changes_present, commit_create, file_meta, mem_store, p, slave_acl,
 };
 use arborsync_core::transfer::{BulkSource, FulfillJob, PreparedFulfill};
 use arborsync_core::watch::LocalEvent;
@@ -125,14 +125,14 @@ fn fastcdc_delta_transfer_sends_only_changed_chunks_for_multi_mb_file() {
         MasterReply::Send(msg @ ProtocolMessage::BlobReady { .. }) => msg,
         other => panic!("expected BlobReady, got {other:?}"),
     };
-    // Slave now sends the tiny FileAnnounce commit; master commits atomically!
+    // Slave now sends the tiny Commit; master commits atomically!
     let commits = match pair.slave.handle(ready).unwrap() {
         SlaveReply::Send(msgs) => msgs,
-        other => panic!("expected FileAnnounce commit, got {other:?}"),
+        other => panic!("expected Commit, got {other:?}"),
     };
     assert!(commits
         .iter()
-        .any(|m| matches!(m, ProtocolMessage::FileAnnounce { .. })));
+        .any(|m| matches!(m, ProtocolMessage::Commit { .. })));
     pair.drive_ok(commits, "commit v2");
     assert_eq!(pair.read_central("src/big.bin"), v2);
     assert_eq!(tmp_du(&pair.sandbox.central_root()), (0, 0));
@@ -282,7 +282,7 @@ fn zero_transfer_dedup_across_two_checkouts_on_slave() {
     // immediately with ZERO `NeedBlob` messages!
     let meta = file_meta(&payload);
     let reply = slave
-        .handle(announce("ck_b", "/b/moved.bin", meta, None))
+        .handle(changes_present("ck_b", "/b/moved.bin", 1, meta))
         .unwrap();
     match reply {
         SlaveReply::Send(msgs) => {
@@ -316,8 +316,8 @@ fn interrupted_transfer_unlinks_part_and_recovers_via_basis_on_reconnect() {
     let manifest = FastCdc::default().chunk_bytes(&v2);
     assert!(manifest.chunks.len() >= 4, "need >= 4 chunks");
 
-    // 1. Master announces `/src/resume.bin` (v2); slave sends NeedBlob.
-    let out = slave.send(announce("src", "/src/resume.bin", file_meta(&v2), None));
+    // 1. Master delivers `/src/resume.bin` (v2) via ChangesResponse; slave sends NeedBlob.
+    let out = slave.send(changes_present("src", "/src/resume.bin", 1, file_meta(&v2)));
     assert!(matches!(
         &out[..],
         [ProtocolMessage::NeedBlob { content_hash }] if *content_hash == manifest.content_hash
@@ -347,8 +347,8 @@ fn interrupted_transfer_unlinks_part_and_recovers_via_basis_on_reconnect() {
     );
     assert_eq!(fs::read(local.join("resume.bin")).unwrap(), v1);
 
-    // 4. Reconnect and re-announce `/src/resume.bin` -> recovers cleanly via basis + missing chunks!
-    let out2 = slave.send(announce("src", "/src/resume.bin", file_meta(&v2), None));
+    // 4. Reconnect and re-deliver `/src/resume.bin` -> recovers cleanly via basis + missing chunks!
+    let out2 = slave.send(changes_present("src", "/src/resume.bin", 1, file_meta(&v2)));
     assert!(matches!(&out2[..], [ProtocolMessage::NeedBlob { .. }]));
     let need2 = slave.send(ProtocolMessage::BlobManifest {
         content_hash: manifest.content_hash,
@@ -418,10 +418,10 @@ fn upload_then_commit_master_rejects_unbacked_announce_and_commits_atomically_on
     let body = b"atomic-upload-then-commit-payload";
     let meta = file_meta(body);
 
-    // 1. Sending FileAnnounce WITHOUT uploading the blob first fails cleanly with MissingBlob
+    // 1. Sending Commit WITHOUT uploading the blob first fails cleanly with MissingBlob
     //    and leaves zero half-done state on master.
     match master
-        .handle(ALICE, announce("src", "/src/atomic.txt", meta.clone(), None))
+        .handle(ALICE, commit_create("src", "/src/atomic.txt", meta.clone()))
         .unwrap()
     {
         MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
@@ -458,8 +458,8 @@ fn upload_then_commit_master_rejects_unbacked_announce_and_commits_atomically_on
     // Blob is staged, NOT committed to live tree yet!
     assert!(!sandbox.central_root().join("src/atomic.txt").exists());
 
-    // 3. Now send tiny FileAnnounce commit -> accepted atomically in one step!
-    master.expect_cas_accept(ALICE, announce("src", "/src/atomic.txt", meta, None));
+    // 3. Now send tiny Commit -> accepted atomically in one step!
+    master.expect_cas_accept(ALICE, commit_create("src", "/src/atomic.txt", meta));
     assert_eq!(
         fs::read(sandbox.central_root().join("src/atomic.txt")).unwrap(),
         body
@@ -486,10 +486,10 @@ fn upload_then_commit_master_rejects_unbacked_announce_and_commits_atomically_on
         MasterReply::Send(ProtocolMessage::BlobReady { .. })
     ));
     assert_eq!(tmp_du(&sandbox.central_root()).1, 1);
-    // Reject via stale basis (None while /src/atomic.txt already exists).
+    // Reject via stale base_seq (None while /src/atomic.txt already exists).
     assert!(matches!(
         master
-            .handle(ALICE, announce("src", "/src/atomic.txt", file_meta(conflict_body), None))
+            .handle(ALICE, commit_create("src", "/src/atomic.txt", file_meta(conflict_body)))
             .unwrap(),
         MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
             outcome: TransferOutcome::Rejected(_),
@@ -499,7 +499,7 @@ fn upload_then_commit_master_rejects_unbacked_announce_and_commits_atomically_on
     assert_eq!(
         tmp_du(&sandbox.central_root()),
         (0, 0),
-        "rejected FileAnnounce must unlink staged .part immediately"
+        "rejected Commit must unlink staged .part immediately"
     );
 
     // Disconnecting with an unconsumed staged `.part` unlinks it immediately.

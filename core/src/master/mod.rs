@@ -19,7 +19,7 @@ use tokio::sync::Notify;
 use crate::apply;
 use crate::cdc::{PartBuilder, StagedPart};
 use crate::config::{LoadedMaster, MasterReload, ReloadError};
-use crate::hash::{ContentHash, FileNode};
+use crate::hash::ContentHash;
 use crate::hashing::HashKey;
 use crate::index;
 use crate::merkle::file_node;
@@ -28,7 +28,7 @@ use crate::path::{
     CanonicalPath, PathError, canonical_to_host, confine_host, fold_case_nfc, join_central,
     strip_central,
 };
-use crate::protocol::{ProtocolMessage, TransferFailure, TransferId};
+use crate::protocol::{CommitOp, ProtocolMessage, TransferFailure, TransferId};
 use crate::status::{MasterStatus, PeerLive, Queues, StatusLedger};
 use crate::storage::{
     CheckoutId, RedbStorage, RedbStoreError, TOMBSTONE_MAX_AGE_SECS, now_wall_secs,
@@ -46,7 +46,6 @@ pub use roster::{CheckoutName, Origin, SlaveId};
 #[derive(Debug)]
 pub enum Reply {
     Send(ProtocolMessage),
-    SendMany(Vec<ProtocolMessage>),
     /// Inbound control that needs no response (for example a peer `Error`).
     Quiet,
     Hangup {
@@ -114,17 +113,7 @@ impl MasterError {
     }
 }
 
-pub use crate::rules::{CasDecision, CasMergeDecision, decide_cas, merge_cas};
-
-#[derive(Clone, Debug)]
-pub(super) enum WriteAuthority {
-    SteadyCas {
-        basis: Option<FileNode>,
-        basis_meta: Option<FileMetadata>,
-        base_seq: Option<u64>,
-    },
-    Authoritative,
-}
+pub use crate::rules::{CasMergeDecision, merge_cas};
 
 pub struct Master {
     cfg: LoadedMaster,
@@ -293,72 +282,11 @@ impl Master {
                     self.on_subscribe(session_id, peer, slave_id, checkouts)?,
                 ))
             }
-            ProtocolMessage::FileAnnounce {
+            ProtocolMessage::Commit {
                 transfer_id,
                 checkout_id,
-                path,
-                new,
-                basis,
-                basis_meta,
-                base_seq,
-                authoritative,
-            } => self.on_announce(
-                peer,
-                transfer_id,
-                checkout_id,
-                path,
-                new,
-                if authoritative {
-                    WriteAuthority::Authoritative
-                } else {
-                    WriteAuthority::SteadyCas {
-                        basis,
-                        basis_meta,
-                        base_seq,
-                    }
-                },
-            ),
-            ProtocolMessage::Delete {
-                transfer_id,
-                checkout_id,
-                path,
-                basis,
-                base_seq,
-                authoritative,
-            } => self.on_delete(
-                peer,
-                transfer_id,
-                checkout_id,
-                path,
-                if authoritative {
-                    WriteAuthority::Authoritative
-                } else {
-                    WriteAuthority::SteadyCas {
-                        basis: Some(basis),
-                        basis_meta: None,
-                        base_seq,
-                    }
-                },
-                authoritative,
-            ),
-            ProtocolMessage::Rename {
-                transfer_id,
-                checkout_id,
-                from,
-                to,
-                from_basis,
-                to_new,
-                base_seq,
-            } => Ok(MasterStep::Reply(self.on_rename(
-                peer,
-                transfer_id,
-                checkout_id,
-                from,
-                to,
-                from_basis,
-                to_new,
-                base_seq,
-            )?)),
+                ops,
+            } => self.on_commit(peer, transfer_id, checkout_id, ops),
             ProtocolMessage::Disconnect { .. } => {
                 match session_id {
                     Some(id) => self.detach_session(id, peer),
@@ -585,11 +513,6 @@ impl Master {
     fn record_reply(&mut self, slave: Option<&str>, reply: &Reply) {
         match reply {
             Reply::Send(msg) => self.status.outbound(slave, msg),
-            Reply::SendMany(msgs) => {
-                for msg in msgs {
-                    self.status.outbound(slave, msg);
-                }
-            }
             Reply::Quiet => {}
             Reply::Hangup { reason, .. } => {
                 self.status.error(slave, format!("hangup:{reason}"));
@@ -727,228 +650,249 @@ impl Master {
         Ok(None)
     }
 
-    fn on_announce(
+    fn on_commit(
+        &mut self,
+        peer: [u8; 32],
+        transfer_id: TransferId,
+        checkout_id: String,
+        ops: Vec<CommitOp>,
+    ) -> Result<MasterStep, MasterError> {
+        let mut iter = ops.into_iter();
+        let Some(first) = iter.next() else {
+            let failure = match self.live_checkout(&peer, &CheckoutName::new(&checkout_id)) {
+                Ok(_) => TransferFailure::InvalidCommit,
+                Err(err) => err.into_failure(),
+            };
+            return Ok(commit_failed(
+                transfer_id,
+                checkout_id,
+                CanonicalPath::root(),
+                failure,
+            ));
+        };
+        let second = iter.next();
+        if iter.next().is_some() {
+            return Ok(commit_failed(
+                transfer_id,
+                checkout_id,
+                first.path,
+                TransferFailure::InvalidCommit,
+            ));
+        }
+        match (first, second) {
+            (
+                CommitOp {
+                    path,
+                    base_seq,
+                    base,
+                    new: Some(announced),
+                },
+                None,
+            ) => self.commit_put(peer, transfer_id, checkout_id, path, base_seq, base, announced),
+            (
+                CommitOp {
+                    path,
+                    base_seq,
+                    base: _,
+                    new: None,
+                },
+                None,
+            ) => self.commit_delete(peer, transfer_id, checkout_id, path, base_seq),
+            (
+                CommitOp {
+                    path: from,
+                    base_seq: from_seq,
+                    base: _,
+                    new: None,
+                },
+                Some(CommitOp {
+                    path: to,
+                    base_seq: to_seq,
+                    base: to_base,
+                    new: Some(to_new),
+                }),
+            ) => self.commit_rename_op(
+                peer,
+                transfer_id,
+                checkout_id,
+                from,
+                from_seq,
+                to,
+                to_seq,
+                to_base,
+                to_new,
+            ),
+            (op, _) => Ok(commit_failed(
+                transfer_id,
+                checkout_id,
+                op.path,
+                TransferFailure::InvalidCommit,
+            )),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_put(
         &mut self,
         peer: [u8; 32],
         transfer_id: TransferId,
         checkout_id: String,
         path: CanonicalPath,
-        new: FileMetadata,
-        authority: WriteAuthority,
+        base_seq: Option<u64>,
+        base: Option<FileMetadata>,
+        announced: FileMetadata,
     ) -> Result<MasterStep, MasterError> {
-        let staged_part = (!new.is_dir() && new.size() > 0)
-            .then(|| self.staged_uploads.remove(&(peer, new.content_hash())))
+        let staged_part = (!announced.is_dir() && announced.size() > 0)
+            .then(|| self.staged_uploads.remove(&(peer, announced.content_hash())))
             .flatten();
         let (session, checkout) =
             match self.check_session_path_failure(&peer, &checkout_id, &path, true) {
                 Ok(pair) => pair,
-                Err(failure) => {
-                    return Ok(MasterStep::Reply(Reply::Send(
-                        ProtocolMessage::transfer_failed(transfer_id, checkout_id, path, failure),
-                    )));
-                }
+                Err(failure) => return Ok(commit_failed(transfer_id, checkout_id, path, failure)),
             };
-        if path.as_str() == "/" && !new.is_dir() {
-            return Ok(MasterStep::Reply(Reply::Send(
-                ProtocolMessage::transfer_failed(
-                    transfer_id,
-                    checkout_id,
-                    path,
-                    TransferFailure::InvalidRoot,
-                ),
-            )));
+        if path.as_str() == "/" && !announced.is_dir() {
+            return Ok(commit_failed(
+                transfer_id,
+                checkout_id,
+                path,
+                TransferFailure::InvalidRoot,
+            ));
         }
         if let Some(existing) = self.find_case_collision(&path, None)? {
-            return Ok(MasterStep::Reply(Reply::Send(
-                ProtocolMessage::transfer_failed(
-                    transfer_id,
-                    checkout_id,
-                    path,
-                    TransferFailure::CaseCollision {
-                        existing: existing.as_str().into(),
-                    },
-                ),
-            )));
+            return Ok(commit_failed(
+                transfer_id,
+                checkout_id,
+                path,
+                TransferFailure::CaseCollision {
+                    existing: existing.as_str().into(),
+                },
+            ));
         }
 
         let current = self.meta(&path)?;
-        let origin = Origin::Slave {
-            slave: session.slave,
-            checkout,
+        let live_seq = self.store.entry_seq(&path).map_err(MasterError::index)?;
+        if current.as_ref() == Some(&announced) {
+            return Ok(commit_accepted(
+                transfer_id,
+                checkout_id,
+                path,
+                Some(file_node(&announced)),
+                live_seq.unwrap_or(0),
+            ));
+        }
+
+        let seq_matched = match (&current, base_seq) {
+            (None, None) => base.is_none(),
+            (Some(_), Some(bseq)) => live_seq == Some(bseq),
+            _ => false,
         };
-        let announced = new.clone();
-        let mut target = new;
-        let mut meta_only_update = false;
-        match &authority {
-            WriteAuthority::SteadyCas {
-                basis,
-                basis_meta,
-                base_seq,
-            } => {
-                // Idempotent replay: live entry already equals the announced metadata.
-                if current.as_ref() == Some(&announced) {
-                    let live_seq = self
-                        .store
-                        .entry_seq(&path)
-                        .map_err(MasterError::index)?
-                        .unwrap_or(0);
-                    return Ok(MasterStep::Reply(Self::accept_announce_reply(
+        let (target, needs_content) = if seq_matched {
+            let same_content = current.as_ref().is_some_and(|live| {
+                live.kind() == announced.kind() && live.content() == announced.content()
+            });
+            (announced.clone(), !announced.is_dir() && !same_content)
+        } else if base_seq.is_some() && current.is_some() {
+            match merge_cas(base.as_ref(), current.as_ref(), &announced) {
+                CasMergeDecision::Accept {
+                    merged,
+                    needs_content,
+                } => (merged, needs_content),
+                CasMergeDecision::Reject { current } => {
+                    return Ok(commit_rejected(
                         transfer_id,
                         checkout_id,
                         path,
-                        &announced,
-                        &announced,
-                        live_seq,
-                    )));
-                }
-                let seq_matched = base_seq.is_some()
-                    && current.is_some()
-                    && self.store.entry_seq(&path).map_err(MasterError::index)? == *base_seq;
-                let (merged, needs_content) = if seq_matched {
-                    if current.as_ref().is_some_and(FileMetadata::is_dir)
-                        && !announced.is_dir()
-                        && self.dir_has_children(&path)?
-                    {
-                        return Ok(MasterStep::Reply(Reply::Send(
-                            ProtocolMessage::transfer_rejected(
-                                transfer_id,
-                                checkout_id,
-                                path,
-                                current,
-                            ),
-                        )));
-                    }
-                    if self.has_non_dir_ancestor(&path)? {
-                        return Ok(MasterStep::Reply(Reply::Send(
-                            ProtocolMessage::transfer_rejected(
-                                transfer_id,
-                                checkout_id,
-                                path,
-                                current,
-                            ),
-                        )));
-                    }
-                    let same_content = current.as_ref().is_some_and(|live| {
-                        live.kind() == announced.kind() && live.content() == announced.content()
-                    });
-                    (announced.clone(), !same_content)
-                } else {
-                    match self.check_cas_merge(
-                        transfer_id,
-                        &checkout_id,
-                        &path,
-                        current.as_ref(),
-                        *basis,
-                        basis_meta.as_ref(),
-                        &announced,
-                    )? {
-                        Ok(pair) => pair,
-                        Err(reject) => return Ok(MasterStep::Reply(Reply::Send(reject))),
-                    }
-                };
-                target = merged;
-                if !needs_content && !target.is_dir() {
-                    if current.as_ref() == Some(&target) {
-                        let live_seq = self
-                            .store
-                            .entry_seq(&path)
-                            .map_err(MasterError::index)?
-                            .unwrap_or(0);
-                        return Ok(MasterStep::Reply(Self::accept_announce_reply(
-                            transfer_id,
-                            checkout_id,
-                            path,
-                            &target,
-                            &announced,
-                            live_seq,
-                        )));
-                    }
-                    let host = canonical_to_host(&self.central_root, &path);
-                    meta_only_update = apply::content_matches(&host, target.content_hash())
-                        .map_err(MasterError::io(&host))?;
+                        current,
+                        live_seq.unwrap_or(0),
+                    ));
                 }
             }
-            WriteAuthority::Authoritative => {
-                if current.as_ref() == Some(&target) {
-                    let live_seq = self
-                        .store
-                        .entry_seq(&path)
-                        .map_err(MasterError::index)?
-                        .unwrap_or(0);
-                    self.invalidate_hash_for_write(&path, target.is_dir());
-                    return Ok(MasterStep::Reply(Reply::Send(
-                        ProtocolMessage::transfer_accepted_seq(
-                            transfer_id,
-                            checkout_id,
-                            path,
-                            Some(file_node(&target)),
-                            live_seq,
-                        ),
-                    )));
-                }
-                if let Some((size, content_hash)) = target.content() {
-                    if current.as_ref().is_some_and(|live| {
-                        live.kind() == target.kind()
-                            && live.content() == Some((size, content_hash))
-                    }) {
-                        let host = canonical_to_host(&self.central_root, &path);
-                        meta_only_update = apply::content_matches(&host, content_hash)
-                            .map_err(MasterError::io(&host))?;
-                    }
-                }
-            }
+        } else {
+            return Ok(commit_rejected(
+                transfer_id,
+                checkout_id,
+                path,
+                current,
+                live_seq.unwrap_or(0),
+            ));
+        };
+
+        if (current.as_ref().is_some_and(FileMetadata::is_dir)
+            && !target.is_dir()
+            && self.dir_has_children(&path)?)
+            || self.has_non_dir_ancestor(&path)?
+        {
+            return Ok(commit_rejected(
+                transfer_id,
+                checkout_id,
+                path,
+                current,
+                live_seq.unwrap_or(0),
+            ));
         }
 
+        if current.as_ref() == Some(&target) {
+            let seq = live_seq.unwrap_or(0);
+            if target != announced {
+                self.roster.notify_change(&session.slave, seq);
+            }
+            return Ok(commit_accepted(
+                transfer_id,
+                checkout_id,
+                path,
+                Some(file_node(&target)),
+                seq,
+            ));
+        }
+
+        let origin = Origin::Slave {
+            slave: session.slave.clone(),
+            checkout,
+        };
+        let mut meta_only_update = false;
+        if !needs_content && !target.is_dir() {
+            let host = canonical_to_host(&self.central_root, &path);
+            meta_only_update = apply::content_matches(&host, target.content_hash())
+                .map_err(MasterError::io(&host))?;
+        }
         if meta_only_update || target.is_dir() {
             let mutation = if meta_only_update {
                 apply::Mutation::ForceInstall(apply::PreparedEntry::MetaOnly(target.clone()))
             } else {
                 let dir_meta = crate::meta::DirMetadata::try_from(target.clone())
-                    .expect("dir announce has dir metadata");
-                match &authority {
-                    WriteAuthority::SteadyCas { basis: None, .. } => {
-                        apply::Mutation::Create(apply::PreparedEntry::Dir(dir_meta))
-                    }
-                    WriteAuthority::SteadyCas { basis: Some(_), .. } => apply::Mutation::Replace {
-                        expected: apply::ExpectedEntry::from_meta(
-                            current
-                                .as_ref()
-                                .expect("SteadyCas replace has indexed current"),
-                        ),
+                    .expect("dir commit has dir metadata");
+                match &current {
+                    None => apply::Mutation::Create(apply::PreparedEntry::Dir(dir_meta)),
+                    Some(live) => apply::Mutation::Replace {
+                        expected: apply::ExpectedEntry::from_meta(live),
                         new: apply::PreparedEntry::Dir(dir_meta),
                     },
-                    WriteAuthority::Authoritative => {
-                        apply::Mutation::ForceInstall(apply::PreparedEntry::Dir(dir_meta))
-                    }
                 }
             };
-            let applied = match apply::mutate(&self.central_root, &path, mutation)? {
-                apply::MutationResult::Applied(applied) => Some(applied),
-                apply::MutationResult::Diverged(obs) => {
-                    if meta_only_update {
-                        None
-                    } else {
-                        return Ok(MasterStep::Reply(Reply::Send(
-                            ProtocolMessage::transfer_rejected(
-                                transfer_id,
-                                checkout_id,
-                                path,
-                                obs.into_meta(),
-                            ),
-                        )));
+            match apply::mutate(&self.central_root, &path, mutation)? {
+                apply::MutationResult::Applied(_) => {
+                    let seq = self.commit_applied_write(&origin, &path, &target)?;
+                    if target != announced {
+                        self.roster.notify_change(&session.slave, seq);
                     }
+                    return Ok(commit_accepted(
+                        transfer_id,
+                        checkout_id,
+                        path,
+                        Some(file_node(&target)),
+                        seq,
+                    ));
                 }
-            };
-            if let Some(_applied) = applied {
-                let seq = self.commit_applied_write(&origin, &path, &target)?;
-                return Ok(MasterStep::Reply(Self::accept_announce_reply(
-                    transfer_id,
-                    checkout_id,
-                    path,
-                    &target,
-                    &announced,
-                    seq,
-                )));
+                apply::MutationResult::Diverged(obs) if !meta_only_update => {
+                    return Ok(commit_rejected(
+                        transfer_id,
+                        checkout_id,
+                        path,
+                        obs.into_meta(),
+                        0,
+                    ));
+                }
+                apply::MutationResult::Diverged(_) => {}
             }
         }
 
@@ -966,183 +910,104 @@ impl Master {
                 None => self.stage_local_blob(want_hash, target.kind(), expected_size)?,
             };
             let Some(source) = source else {
-                return Ok(MasterStep::Reply(Reply::Send(
-                    ProtocolMessage::transfer_failed(
-                        transfer_id,
-                        checkout_id,
-                        path,
-                        TransferFailure::MissingBlob,
-                    ),
-                )));
+                return Ok(commit_failed(
+                    transfer_id,
+                    checkout_id,
+                    path,
+                    TransferFailure::MissingBlob,
+                ));
             };
             apply::PreparedEntry::from_source(target.clone(), source)
         };
-        let mutation = match &authority {
-            WriteAuthority::SteadyCas { basis: None, .. } => apply::Mutation::Create(prepared),
-            WriteAuthority::SteadyCas { basis: Some(_), .. } => apply::Mutation::Replace {
-                expected: apply::ExpectedEntry::from_meta(
-                    current
-                        .as_ref()
-                        .expect("SteadyCas replace has indexed current"),
-                ),
+        let mutation = match &current {
+            None => apply::Mutation::Create(prepared),
+            Some(live) => apply::Mutation::Replace {
+                expected: apply::ExpectedEntry::from_meta(live),
                 new: prepared,
             },
-            WriteAuthority::Authoritative => apply::Mutation::ForceInstall(prepared),
         };
-        let _applied = match apply::mutate(&self.central_root, &path, mutation)? {
-            apply::MutationResult::Applied(applied) => applied,
-            apply::MutationResult::Diverged(obs) => {
-                return Ok(MasterStep::Reply(Reply::Send(
-                    ProtocolMessage::transfer_rejected(
-                        transfer_id,
-                        checkout_id,
-                        path,
-                        obs.into_meta(),
-                    ),
-                )));
-            }
-        };
+        if let apply::MutationResult::Diverged(obs) =
+            apply::mutate(&self.central_root, &path, mutation)?
+        {
+            return Ok(commit_rejected(
+                transfer_id,
+                checkout_id,
+                path,
+                obs.into_meta(),
+                0,
+            ));
+        }
         let seq = self.commit_applied_write(&origin, &path, &target)?;
-        Ok(MasterStep::Reply(Self::accept_announce_reply(
+        if target != announced {
+            self.roster.notify_change(&session.slave, seq);
+        }
+        Ok(commit_accepted(
             transfer_id,
             checkout_id,
             path,
-            &target,
-            &announced,
+            Some(file_node(&target)),
             seq,
-        )))
+        ))
     }
 
-    fn on_delete(
+    fn commit_delete(
         &mut self,
         peer: [u8; 32],
         transfer_id: TransferId,
         checkout_id: String,
         path: CanonicalPath,
-        authority: WriteAuthority,
-        recursive: bool,
+        base_seq: Option<u64>,
     ) -> Result<MasterStep, MasterError> {
         let (session, checkout) =
             match self.check_session_path_failure(&peer, &checkout_id, &path, true) {
                 Ok(pair) => pair,
-                Err(failure) => {
-                    return Ok(MasterStep::Reply(Reply::Send(
-                        ProtocolMessage::transfer_failed(transfer_id, checkout_id, path, failure),
-                    )));
-                }
+                Err(failure) => return Ok(commit_failed(transfer_id, checkout_id, path, failure)),
             };
         if path.as_str() == "/" {
-            return Ok(MasterStep::Reply(Reply::Send(
-                ProtocolMessage::transfer_failed(
-                    transfer_id,
-                    checkout_id,
-                    path,
-                    TransferFailure::InvalidRoot,
-                ),
-            )));
+            return Ok(commit_failed(
+                transfer_id,
+                checkout_id,
+                path,
+                TransferFailure::InvalidRoot,
+            ));
         }
-        let current = self.meta(&path)?;
-        let previous = match authority {
-            WriteAuthority::SteadyCas {
-                basis, base_seq, ..
-            } => {
-                if current.is_none() {
-                    if let Some(ts) = self.store.tombstone_seq(&path).map_err(MasterError::index)? {
-                        return Ok(MasterStep::Reply(Reply::Send(
-                            ProtocolMessage::transfer_accepted_seq(
-                                transfer_id,
-                                checkout_id,
-                                path,
-                                None,
-                                ts,
-                            ),
-                        )));
-                    }
-                }
-                let seq_matched = base_seq.is_some()
-                    && current.is_some()
-                    && self.store.entry_seq(&path).map_err(MasterError::index)? == base_seq;
-                if !seq_matched {
-                    if let CasDecision::Reject { current } =
-                        decide_cas(current.as_ref(), basis, None)
-                    {
-                        return Ok(MasterStep::Reply(Reply::Send(
-                            ProtocolMessage::transfer_rejected(
-                                transfer_id,
-                                checkout_id,
-                                path,
-                                current,
-                            ),
-                        )));
-                    }
-                }
-                if current.as_ref().is_some_and(FileMetadata::is_dir)
-                    && self.dir_has_children(&path)?
-                {
-                    return Ok(MasterStep::Reply(Reply::Send(
-                        ProtocolMessage::transfer_rejected(transfer_id, checkout_id, path, current),
-                    )));
-                }
-                current.expect("delete CAS accepted a live path")
-            }
-            WriteAuthority::Authoritative => {
-                let Some(previous) = current else {
-                    let ts = self
-                        .store
-                        .tombstone_seq(&path)
-                        .map_err(MasterError::index)?
-                        .unwrap_or(0);
-                    self.invalidate_hash_prefix(&path);
-                    return Ok(MasterStep::Reply(Reply::Send(
-                        ProtocolMessage::transfer_accepted_seq(
-                            transfer_id,
-                            checkout_id,
-                            path,
-                            None,
-                            ts,
-                        ),
-                    )));
-                };
-                if previous.is_dir() && !recursive && self.dir_has_children(&path)? {
-                    return Ok(MasterStep::Reply(Reply::Send(
-                        ProtocolMessage::transfer_failed(
-                            transfer_id,
-                            checkout_id,
-                            path,
-                            TransferFailure::DirNotEmpty,
-                        ),
-                    )));
-                }
-                previous
-            }
+        let Some(previous) = self.meta(&path)? else {
+            let seq = match self.store.tombstone_seq(&path).map_err(MasterError::index)? {
+                Some(ts) => ts,
+                None => self.master_seq()?,
+            };
+            return Ok(commit_accepted(transfer_id, checkout_id, path, None, seq));
         };
+        let live_seq = self.store.entry_seq(&path).map_err(MasterError::index)?;
+        if base_seq.is_none()
+            || base_seq != live_seq
+            || (previous.is_dir() && self.dir_has_children(&path)?)
+        {
+            return Ok(commit_rejected(
+                transfer_id,
+                checkout_id,
+                path,
+                Some(previous),
+                live_seq.unwrap_or(0),
+            ));
+        }
         let origin = Origin::Slave {
             slave: session.slave,
             checkout,
         };
-        let mutation = match &authority {
-            WriteAuthority::SteadyCas { .. } => apply::Mutation::Remove {
-                expected: apply::ExpectedEntry::from_meta(&previous),
-            },
-            WriteAuthority::Authoritative => apply::Mutation::ForceRemove { recursive },
+        let mutation = apply::Mutation::Remove {
+            expected: apply::ExpectedEntry::from_meta(&previous),
         };
         let mut applied = match apply::mutate(&self.central_root, &path, mutation)? {
             apply::MutationResult::Applied(applied) => applied,
             apply::MutationResult::Diverged(obs) => {
-                return Ok(MasterStep::Reply(Reply::Send(match &authority {
-                    WriteAuthority::SteadyCas { .. } => ProtocolMessage::transfer_rejected(
-                        transfer_id,
-                        checkout_id,
-                        path,
-                        obs.into_meta(),
-                    ),
-                    WriteAuthority::Authoritative => ProtocolMessage::transfer_failed(
-                        transfer_id,
-                        checkout_id,
-                        path,
-                        TransferFailure::DirNotEmpty,
-                    ),
-                })));
+                return Ok(commit_rejected(
+                    transfer_id,
+                    checkout_id,
+                    path,
+                    obs.into_meta(),
+                    0,
+                ));
             }
         };
         let seq = self.commit_applied_remove(&origin, &path, &previous)?;
@@ -1156,6 +1021,150 @@ impl Master {
             },
             None => MasterStep::Reply(Reply::Send(accept)),
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_rename_op(
+        &mut self,
+        peer: [u8; 32],
+        transfer_id: TransferId,
+        checkout_id: String,
+        from: CanonicalPath,
+        from_seq: Option<u64>,
+        to: CanonicalPath,
+        to_seq: Option<u64>,
+        to_base: Option<FileMetadata>,
+        to_new: FileMetadata,
+    ) -> Result<MasterStep, MasterError> {
+        let (session, checkout) =
+            match self.check_session_path_failure(&peer, &checkout_id, &from, false) {
+                Ok(pair) => pair,
+                Err(failure) => return Ok(commit_failed(transfer_id, checkout_id, from, failure)),
+            };
+        if !session.central.covers(&to) {
+            return Ok(commit_failed(
+                transfer_id,
+                checkout_id,
+                to,
+                TransferFailure::OutsideCentral,
+            ));
+        }
+        for p in [&from, &to] {
+            if path_is_reserved(&session.central, p) {
+                return Ok(commit_failed(
+                    transfer_id,
+                    checkout_id,
+                    p.clone(),
+                    TransferFailure::ReservedName,
+                ));
+            }
+        }
+        if from.as_str() == "/" || to.as_str() == "/" {
+            let bad = if from.as_str() == "/" { from } else { to };
+            return Ok(commit_failed(
+                transfer_id,
+                checkout_id,
+                bad,
+                TransferFailure::InvalidRoot,
+            ));
+        }
+        if from.covers(&to) || to.covers(&from) {
+            return Ok(commit_failed(
+                transfer_id,
+                checkout_id,
+                to,
+                TransferFailure::InvalidRename,
+            ));
+        }
+        if let Some(existing) = self.find_case_collision(&to, Some(&from))? {
+            return Ok(commit_failed(
+                transfer_id,
+                checkout_id,
+                to,
+                TransferFailure::CaseCollision {
+                    existing: existing.as_str().into(),
+                },
+            ));
+        }
+
+        let current_from = self.meta(&from)?;
+        let current_to = self.meta(&to)?;
+        let live_from_seq = self.store.entry_seq(&from).map_err(MasterError::index)?;
+        let live_to_seq = self.store.entry_seq(&to).map_err(MasterError::index)?;
+
+        if current_from.is_none() && current_to.as_ref() == Some(&to_new) {
+            return Ok(commit_accepted(
+                transfer_id,
+                checkout_id,
+                to,
+                Some(file_node(&to_new)),
+                live_to_seq.unwrap_or(0),
+            ));
+        }
+        if current_to.is_some()
+            || to_seq.is_some()
+            || to_base.is_some()
+            || self.has_non_dir_ancestor(&to)?
+        {
+            return Ok(commit_rejected(
+                transfer_id,
+                checkout_id,
+                to,
+                current_to,
+                live_to_seq.unwrap_or(0),
+            ));
+        }
+        let Some(from_previous) = current_from else {
+            return Ok(commit_rejected(transfer_id, checkout_id, from, None, 0));
+        };
+        if from_seq.is_none()
+            || from_seq != live_from_seq
+            || to_new.kind() != from_previous.kind()
+            || to_new.content() != from_previous.content()
+        {
+            return Ok(commit_rejected(
+                transfer_id,
+                checkout_id,
+                from,
+                Some(from_previous),
+                live_from_seq.unwrap_or(0),
+            ));
+        }
+
+        let expected_from = apply::ExpectedEntry::from_meta(&from_previous);
+        match apply::mutate_rename(&self.central_root, &from, &to, expected_from, &to_new)? {
+            apply::RenameMutationResult::Applied => {}
+            apply::RenameMutationResult::DivergedFrom(obs) => {
+                return Ok(commit_rejected(
+                    transfer_id,
+                    checkout_id,
+                    from,
+                    obs.into_meta(),
+                    0,
+                ));
+            }
+            apply::RenameMutationResult::DivergedTo(obs) => {
+                return Ok(commit_rejected(
+                    transfer_id,
+                    checkout_id,
+                    to,
+                    obs.into_meta(),
+                    0,
+                ));
+            }
+        }
+        let origin = Origin::Slave {
+            slave: session.slave,
+            checkout,
+        };
+        let seq = self.commit_rename(&origin, &from, &to, &from_previous, &to_new)?;
+        Ok(commit_accepted(
+            transfer_id,
+            checkout_id,
+            to,
+            Some(file_node(&to_new)),
+            seq,
+        ))
     }
 
     pub(super) fn commit_applied_write(
@@ -1296,87 +1305,6 @@ impl Master {
         Ok((session, checkout))
     }
 
-    pub(super) fn accept_announce_reply(
-        transfer_id: TransferId,
-        checkout_id: String,
-        path: CanonicalPath,
-        committed: &FileMetadata,
-        announced: &FileMetadata,
-        master_seq: u64,
-    ) -> Reply {
-        let accepted = ProtocolMessage::transfer_accepted_seq(
-            transfer_id,
-            checkout_id.clone(),
-            path.clone(),
-            Some(file_node(committed)),
-            master_seq,
-        );
-        if committed != announced {
-            Reply::SendMany(vec![
-                accepted,
-                ProtocolMessage::FileAnnounce {
-                    transfer_id: TransferId::NONE,
-                    checkout_id,
-                    path,
-                    new: committed.clone(),
-                    basis: Some(file_node(announced)),
-                    basis_meta: Some(announced.clone()),
-                    base_seq: (master_seq > 0).then_some(master_seq),
-                    authoritative: false,
-                },
-            ])
-        } else {
-            Reply::Send(accepted)
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn check_cas_merge(
-        &self,
-        transfer_id: TransferId,
-        checkout_id: &str,
-        path: &CanonicalPath,
-        current: Option<&FileMetadata>,
-        basis: Option<FileNode>,
-        basis_meta: Option<&FileMetadata>,
-        new: &FileMetadata,
-    ) -> Result<Result<(FileMetadata, bool), ProtocolMessage>, MasterError> {
-        let (merged, needs_content) = match merge_cas(current, basis, basis_meta, new) {
-            CasMergeDecision::Accept {
-                merged,
-                needs_content,
-            } => (merged, needs_content),
-            CasMergeDecision::Reject { current } => {
-                return Ok(Err(ProtocolMessage::transfer_rejected(
-                    transfer_id,
-                    checkout_id,
-                    path.clone(),
-                    current,
-                )));
-            }
-        };
-        if current.is_some_and(FileMetadata::is_dir)
-            && !merged.is_dir()
-            && self.dir_has_children(path)?
-        {
-            return Ok(Err(ProtocolMessage::transfer_rejected(
-                transfer_id,
-                checkout_id,
-                path.clone(),
-                current.cloned(),
-            )));
-        }
-        if self.has_non_dir_ancestor(path)? {
-            return Ok(Err(ProtocolMessage::transfer_rejected(
-                transfer_id,
-                checkout_id,
-                path.clone(),
-                current.cloned(),
-            )));
-        }
-        Ok(Ok((merged, needs_content)))
-    }
-
     pub(super) fn has_non_dir_ancestor(&self, path: &CanonicalPath) -> Result<bool, MasterError> {
         for anc in path.ancestors() {
             if anc.as_str() == "/" {
@@ -1454,6 +1382,7 @@ impl Master {
         from: &CanonicalPath,
         to: &CanonicalPath,
         to_new: &FileMetadata,
+        ancestors: &[(CanonicalPath, FileMetadata)],
         last_synced: index::LastSynced,
     ) -> Result<(), MasterError> {
         index::rename_subtree(
@@ -1462,9 +1391,13 @@ impl Master {
             from,
             to,
             to_new,
+            ancestors,
             last_synced,
         )
         .map_err(MasterError::index)?;
+        for (dir, _) in ancestors {
+            self.invalidate_hash_for_write(dir, true);
+        }
         self.invalidate_hash_prefix(from);
         self.invalidate_hash_prefix(to);
         Ok(())
@@ -1545,6 +1478,52 @@ impl Master {
         Ok(())
     }
 
+}
+
+fn commit_accepted(
+    id: TransferId,
+    checkout_id: String,
+    path: CanonicalPath,
+    node: Option<crate::hash::FileNode>,
+    seq: u64,
+) -> MasterStep {
+    MasterStep::Reply(Reply::Send(ProtocolMessage::transfer_accepted_seq(
+        id,
+        checkout_id,
+        path,
+        node,
+        seq,
+    )))
+}
+
+fn commit_rejected(
+    id: TransferId,
+    checkout_id: String,
+    path: CanonicalPath,
+    current: Option<FileMetadata>,
+    seq: u64,
+) -> MasterStep {
+    MasterStep::Reply(Reply::Send(ProtocolMessage::transfer_rejected(
+        id,
+        checkout_id,
+        path,
+        current,
+        seq,
+    )))
+}
+
+fn commit_failed(
+    id: TransferId,
+    checkout_id: String,
+    path: CanonicalPath,
+    failure: TransferFailure,
+) -> MasterStep {
+    MasterStep::Reply(Reply::Send(ProtocolMessage::transfer_failed(
+        id,
+        checkout_id,
+        path,
+        failure,
+    )))
 }
 
 pub fn reclaim_trash(trash: &Path) -> Result<(), MasterError> {

@@ -470,7 +470,7 @@ pub enum MutationResult {
 }
 
 pub enum RenameMutationResult {
-    Applied(Applied),
+    Applied,
     DivergedFrom(ObservedEntry),
     DivergedTo(ObservedEntry),
 }
@@ -1099,7 +1099,7 @@ fn swap_staged_into(
 }
 
 // ---------------------------------------------------------------------------
-// Idempotent mutate / mutate_rename / mutate_force_rename
+// Idempotent mutate / mutate_rename
 // ---------------------------------------------------------------------------
 
 /// Execute a conditional or authoritative idempotent filesystem mutation at
@@ -1482,7 +1482,7 @@ pub(crate) fn mutate_rename(
             if from_host.parent() != to_host.parent() {
                 sync_parent(&from_host)?;
             }
-            Ok(RenameMutationResult::Applied(Applied::none()))
+            Ok(RenameMutationResult::Applied)
         }
         Err(err) if is_exists_err(&err) => Ok(RenameMutationResult::DivergedTo(
             observe_for_divergence(&to_host)?,
@@ -1495,68 +1495,6 @@ pub(crate) fn mutate_rename(
         )),
         Err(err) => Err(at(&to_host)(err)),
     }
-}
-
-/// Authoritative rename (`from` -> `to`) for slave apply: verifies `from`
-/// against `expected_from` (if provided) and moves any pre-existing entry at
-/// `to` into [`Applied::old`] for conflict preservation.
-pub(crate) fn mutate_force_rename(
-    root: &Path,
-    from: &CanonicalPath,
-    to: &CanonicalPath,
-    expected_from: Option<&ExpectedEntry>,
-    to_new: &FileMetadata,
-) -> Result<RenameMutationResult, ApplyError> {
-    let from_host = host_in_root(root, from)?;
-    let to_host = host_in_root(root, to)?;
-
-    if let Some(expected) = expected_from {
-        let pre_obs = meta::observe_path(&from_host).map_err(at(&from_host))?;
-        let Observation::Present(pre_verified) = pre_obs else {
-            return Ok(RenameMutationResult::DivergedFrom(
-                ObservedEntry::from_observation(pre_obs),
-            ));
-        };
-        if !expected.matches(&from_host, &pre_verified) {
-            return Ok(RenameMutationResult::DivergedFrom(ObservedEntry::Present(
-                pre_verified,
-            )));
-        }
-    }
-    if let Some(parent) = to_host.parent() {
-        if !ensure_parents(parent)? {
-            return Err(at(parent)(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "not a directory",
-            )));
-        }
-    }
-    let _widen_from = widen_parent(&from_host)?;
-    let _widen_to = widen_parent(&to_host)?;
-    let is_dir = to_new.is_dir();
-
-    let mut old: Option<SwappedOut> = None;
-    let moved = match rename_noreplace_with_dir_widen(&from_host, &to_host, is_dir) {
-        Ok(_) => Ok(()),
-        Err(err) if is_exists_err(&err) => {
-            old = move_to_tmp(&to_host, root, "displaced-")?;
-            rename_noreplace_with_dir_widen(&from_host, &to_host, is_dir).map(|_| ())
-        }
-        Err(err) => Err(err),
-    };
-    if let Err(err) = moved {
-        if meta::is_absent_err(&err) {
-            return Ok(RenameMutationResult::DivergedFrom(ObservedEntry::Absent));
-        }
-        return Err(at(&to_host)(err));
-    }
-
-    apply_entry_meta(&to_host, to_new)?;
-    sync_parent(&to_host)?;
-    if from_host.parent() != to_host.parent() {
-        sync_parent(&from_host)?;
-    }
-    Ok(RenameMutationResult::Applied(Applied::with_old(old)))
 }
 
 // ---------------------------------------------------------------------------

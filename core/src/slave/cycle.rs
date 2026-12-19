@@ -44,11 +44,12 @@ impl DirtyMode {
 pub(super) enum InFlightOp {
     Announce {
         path: CanonicalPath,
-        is_dir: bool,
+        sent: FileMetadata,
     },
     Delete {
         root: CanonicalPath,
         path: CanonicalPath,
+        had_base_seq: bool,
     },
     Rename {
         from: CanonicalPath,
@@ -149,13 +150,17 @@ impl CheckoutCycle {
         }
     }
 
-    pub(super) fn record_announce(&mut self, id: TransferId, path: CanonicalPath, is_dir: bool) {
+    pub(super) fn record_announce(
+        &mut self,
+        id: TransferId,
+        path: CanonicalPath,
+        sent: FileMetadata,
+    ) {
         inc_btree(&mut self.busy_paths, path.as_str());
-        if !is_dir {
+        if !sent.is_dir() {
             inc_hash(&mut self.non_dir_busy, path.as_str());
         }
-        self.in_flight
-            .insert(id, InFlightOp::Announce { path, is_dir });
+        self.in_flight.insert(id, InFlightOp::Announce { path, sent });
     }
 
     pub(super) fn record_delete(
@@ -163,11 +168,19 @@ impl CheckoutCycle {
         id: TransferId,
         root: CanonicalPath,
         path: CanonicalPath,
+        had_base_seq: bool,
     ) {
         inc_btree(&mut self.busy_paths, root.as_str());
         inc_hash(&mut self.non_dir_busy, root.as_str());
         inc_btree(&mut self.structural_roots, root.as_str());
-        self.in_flight.insert(id, InFlightOp::Delete { root, path });
+        self.in_flight.insert(
+            id,
+            InFlightOp::Delete {
+                root,
+                path,
+                had_base_seq,
+            },
+        );
     }
 
     pub(super) fn record_rename(
@@ -198,9 +211,9 @@ impl CheckoutCycle {
     pub(super) fn take_in_flight(&mut self, id: TransferId) -> Option<InFlightOp> {
         let op = self.in_flight.remove(&id)?;
         match &op {
-            InFlightOp::Announce { path, is_dir } => {
+            InFlightOp::Announce { path, sent } => {
                 dec_btree(&mut self.busy_paths, path.as_str());
-                if !*is_dir {
+                if !sent.is_dir() {
                     dec_hash(&mut self.non_dir_busy, path.as_str());
                 }
             }
@@ -697,7 +710,8 @@ mod tests {
     fn dir_announce_pipelines_children_while_blocking_duplicate_and_subtree_ops() {
         let mut cycle = CheckoutCycle::default();
         let id = TransferId(1);
-        cycle.record_announce(id, p("/src/d"), true);
+        let dir = FileMetadata::directory(1, 0o040755);
+        cycle.record_announce(id, p("/src/d"), dir.clone());
 
         assert!(cycle.is_busy(&p("/src/d"), false));
         assert!(cycle.is_busy(&p("/src/d"), true));
@@ -709,7 +723,7 @@ mod tests {
             cycle.take_in_flight(id),
             Some(InFlightOp::Announce {
                 path: p("/src/d"),
-                is_dir: true,
+                sent: dir,
             })
         );
         assert!(!cycle.is_busy(&p("/src/d"), false));
@@ -719,9 +733,9 @@ mod tests {
     fn delete_and_rename_protect_subtrees_until_all_transfers_settle() {
         let mut cycle = CheckoutCycle::default();
         let (id_a, id_b, id_d) = (TransferId(10), TransferId(11), TransferId(12));
-        cycle.record_delete(id_a, p("/src/d"), p("/src/d/a"));
-        cycle.record_delete(id_b, p("/src/d"), p("/src/d/b"));
-        cycle.record_delete(id_d, p("/src/d"), p("/src/d"));
+        cycle.record_delete(id_a, p("/src/d"), p("/src/d/a"), true);
+        cycle.record_delete(id_b, p("/src/d"), p("/src/d/b"), true);
+        cycle.record_delete(id_d, p("/src/d"), p("/src/d"), true);
         assert!(cycle.has_structural_cover(&p("/src/d/new")));
         assert!(cycle.is_busy(&p("/src/d/new"), false));
 

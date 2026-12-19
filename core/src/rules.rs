@@ -15,14 +15,6 @@ use crate::path::CanonicalPath;
 // 1. Master compare-and-swap (CAS) decision
 // ---------------------------------------------------------------------------
 
-/// Result of the master's pure compare-and-swap check on a steady-state write
-/// or delete.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CasDecision {
-    Accept,
-    Reject { current: Option<FileMetadata> },
-}
-
 /// Result of the master's pure three-way content/metadata merge CAS check.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CasMergeDecision {
@@ -33,138 +25,98 @@ pub enum CasMergeDecision {
         merged: FileMetadata,
         needs_content: bool,
     },
-    /// True conflict (both sides changed content, kind mismatch, or
+    /// True conflict (both sides changed content, kind mismatch, ABA cycle, or
     /// create/delete conflict).
     Reject { current: Option<FileMetadata> },
 }
 
-/// Pure three-way CAS merge executed by master on steady-state `FileAnnounce`.
+/// Pure three-way CAS merge executed by master on `Commit` when `base_seq != live_seq`.
 ///
 /// Treats **content** (`size` + `content_hash`), **mode**, and **mtime** as
-/// separate three-way merge fields against `basis_meta`:
+/// separate three-way merge fields against `base`:
+/// - Rejects ABA (`live == base` despite `base_seq != live_seq`) as conflict.
 /// - If master only changed metadata (`mode`/`mtime`) while slave changed
 ///   content, slave's content wins and master's changed metadata is preserved.
 /// - If slave only changed metadata while master changed content, master's
 ///   content is kept and slave's changed metadata is merged in.
-/// - Only rejects as a conflict when both sides changed content (to different
-///   values), changed kind, or collided on create/delete.
+/// - Rejects when both sides changed content (to different values), changed
+///   kind, or collided on create/delete.
 pub fn merge_cas(
+    base: Option<&FileMetadata>,
     current: Option<&FileMetadata>,
-    basis: Option<FileNode>,
-    basis_meta: Option<&FileMetadata>,
     new: &FileMetadata,
 ) -> CasMergeDecision {
     let reject = || CasMergeDecision::Reject {
         current: current.cloned(),
     };
-    match (current, basis) {
-        (None, None) => CasMergeDecision::Accept {
-            merged: new.clone(),
-            needs_content: !new.is_dir(),
-        },
-        (Some(live), Some(b)) => {
-            if file_node(live) == b {
-                let needs_content = !new.is_dir()
-                    && (live.kind() != new.kind() || live.content() != new.content());
-                return CasMergeDecision::Accept {
-                    merged: new.clone(),
-                    needs_content,
-                };
-            }
-            let Some(base) = basis_meta.filter(|m| file_node(m) == b) else {
-                return reject();
-            };
-            if live.kind() != base.kind() || new.kind() != base.kind() {
-                return reject();
-            }
-            match live.kind() {
-                EntryKind::Dir => {
-                    let slave_mode_changed = new.mode() != base.mode();
-                    if !slave_mode_changed || live.mode() == new.mode() {
-                        CasMergeDecision::Accept {
-                            merged: live.clone(),
-                            needs_content: false,
-                        }
-                    } else {
-                        reject()
-                    }
-                }
-                EntryKind::File | EntryKind::Symlink => {
-                    let master_content_changed = live.content() != base.content();
-                    let slave_content_changed = new.content() != base.content();
-                    if master_content_changed
-                        && slave_content_changed
-                        && live.content() != new.content()
-                    {
-                        return reject();
-                    }
-                    let (merged_size, merged_hash, needs_content) =
-                        if slave_content_changed && !master_content_changed {
-                            (new.size(), new.content_hash(), true)
-                        } else {
-                            (live.size(), live.content_hash(), false)
-                        };
-                    let master_mode_changed = live.mode() != base.mode();
-                    let slave_mode_changed = new.mode() != base.mode();
-                    let merged_mode = if slave_mode_changed && !master_mode_changed {
-                        new.mode()
-                    } else {
-                        live.mode()
-                    };
-                    let master_mtime_changed = live.mtime_ns() != base.mtime_ns();
-                    let slave_mtime_changed = new.mtime_ns() != base.mtime_ns();
-                    let merged_mtime = if slave_content_changed && !master_content_changed {
-                        new.mtime_ns()
-                    } else if master_content_changed && !slave_content_changed {
-                        live.mtime_ns()
-                    } else if slave_mtime_changed && !master_mtime_changed {
-                        new.mtime_ns()
-                    } else {
-                        live.mtime_ns()
-                    };
-                    let merged = match live.kind() {
-                        EntryKind::File => {
-                            FileMetadata::file(merged_size, merged_mtime, merged_mode, merged_hash)
-                        }
-                        EntryKind::Symlink => FileMetadata::symlink(
-                            merged_size,
-                            merged_mtime,
-                            crate::meta::SYMLINK_MODE,
-                            merged_hash,
-                        ),
-                        EntryKind::Dir => unreachable!(),
-                    };
-                    CasMergeDecision::Accept {
-                        merged,
-                        needs_content,
-                    }
-                }
-            }
-        }
-        _ => reject(),
-    }
-}
-
-/// Pure CAS check executed by master on steady-state creates, updates,
-/// deletes, and renames. `new_kind` is `None` for a delete.
-pub fn decide_cas(
-    current: Option<&FileMetadata>,
-    basis: Option<FileNode>,
-    new_kind: Option<EntryKind>,
-) -> CasDecision {
-    let reject = || CasDecision::Reject {
-        current: current.cloned(),
+    let (Some(base), Some(live)) = (base, current) else {
+        return reject();
     };
-    match (current, basis) {
-        (None, None) if new_kind.is_some() => CasDecision::Accept,
-        (Some(live), Some(basis)) => {
-            if file_node(live) != basis {
-                reject()
+    if live == base {
+        return reject();
+    }
+    if live.kind() != base.kind() || new.kind() != base.kind() {
+        return reject();
+    }
+    match live.kind() {
+        EntryKind::Dir => {
+            let slave_mode_changed = new.mode() != base.mode();
+            if !slave_mode_changed || live.mode() == new.mode() {
+                CasMergeDecision::Accept {
+                    merged: live.clone(),
+                    needs_content: false,
+                }
             } else {
-                CasDecision::Accept
+                reject()
             }
         }
-        _ => reject(),
+        EntryKind::File | EntryKind::Symlink => {
+            let master_content_changed = live.content() != base.content();
+            let slave_content_changed = new.content() != base.content();
+            if master_content_changed && slave_content_changed && live.content() != new.content() {
+                return reject();
+            }
+            let (merged_size, merged_hash, needs_content) =
+                if slave_content_changed && !master_content_changed {
+                    (new.size(), new.content_hash(), true)
+                } else {
+                    (live.size(), live.content_hash(), false)
+                };
+            let master_mode_changed = live.mode() != base.mode();
+            let slave_mode_changed = new.mode() != base.mode();
+            let merged_mode = if slave_mode_changed && !master_mode_changed {
+                new.mode()
+            } else {
+                live.mode()
+            };
+            let master_mtime_changed = live.mtime_ns() != base.mtime_ns();
+            let slave_mtime_changed = new.mtime_ns() != base.mtime_ns();
+            let merged_mtime = if slave_content_changed && !master_content_changed {
+                new.mtime_ns()
+            } else if master_content_changed && !slave_content_changed {
+                live.mtime_ns()
+            } else if slave_mtime_changed && !master_mtime_changed {
+                new.mtime_ns()
+            } else {
+                live.mtime_ns()
+            };
+            let merged = match live.kind() {
+                EntryKind::File => {
+                    FileMetadata::file(merged_size, merged_mtime, merged_mode, merged_hash)
+                }
+                EntryKind::Symlink => FileMetadata::symlink(
+                    merged_size,
+                    merged_mtime,
+                    crate::meta::SYMLINK_MODE,
+                    merged_hash,
+                ),
+                EntryKind::Dir => unreachable!(),
+            };
+            CasMergeDecision::Accept {
+                merged,
+                needs_content,
+            }
+        }
     }
 }
 
@@ -172,7 +124,7 @@ pub fn decide_cas(
 // 2. Slave inbound conflict & apply decisions
 // ---------------------------------------------------------------------------
 
-/// Slave action on receiving `FileAnnounce` from master.
+/// Slave action on applying a remote `ChangeKind::Present` entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReplicaAction {
     Apply,
@@ -180,12 +132,12 @@ pub enum ReplicaAction {
     SidecarThenApply,
     ApplyMetaOnly,
     /// Master only changed metadata from `last_synced` while the slave has
-    /// unsynced local content edits. Keep local content and announce so master
+    /// unsynced local content edits. Keep local content and commit so master
     /// can three-way merge content + metadata without conflict.
     DeferToLocalContent,
 }
 
-/// Slave action on receiving `Delete` from master.
+/// Slave action on applying a remote `ChangeKind::Deleted` entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeleteAction {
     AlreadyGone,
@@ -193,17 +145,8 @@ pub enum DeleteAction {
     SidecarThenRemove,
 }
 
-/// Slave action on receiving `Rename` from master.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RenameAction {
-    Apply,
-    NoopRefresh,
-    SidecarThenApply,
-    CreateAtTo,
-}
-
-/// Decide how a slave handles an inbound `FileAnnounce` given its live local
-/// metadata and the announce's effective `basis`.
+/// Decide how a slave handles an inbound present entry given its live local
+/// metadata and effective `basis`.
 pub fn decide_incoming(
     local: Option<&FileMetadata>,
     basis: Option<FileNode>,
@@ -269,30 +212,6 @@ pub fn decide_master_won_delete(
     DeleteAction::SidecarThenRemove
 }
 
-/// Decide how a slave handles an inbound `Rename` from master.
-pub fn decide_rename(
-    from_local: Option<&FileMetadata>,
-    to_local: Option<&FileMetadata>,
-    from_basis: FileNode,
-    last_synced_from: Option<FileNode>,
-    to_new: &FileMetadata,
-) -> RenameAction {
-    match from_local {
-        None if to_local.is_some_and(|local| file_node(local) == file_node(to_new)) => {
-            RenameAction::NoopRefresh
-        }
-        None => RenameAction::CreateAtTo,
-        Some(from) => {
-            let live = file_node(from);
-            if live == from_basis || last_synced_from == Some(live) || from.is_dir() {
-                RenameAction::Apply
-            } else {
-                RenameAction::SidecarThenApply
-            }
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // 3. Checkout root comparison
 // ---------------------------------------------------------------------------
@@ -356,18 +275,25 @@ mod tests {
     }
 
     #[test]
-    fn merge_cas_merges_content_and_metadata_independently() {
+    fn merge_cas_merges_content_and_metadata_independently_and_rejects_aba() {
         let h1 = ContentHash::from_bytes([1; 32]);
         let h2 = ContentHash::from_bytes([2; 32]);
         let h3 = ContentHash::from_bytes([3; 32]);
         let base = FileMetadata::file(2, 100, 0o100644, h1);
-        let basis = Some(file_node(&base));
+
+        // 0. ABA: live == base despite seq mismatch -> Reject!
+        let slave_edit = FileMetadata::file(11, 200, 0o100644, h2);
+        assert_eq!(
+            merge_cas(Some(&base), Some(&base), &slave_edit),
+            CasMergeDecision::Reject {
+                current: Some(base.clone()),
+            }
+        );
 
         // 1. Master chmod + slave content edit -> slave content + master mode + slave mtime.
         let master_chmod = base.clone().with_mode(0o100600);
-        let slave_edit = FileMetadata::file(11, 200, 0o100644, h2);
         assert_eq!(
-            merge_cas(Some(&master_chmod), basis, Some(&base), &slave_edit),
+            merge_cas(Some(&base), Some(&master_chmod), &slave_edit),
             CasMergeDecision::Accept {
                 merged: FileMetadata::file(11, 200, 0o100600, h2),
                 needs_content: true,
@@ -377,7 +303,7 @@ mod tests {
         // 2. Master touch + slave content edit -> slave content + slave mtime.
         let master_touch = base.clone().with_mtime(999_999);
         assert_eq!(
-            merge_cas(Some(&master_touch), basis, Some(&base), &slave_edit),
+            merge_cas(Some(&base), Some(&master_touch), &slave_edit),
             CasMergeDecision::Accept {
                 merged: FileMetadata::file(11, 200, 0o100644, h2),
                 needs_content: true,
@@ -388,7 +314,7 @@ mod tests {
         let master_edit = FileMetadata::file(5, 300, 0o100644, h3);
         let slave_chmod = base.clone().with_mode(0o100755);
         assert_eq!(
-            merge_cas(Some(&master_edit), basis, Some(&base), &slave_chmod),
+            merge_cas(Some(&base), Some(&master_edit), &slave_chmod),
             CasMergeDecision::Accept {
                 merged: FileMetadata::file(5, 300, 0o100755, h3),
                 needs_content: false,
@@ -397,9 +323,17 @@ mod tests {
 
         // 4. Both changed content differently -> Reject conflict.
         assert_eq!(
-            merge_cas(Some(&master_edit), basis, Some(&base), &slave_edit),
+            merge_cas(Some(&base), Some(&master_edit), &slave_edit),
             CasMergeDecision::Reject {
                 current: Some(master_edit),
+            }
+        );
+
+        // 5. Missing base while current exists -> Reject conflict.
+        assert_eq!(
+            merge_cas(None, Some(&base), &slave_edit),
+            CasMergeDecision::Reject {
+                current: Some(base),
             }
         );
     }

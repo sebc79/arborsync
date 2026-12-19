@@ -327,17 +327,6 @@ impl RedbStorage {
             .and_then(|row| row.content_hash))
     }
 
-    pub fn get_last_synced_meta(
-        &self,
-        ck: &CheckoutId,
-        path: &CanonicalPath,
-    ) -> Result<Option<FileMetadata>, RedbStoreError> {
-        Ok(self
-            .begin_read()?
-            .get_last_synced_row(ck, path)?
-            .and_then(|row| row.meta))
-    }
-
     pub fn range_meta(
         &self,
         ck: &CheckoutId,

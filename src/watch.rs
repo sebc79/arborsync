@@ -802,9 +802,13 @@ pub(crate) mod tests {
                             .note_local("src", event)
                             .expect("note_local after notify");
                         for msg in slave.settle_offers(out) {
-                            if let ProtocolMessage::FileAnnounce { path, new, .. } = msg {
-                                if path.as_str() == "/src/hello.txt" {
-                                    announced = Some(new.content_hash());
+                            if let ProtocolMessage::Commit { ops, .. } = msg {
+                                if let Some(op) = ops.first() {
+                                    if op.path.as_str() == "/src/hello.txt" {
+                                        if let Some(new) = &op.new {
+                                            announced = Some(new.content_hash());
+                                        }
+                                    }
                                 }
                             }
                         }
