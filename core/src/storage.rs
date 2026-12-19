@@ -16,7 +16,7 @@ use crate::protocol::{ChangeEntry, ChangeKind};
 
 /// Layout of stored index rows. Bumped when any row encoding or table invariant changes.
 /// On mismatch, `RedbStorage::open` drops and recreates all tables cleanly.
-pub const META_SCHEMA_VERSION: u16 = 4;
+pub const META_SCHEMA_VERSION: u16 = 5;
 
 /// Maximum time (7 days) a tombstone is retained for offline/lagging slaves before
 /// age-cap GC reclaims it and advances `oldest_retained_seq`.

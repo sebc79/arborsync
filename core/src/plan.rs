@@ -1,13 +1,9 @@
 use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
-use std::fs;
-use std::io;
-use std::os::unix::fs::MetadataExt;
-use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::meta::FileMetadata;
+use crate::meta::StatFingerprint;
 use crate::path::CanonicalPath;
 
 /// Planned sync action for one path in `--safe` preview mode.
@@ -47,57 +43,6 @@ pub struct PlanEntry {
     pub action: PlanAction,
 }
 
-/// Lightweight stat fingerprint of a local entry used to detect local changes
-/// between a `--safe` preview and a subsequent live run.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LocalFingerprint {
-    pub size: u64,
-    pub mtime_ns: i64,
-    pub mode: u32,
-}
-
-impl LocalFingerprint {
-    /// Observe the current stat fingerprint of `host` without following symlinks.
-    /// Returns `Ok(None)` when the path does not exist.
-    pub fn observe(host: &Path) -> io::Result<Option<Self>> {
-        match fs::symlink_metadata(host) {
-            Ok(st) => {
-                let mtime_ns = st
-                    .mtime()
-                    .saturating_mul(1_000_000_000)
-                    .saturating_add(st.mtime_nsec());
-                Ok(Some(Self {
-                    size: if st.is_dir() { 0 } else { st.len() },
-                    mtime_ns: if st.is_dir() { 0 } else { mtime_ns },
-                    mode: st.mode() & 0o177_777,
-                }))
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(err),
-        }
-    }
-
-    pub fn from_meta(meta: &FileMetadata) -> Self {
-        match meta {
-            FileMetadata::File(f) => Self {
-                size: f.size(),
-                mtime_ns: f.mtime_ns(),
-                mode: f.mode() & 0o177_777,
-            },
-            FileMetadata::Symlink(s) => Self {
-                size: s.size(),
-                mtime_ns: s.mtime_ns(),
-                mode: s.mode() & 0o177_777,
-            },
-            FileMetadata::Dir(d) => Self {
-                size: 0,
-                mtime_ns: 0,
-                mode: d.mode() & 0o177_777,
-            },
-        }
-    }
-}
-
 /// Computed sync plan for a single checkout at `master_seq`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncPlan {
@@ -105,7 +50,7 @@ pub struct SyncPlan {
     pub master_seq: u64,
     pub plan_hash: [u8; 32],
     pub entries: Vec<PlanEntry>,
-    pub fingerprints: BTreeMap<CanonicalPath, Option<LocalFingerprint>>,
+    pub fingerprints: BTreeMap<CanonicalPath, Option<StatFingerprint>>,
 }
 
 impl SyncPlan {
@@ -113,7 +58,7 @@ impl SyncPlan {
         checkout_id: String,
         master_seq: u64,
         mut entries: Vec<PlanEntry>,
-        fingerprints: BTreeMap<CanonicalPath, Option<LocalFingerprint>>,
+        fingerprints: BTreeMap<CanonicalPath, Option<StatFingerprint>>,
     ) -> Self {
         entries.sort();
         entries.dedup();
@@ -185,7 +130,7 @@ pub struct SavedSyncPlan {
     pub master_seq: u64,
     pub plan_hash: [u8; 32],
     pub entries: Vec<PlanEntry>,
-    pub fingerprints: BTreeMap<CanonicalPath, Option<LocalFingerprint>>,
+    pub fingerprints: BTreeMap<CanonicalPath, Option<StatFingerprint>>,
 }
 
 impl SavedSyncPlan {

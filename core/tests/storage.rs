@@ -353,7 +353,7 @@ fn a_meta_row_from_a_different_schema_clears_and_rebuilds_cache_on_open() {
     let path = dir.path().join("index.redb");
     let ck = CheckoutId::master();
 
-    for unsupported in [1u16, 2u16, 3u16, 99u16] {
+    for unsupported in [1u16, 2u16, 3u16, 4u16, 99u16] {
         {
             let store = RedbStorage::open(&path).unwrap();
             store

@@ -94,7 +94,7 @@ All hashes are 32-byte BLAKE3 digests, strongly typed in memory (`ContentHash`, 
   - Empty directory hash is `BLAKE3("")`.
 
 ### 3.3 StatFingerprint & Racy-Clean Rule
-Each `META` row (`MetaRow`, schema v4) stores `FileMetadata`, an optional POSIX `StatFingerprint { dev, ino, size, mtime_ns, ctime_ns }`, and `observed_at_ns: i64`.
+Each `META` row (`MetaRow`, schema v5) stores `FileMetadata`, an optional POSIX `StatFingerprint { dev, ino, size, mtime_ns, ctime_ns }`, and `observed_at_ns: i64`.
 
 During rescans and event inspection, ArborSync skips re-hashing a regular file only when:
 1. All five `StatFingerprint` fields match the cached row, **and**
@@ -105,7 +105,7 @@ Symlinks are always re-read (`readlink`) because target strings are tiny and fas
 ### 3.4 Storage & Rebuildable Cache Schema
 State is stored in an embedded **redb** database (`index.redb` on master, `cache.redb` on slave), partitioned by `CheckoutId` (`""` on master, checkout id on slave):
 
-- **Cache tables** (rebuilt automatically from disk on `META_SCHEMA_VERSION = 4` mismatch): `META`, `DIR_NODES`, `CHILDREN`, `CONTENT_INDEX`.
+- **Cache tables** (rebuilt automatically from disk on `META_SCHEMA_VERSION = 5` mismatch): `META`, `DIR_NODES`, `CHILDREN`, `CONTENT_INDEX`.
 - **Durable sync-state tables**: `LAST_SYNCED`, `FSEVENTS_CURSORS`, `SYNCED_SEQ`, `SAVED_PLAN` (slave); `MASTER_SEQ`, `ENTRY_SEQ`, `TOMBSTONES`, `CHANGE_LOG`, `SLAVE_SYNCED_SEQ` (master).
 
 If `RedbStorage::open` detects an incompatible `META_SCHEMA_VERSION`, it drops and recreates the rebuildable cache tables cleanly without requiring manual migration.
@@ -257,6 +257,6 @@ Safe mode lets operators preview all pending sync actions before any local file 
    - Computes a deterministic **BLAKE3 plan hash** over `(checkout_id, master_seq, sorted [(path, action)])`, prints the human-readable plan report and hash, persists a `SavedSyncPlan { checkout_id, master_seq, plan_hash, local_fingerprints }` in `SAVED_PLAN`, and holds the checkout without mutating anything.
 
 2. **Verified live execution (subsequent `arborsync slave`)**:
-   - On startup, if `SAVED_PLAN` contains a saved plan for a checkout, the slave enters `VerifyingSaved` mode: it pulls the current changes from master and recomputes a fresh `SyncPlan` and local `LocalFingerprint { size, mtime_ns, mode }` map.
+   - On startup, if `SAVED_PLAN` contains a saved plan for a checkout, the slave enters `VerifyingSaved` mode: it pulls the current changes from master and recomputes a fresh `SyncPlan` and local `StatFingerprint { dev, ino, size, mtime_ns, ctime_ns }` map.
    - **Match**: If `saved.master_seq == fresh.master_seq`, `saved.plan_hash == fresh.plan_hash`, and all local fingerprints match, the slave clears `SAVED_PLAN`, transitions to `Live`, and executes the sync.
    - **Drift**: If either master (`master_seq`) or any local file changed since the `--safe` preview, the slave logs a warning with the updated plan, refreshes `SAVED_PLAN`, and **holds** the checkout without mutating disk until the operator re-reviews.

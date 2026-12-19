@@ -704,6 +704,161 @@ fn safe_mode_previews_without_mutating_executes_when_unchanged_and_holds_on_drif
     }
 }
 
+#[test]
+fn safe_mode_catches_same_size_same_mtime_local_rewrite() {
+    let sandbox = SyncSandbox::new();
+    let mut master = two_slave_master(&sandbox, MemoryContent::new());
+    master.sub_backup(&[("root", "/")]);
+
+    let (_, _) = commit_file_with(
+        &mut master,
+        BACKUP,
+        "root",
+        "/src/remote.txt",
+        b"from-master",
+        None,
+        None,
+    );
+
+    let local_alice = sandbox.add_checkout("dev-alice", "src");
+    let cfg_alice = sandbox.write_slave_config(
+        "dev-alice",
+        vec![CheckoutConfig {
+            id: "src".into(),
+            central: "/src".into(),
+            local: local_alice.to_string_lossy().into_owned(),
+        }],
+        vec![format_hex_key(&MASTER_PIN)],
+    );
+    let alice_db = local_alice.parent().unwrap().join("alice-safe-statfp.redb");
+    let ck_src = CheckoutId::new("src");
+
+    // 1. Write local file "aaaa" and capture its exact mtime T.
+    let edit_path = local_alice.join("edit.txt");
+    fs::write(&edit_path, b"aaaa").unwrap();
+    let st_before = fs::symlink_metadata(&edit_path).unwrap();
+    let saved_mtime = filetime::FileTime::from_last_modification_time(&st_before);
+
+    // 2. Run --safe preview.
+    let saved_before = {
+        let mut alice = TestSlave::new(
+            Slave::open_with_mode(
+                LoadedSlave::load(&cfg_alice).unwrap(),
+                RedbStorage::open(&alice_db).unwrap(),
+                true,
+            )
+            .unwrap(),
+            MemoryContent::new(),
+        );
+        let sub = alice.subscribe();
+        let sent = pump_pair(&sandbox, &mut master, ALICE, &mut alice, vec![sub]);
+        assert!(alice.safe_plans_ready(), "safe mode must finish computing plan");
+        assert!(
+            !sent.iter().any(|msg| matches!(msg, ProtocolMessage::Commit { .. })),
+            "safe mode must never send commits"
+        );
+        let plan = alice
+            .plans(Some("src"))
+            .into_iter()
+            .next()
+            .expect("plan for src");
+        let actions: BTreeMap<CanonicalPath, PlanAction> = plan
+            .entries
+            .iter()
+            .map(|e| (e.path.clone(), e.action))
+            .collect();
+        assert_eq!(actions.get(&p("/src/edit.txt")), Some(&PlanAction::PushEdit));
+        assert_eq!(actions.get(&p("/src/remote.txt")), Some(&PlanAction::Pull));
+        let persisted = alice
+            .storage()
+            .saved_plan(&ck_src)
+            .unwrap()
+            .expect("saved plan in redb");
+        master.disconnect(ALICE);
+        persisted
+    };
+
+    // 3. Overwrite with same-size "bbbb" and restore exact mtime = T (only ctime advances).
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    fs::write(&edit_path, b"bbbb").unwrap();
+    filetime::set_file_mtime(&edit_path, saved_mtime).unwrap();
+    let st_after = fs::symlink_metadata(&edit_path).unwrap();
+    assert_eq!(st_after.len(), 4);
+    assert_eq!(
+        filetime::FileTime::from_last_modification_time(&st_after),
+        saved_mtime
+    );
+
+    // 4. Start normally without --safe: StatFingerprint must detect the ctime/ino change
+    //    and keep Alice held without pushing "bbbb" or mutating local/master state.
+    {
+        let mut alice = TestSlave::new(
+            Slave::open_with_mode(
+                LoadedSlave::load(&cfg_alice).unwrap(),
+                RedbStorage::open(&alice_db).unwrap(),
+                false,
+            )
+            .unwrap(),
+            MemoryContent::new(),
+        );
+        let sub = alice.subscribe();
+        let sent = pump_pair(&sandbox, &mut master, ALICE, &mut alice, vec![sub]);
+
+        assert!(
+            alice.is_held("src"),
+            "normal start must stay held after same-size same-mtime local rewrite"
+        );
+        assert!(
+            !sent.iter().any(|msg| matches!(msg, ProtocolMessage::Commit { .. })),
+            "held slave must not push overwritten file"
+        );
+        assert!(
+            !sandbox.central_exists("src/edit.txt"),
+            "master must not receive unpreviewed 'bbbb' bytes"
+        );
+        assert!(
+            !local_alice.join("remote.txt").exists(),
+            "held slave must not mutate local checkout"
+        );
+        let saved_after = alice
+            .storage()
+            .saved_plan(&ck_src)
+            .unwrap()
+            .expect("updated saved plan in redb");
+        assert_eq!(saved_after.plan_hash, saved_before.plan_hash);
+        assert_ne!(
+            saved_after.fingerprints, saved_before.fingerprints,
+            "updated saved plan must record the new StatFingerprint"
+        );
+        master.disconnect(ALICE);
+    }
+
+    // 5. With no further changes, a subsequent normal start matches the updated saved plan and executes.
+    {
+        let mut alice = TestSlave::new(
+            Slave::open_with_mode(
+                LoadedSlave::load(&cfg_alice).unwrap(),
+                RedbStorage::open(&alice_db).unwrap(),
+                false,
+            )
+            .unwrap(),
+            MemoryContent::new(),
+        );
+        let sub = alice.subscribe();
+        let _ = pump_pair(&sandbox, &mut master, ALICE, &mut alice, vec![sub]);
+        let crawl_msgs = alice.finish_crawl().unwrap();
+        let _ = pump_pair(&sandbox, &mut master, ALICE, &mut alice, crawl_msgs);
+
+        assert!(!alice.is_held("src"), "normal start must go live when plan matches");
+        assert!(
+            alice.storage().saved_plan(&ck_src).unwrap().is_none(),
+            "SAVED_PLAN must be cleared once live sync starts"
+        );
+        assert_eq!(fs::read(local_alice.join("remote.txt")).unwrap(), b"from-master");
+        assert_eq!(sandbox.read_central("src/edit.txt"), b"bbbb");
+    }
+}
+
 // =========================================================================
 // Test 5: Rule 5 store lifecycle — TOMBSTONES and CHANGE_LOG tombstone rows
 //         empty cleanly once all synced checkouts advance past the deletes

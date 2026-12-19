@@ -22,7 +22,7 @@ use crate::path::{
     conflict_sidecar_path, find_on_disk_case_collision, is_case_insensitive_path,
     local_paths_overlap, resolve_disk_spelling, strip_central,
 };
-use crate::plan::{LocalFingerprint, PlanAction, PlanEntry, SavedSyncPlan, SyncPlan};
+use crate::plan::{PlanAction, PlanEntry, SavedSyncPlan, SyncPlan};
 use crate::protocol::{
     ChangeEntry, ChangeKind, CheckoutRef, ProtocolMessage, TransferFailure, TransferId,
     TransferOutcome, TransferResult,
@@ -421,7 +421,7 @@ impl Slave {
         all_paths.remove(&central);
 
         let mut entries: Vec<PlanEntry> = Vec::new();
-        let mut fingerprints: BTreeMap<CanonicalPath, Option<LocalFingerprint>> = BTreeMap::new();
+        let mut fingerprints: BTreeMap<CanonicalPath, Option<meta::StatFingerprint>> = BTreeMap::new();
 
         for path in all_paths {
             if is_reserved(&central, &path) {
@@ -495,7 +495,7 @@ impl Slave {
 
             if let Some(action) = action {
                 let host = self.host_for(checkout_id, &path)?;
-                let fp = LocalFingerprint::observe(&host).map_err(SlaveError::io(&host))?;
+                let fp = meta::StatFingerprint::from_path(&host).map_err(SlaveError::io(&host))?;
                 fingerprints.insert(path.clone(), fp);
                 entries.push(PlanEntry { path, action });
             }
