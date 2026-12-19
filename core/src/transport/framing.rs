@@ -384,10 +384,11 @@ fn control_summary(msg: &ProtocolMessage) -> String {
             checkout_id,
             entries,
             next_seq,
+            next_after_path,
             master_seq,
             truncated,
         } => format!(
-            "ChangesResponse checkout={checkout_id} entries={} next_seq={next_seq} master_seq={master_seq} truncated={truncated}",
+            "ChangesResponse checkout={checkout_id} entries={} next_seq={next_seq} next_after_path={next_after_path:?} master_seq={master_seq} truncated={truncated}",
             entries.len()
         ),
         ProtocolMessage::Commit { ops, .. } => {

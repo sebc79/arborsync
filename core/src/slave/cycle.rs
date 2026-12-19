@@ -80,7 +80,7 @@ pub(super) struct CheckoutCycle {
     /// path string for O(log N) subtree descendant queries.
     busy_paths: BTreeMap<String, u32>,
     /// Reference-counted set of non-directory busy paths (blocks descendants).
-    non_dir_busy: HashMap<String, u32>,
+    non_dir_busy: BTreeMap<String, u32>,
     /// Reference-counted structural roots (in-flight deletes/renames and queued
     /// rename hints) whose subtrees are protected from concurrent ops.
     structural_roots: BTreeMap<String, u32>,
@@ -135,7 +135,7 @@ impl CheckoutCycle {
             return false;
         }
         inc_btree(&mut self.busy_paths, path.as_str());
-        inc_hash(&mut self.non_dir_busy, path.as_str());
+        inc_btree(&mut self.non_dir_busy, path.as_str());
         true
     }
 
@@ -146,7 +146,7 @@ impl CheckoutCycle {
     pub(super) fn end_hashing(&mut self, path: &CanonicalPath) {
         if self.hashing.remove(path) {
             dec_btree(&mut self.busy_paths, path.as_str());
-            dec_hash(&mut self.non_dir_busy, path.as_str());
+            dec_btree(&mut self.non_dir_busy, path.as_str());
         }
     }
 
@@ -158,7 +158,7 @@ impl CheckoutCycle {
     ) {
         inc_btree(&mut self.busy_paths, path.as_str());
         if !sent.is_dir() {
-            inc_hash(&mut self.non_dir_busy, path.as_str());
+            inc_btree(&mut self.non_dir_busy, path.as_str());
         }
         self.in_flight.insert(id, InFlightOp::Announce { path, sent });
     }
@@ -171,7 +171,7 @@ impl CheckoutCycle {
         had_base_seq: bool,
     ) {
         inc_btree(&mut self.busy_paths, root.as_str());
-        inc_hash(&mut self.non_dir_busy, root.as_str());
+        inc_btree(&mut self.non_dir_busy, root.as_str());
         inc_btree(&mut self.structural_roots, root.as_str());
         self.in_flight.insert(
             id,
@@ -191,7 +191,7 @@ impl CheckoutCycle {
     ) {
         for p in [&from, &to] {
             inc_btree(&mut self.busy_paths, p.as_str());
-            inc_hash(&mut self.non_dir_busy, p.as_str());
+            inc_btree(&mut self.non_dir_busy, p.as_str());
             inc_btree(&mut self.structural_roots, p.as_str());
         }
         self.in_flight_renames += 1;
@@ -200,12 +200,12 @@ impl CheckoutCycle {
 
     pub(super) fn add_inbound(&mut self, path: &CanonicalPath) {
         inc_btree(&mut self.busy_paths, path.as_str());
-        inc_hash(&mut self.non_dir_busy, path.as_str());
+        inc_btree(&mut self.non_dir_busy, path.as_str());
     }
 
     pub(super) fn remove_inbound(&mut self, path: &CanonicalPath) {
         dec_btree(&mut self.busy_paths, path.as_str());
-        dec_hash(&mut self.non_dir_busy, path.as_str());
+        dec_btree(&mut self.non_dir_busy, path.as_str());
     }
 
     pub(super) fn take_in_flight(&mut self, id: TransferId) -> Option<InFlightOp> {
@@ -214,18 +214,18 @@ impl CheckoutCycle {
             InFlightOp::Announce { path, sent } => {
                 dec_btree(&mut self.busy_paths, path.as_str());
                 if !sent.is_dir() {
-                    dec_hash(&mut self.non_dir_busy, path.as_str());
+                    dec_btree(&mut self.non_dir_busy, path.as_str());
                 }
             }
             InFlightOp::Delete { root, .. } => {
                 dec_btree(&mut self.busy_paths, root.as_str());
-                dec_hash(&mut self.non_dir_busy, root.as_str());
+                dec_btree(&mut self.non_dir_busy, root.as_str());
                 dec_btree(&mut self.structural_roots, root.as_str());
             }
             InFlightOp::Rename { from, to } => {
                 for p in [from, to] {
                     dec_btree(&mut self.busy_paths, p.as_str());
-                    dec_hash(&mut self.non_dir_busy, p.as_str());
+                    dec_btree(&mut self.non_dir_busy, p.as_str());
                     dec_btree(&mut self.structural_roots, p.as_str());
                 }
                 self.in_flight_renames = self.in_flight_renames.saturating_sub(1);
@@ -288,14 +288,7 @@ impl CheckoutCycle {
     }
 
     pub(super) fn clear(&mut self) {
-        self.dirty.clear();
-        self.rename_hints.clear();
-        self.hashing.clear();
-        self.in_flight.clear();
-        self.busy_paths.clear();
-        self.non_dir_busy.clear();
-        self.structural_roots.clear();
-        self.in_flight_renames = 0;
+        *self = Self::default();
     }
 }
 
@@ -308,24 +301,6 @@ fn inc_btree(map: &mut BTreeMap<String, u32>, key: &str) {
 }
 
 fn dec_btree(map: &mut BTreeMap<String, u32>, key: &str) {
-    if let Some(count) = map.get_mut(key) {
-        if *count <= 1 {
-            map.remove(key);
-        } else {
-            *count -= 1;
-        }
-    }
-}
-
-fn inc_hash(map: &mut HashMap<String, u32>, key: &str) {
-    if let Some(count) = map.get_mut(key) {
-        *count += 1;
-    } else {
-        map.insert(key.to_string(), 1);
-    }
-}
-
-fn dec_hash(map: &mut HashMap<String, u32>, key: &str) {
     if let Some(count) = map.get_mut(key) {
         if *count <= 1 {
             map.remove(key);
@@ -485,7 +460,7 @@ impl Slave {
             if self
                 .checkouts
                 .get(&id)
-                .is_some_and(|ck| ck.cycle.has_pending_work())
+                .is_some_and(|ck| ck.cycle.has_pending_work() && !ck.is_catching_up())
             {
                 self.run_checkout_cycle(&id, &mut plan)?;
             }

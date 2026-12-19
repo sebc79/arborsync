@@ -407,6 +407,7 @@ fn directory_metadata_echo_is_silent_and_immediate_chmod_announces() {
             ProtocolMessage::GetChanges {
                 checkout_id: "bak".into(),
                 since_seq: seq0,
+                after_path: None,
                 max_bytes: arborsync_core::protocol::CHANGES_PAGE_MAX_BYTES,
             },
         )
@@ -445,6 +446,7 @@ fn directory_metadata_echo_is_silent_and_immediate_chmod_announces() {
             ProtocolMessage::GetChanges {
                 checkout_id: "bak".into(),
                 since_seq: seq1,
+                after_path: None,
                 max_bytes: arborsync_core::protocol::CHANGES_PAGE_MAX_BYTES,
             },
         )
@@ -623,6 +625,7 @@ fn inbound_pending_and_pending_pull_block_local_dirty_until_settled() {
             kind: ChangeKind::Present(pull_meta),
         }],
         next_seq: 1,
+        next_after_path: None,
         master_seq: 1,
         truncated: false,
     });
@@ -681,6 +684,7 @@ fn dir_change(path: &str, seq: u64) -> ProtocolMessage {
             kind: ChangeKind::Present(dir_meta()),
         }],
         next_seq: seq,
+        next_after_path: None,
         master_seq: seq,
         truncated: false,
     }

@@ -1548,8 +1548,13 @@ fn review3_probe_truncated_catchup_mixed_offline_edits() {
     assert_eq!(got.3, None, "master delete resurrected on truncated catch-up");
     assert_eq!(got.4, None, "offline slave delete lost on truncated catch-up");
     assert_eq!(got.5.as_deref(), Some("bob-created"));
-    assert_eq!(got.6.as_deref(), Some("bob-in-deleted-dir"), "new file in master-deleted dir lost");
+    assert_eq!(got.6, None, "new file in deleted folder must not be pushed to master");
     assert_eq!(got.7, None, "master-deleted dir child resurrected");
+    let bob_src = c.slave_checkout_paths(BOB, "src").1;
+    assert!(
+        walk_contains(&bob_src.join(RESERVED_CONFLICTS), b"bob-in-deleted-dir"),
+        "new file in master-deleted dir must be preserved in Bob's .arborsync-conflicts/"
+    );
 }
 
 #[test]
@@ -1566,16 +1571,17 @@ fn review3_probe_truncated_catchup_slave_edit_of_master_deleted_file() {
     c.connect_slave(BOB);
     c.quiesce_and_assert_converged(80);
     let bob_src = c.slave_checkout_paths(BOB, "src").1;
-    fn find(d: &Path, needle: &[u8]) -> Vec<PathBuf> { let mut v = vec![]; if let Ok(rd) = fs::read_dir(d) { for e in rd.flatten() { let p = e.path(); if p.is_dir() { v.extend(find(&p, needle)); } else if fs::read(&p).ok().as_deref() == Some(needle) { v.push(p); } } } v }
-    let central = find(&c.central_root, b"bob-edit");
-    let bob = find(&bob_src, b"bob-edit");
-    eprintln!("PROBE3 edit-vs-delete truncated: bob-edit bytes at master {central:?}, bob {bob:?}");
-    assert!(!central.is_empty() || !bob.is_empty(), "offline edit silently destroyed");
+    assert!(!c.central_root.join("src/contested.txt").exists(), "delete must win on central (truncated)");
+    assert!(!bob_src.join("contested.txt").exists(), "delete must win live on Bob (truncated)");
+    assert!(
+        walk_contains(&bob_src.join(RESERVED_CONFLICTS), b"bob-edit"),
+        "Bob's offline edit must be preserved in .arborsync-conflicts/ (truncated)"
+    );
 }
 
 #[test]
 fn review3_probe_incremental_vs_truncated_same_outcome() {
-    // Same offline history as above but without truncation: outcome should match.
+    // Same offline history as above without truncation: identical delete-wins outcome.
     let mut c = review_cluster();
     c.quiesce_and_assert_converged(20);
     c.local_write(Target::Master, &p("/src/contested.txt"), WriteKind::File(b"base"));
@@ -1587,8 +1593,12 @@ fn review3_probe_incremental_vs_truncated_same_outcome() {
     c.connect_slave(BOB);
     c.quiesce_and_assert_converged(80);
     let bob_src = c.slave_checkout_paths(BOB, "src").1;
-    fn find(d: &Path, needle: &[u8]) -> Vec<PathBuf> { let mut v = vec![]; if let Ok(rd) = fs::read_dir(d) { for e in rd.flatten() { let p = e.path(); if p.is_dir() { v.extend(find(&p, needle)); } else if fs::read(&p).ok().as_deref() == Some(needle) { v.push(p); } } } v }
-    eprintln!("PROBE3 edit-vs-delete incremental: bob-edit bytes at master {:?}, bob {:?}", find(&c.central_root, b"bob-edit"), find(&bob_src, b"bob-edit"));
+    assert!(!c.central_root.join("src/contested.txt").exists(), "delete must win on central (incremental)");
+    assert!(!bob_src.join("contested.txt").exists(), "delete must win live on Bob (incremental)");
+    assert!(
+        walk_contains(&bob_src.join(RESERVED_CONFLICTS), b"bob-edit"),
+        "Bob's offline edit must be preserved in .arborsync-conflicts/ (incremental)"
+    );
 }
 
 #[test]
@@ -1646,6 +1656,24 @@ fn review3_dir_move_case(by_alice: bool, truncate: bool) {
     let bob_src = c.slave_checkout_paths(BOB, "src").1;
     let mut b = vec![]; walk(&bob_src.join(".arborsync-conflicts"), &bob_src, &mut b);
     eprintln!("PROBE3 dir-move by_alice={by_alice} truncate={truncate}\n  master: {m:?}\n  bob conflicts: {b:?}");
+    assert!(!c.central_root.join("src/a").exists(), "a/ must not be resurrected on master");
+    assert!(!bob_src.join("a").exists(), "a/ must not remain live on Bob");
+    assert_eq!(
+        m,
+        vec![
+            "src/b/deleted.txt=base",
+            "src/b/edited.txt=base",
+            "src/b/untouched.txt=base",
+        ]
+    );
+    assert!(
+        b.iter().any(|s| s.contains("src/a/edited.txt") && s.ends_with("=bob-edit")),
+        "edited.txt must be in Bob's conflicts: {b:?}"
+    );
+    assert!(
+        b.iter().any(|s| s.contains("src/a/new.txt") && s.ends_with("=bob-new")),
+        "new.txt must be in Bob's conflicts: {b:?}"
+    );
 }
 
 #[test] fn review3_probe_offline_edit_in_master_moved_dir() { review3_dir_move_case(false, false); }

@@ -135,6 +135,7 @@ impl Master {
         peer: [u8; 32],
         checkout_id: String,
         since_seq: u64,
+        after_path: Option<CanonicalPath>,
         max_bytes: u32,
     ) -> Result<ProtocolMessage, MasterError> {
         let checkout = CheckoutName::new(&checkout_id);
@@ -147,10 +148,11 @@ impl Master {
             .read_changes_since(
                 &session.central,
                 since_seq,
+                after_path.as_ref(),
                 max_bytes.clamp(1, CHANGES_PAGE_MAX_BYTES),
             )
             .map_err(MasterError::index)?;
-        let confirmed_seq = if page.entries.is_empty() && !page.truncated {
+        let confirmed_seq = if page.entries.is_empty() && !page.truncated && after_path.is_none() {
             page.next_seq
         } else {
             since_seq.min(page.master_seq)
@@ -163,6 +165,7 @@ impl Master {
             checkout_id,
             entries: page.entries,
             next_seq: page.next_seq,
+            next_after_path: page.next_after_path,
             master_seq: page.master_seq,
             truncated: page.truncated,
         })

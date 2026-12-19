@@ -85,6 +85,7 @@ fn measure(n: usize) {
                 checkout_id: "src".into(),
                 entries: vec![],
                 next_seq: 0,
+                next_after_path: None,
                 master_seq: 0,
                 truncated: false,
             })

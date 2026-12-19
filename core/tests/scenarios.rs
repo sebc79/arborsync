@@ -33,6 +33,7 @@ fn fetch_changes(
                 ProtocolMessage::GetChanges {
                     checkout_id: checkout_id.into(),
                     since_seq,
+                    after_path: None,
                     max_bytes: arborsync_core::protocol::CHANGES_PAGE_MAX_BYTES,
                 },
             )
@@ -356,6 +357,7 @@ fn slave_rescan_then_reconcile_announces_a_file_the_watcher_never_saw() {
         checkout_id: "src".into(),
         entries: vec![],
         next_seq: 0,
+        next_after_path: None,
         master_seq: 0,
         truncated: false,
     });

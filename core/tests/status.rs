@@ -241,6 +241,7 @@ fn slave_changes_and_root_report_increment_counters() {
             checkout_id: "src".into(),
             entries: Vec::new(),
             next_seq: 0,
+            next_after_path: None,
             master_seq: 0,
             truncated: false,
         })

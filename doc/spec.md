@@ -1,4 +1,4 @@
-# ArborSync Protocol & Data Specification (v10)
+# ArborSync Protocol & Data Specification (v11)
 
 This document is the normative specification for ArborSync's architecture, data model, wire protocol, merge semantics, content-addressed transfer layer, apply safety, and preview mode.
 
@@ -133,30 +133,41 @@ Master never pushes unbounded per-file queues to slaves. Instead:
 1. When master commits a mutation under a subscribed slave's prefix (from another slave or master-local disk), master marks that slave dirty and emits a single coalesced **`ChangesAvailable { master_seq }`** wake-up.
 2. On `SubscribeAck { checkouts, master_seq }` or `ChangesAvailable { master_seq }`, if `master_seq > checkout.synced_seq` and no `GetChanges` is currently in flight for that checkout, the slave pulls changes via:
    ```
-   GetChanges { checkout_id, since_seq, max_bytes }
+   GetChanges { checkout_id, since_seq, after_path, max_bytes }
    ```
    with `max_bytes = CHANGES_PAGE_MAX_BYTES` (`1 MiB`, clamped by master to `1..=1 MiB`). At most **one** `GetChanges` is outstanding per checkout at any time.
-3. Master scans `CHANGE_LOG` for `since_seq < seq <= master_seq` filtered to `checkout.central`, capping encoded entry bytes to `max_bytes` (always including at least one entry if present), confirms `SLAVE_SYNCED_SEQ[(peer, checkout_id)]` monotonically (`next_seq` when `entries` is empty and `!truncated`, otherwise `since_seq.min(master_seq)`), runs tombstone GC, and replies:
+3. Master reads a consistent MVCC byte-capped page (always including at least one entry if one exists in range) and replies:
    ```
-   ChangesResponse { checkout_id, entries: Vec<ChangeEntry>, next_seq, master_seq, truncated }
+   ChangesResponse { checkout_id, entries: Vec<ChangeEntry>, next_seq, next_after_path, master_seq, truncated }
    ```
-   where each `ChangeEntry` is `{ path, seq, kind: Present(FileMetadata) | Deleted }`.
-4. Pages are applied strictly in arrival order. When another page is needed (`next_seq < known_master_seq`), the slave emits the next `GetChanges { checkout_id, since_seq: next_seq, max_bytes }` **before** applying the received page so the next round trip overlaps local apply while preserving the at-most-one-in-flight invariant.
-5. Within each received page, the slave applies directories shallowest-first, files/symlinks next, and deletes deepest-first, then advances and persists `SYNCED_SEQ[checkout_id] = next_seq`.
+   where each `ChangeEntry` is `{ path, seq, kind: Present(FileMetadata) | Deleted }`:
+   - **Incremental (`since_seq > 0`, `after_path: None`)**: Master scans `CHANGE_LOG` for `since_seq < seq <= master_seq` filtered to `checkout.central`, returning `next_after_path: None` and `truncated: since_seq < oldest_retained_seq`.
+   - **Path-ordered prefix snapshot (`since_seq == 0`)**: Master ranges live `META` strictly under `checkout.central` (never scanning `CHANGE_LOG` or paths outside `checkout.central`) starting strictly after `after_path` (if `Some`), looking up each path's `ENTRY_SEQ` in the same read transaction. If capped by `max_bytes`, master returns `next_seq: 0, next_after_path: Some(last_path)`; once the prefix is exhausted, master returns `next_seq: master_seq, next_after_path: None`.
+   - Master confirms `SLAVE_SYNCED_SEQ[(peer, checkout_id)]` monotonically (`next_seq` when `entries` is empty, `!truncated`, and `after_path.is_none()`; otherwise `since_seq.min(master_seq)`) and runs tombstone GC.
+4. Pages are applied strictly in arrival order. When another page is needed (`next_after_path.is_some()` during a snapshot, or `next_seq < known_master_seq` during incremental catch-up), the slave emits the next `GetChanges` **before** applying the received page so the next round trip overlaps local apply while preserving the at-most-one-in-flight invariant.
+5. While catch-up or a snapshot is in flight (including initial reconnect catch-up), outbound local commits and initial rescans for that checkout wait until catch-up settles so offline local changes under deleted folders never race ahead of master deletes.
 
-### 4.3 Feed-Only Reconciliation & Seq-Tagged `RootReport`/`RootAck`
-The pull-based change feed (`GetChanges` / `ChangesResponse`) is the **sole** reconciliation mechanism. Because `CHANGE_LOG` is strictly 1:1 compacted per path and GC never removes live entries, reading from `since_seq = 0` yields a complete, bounded, paginated snapshot of every live entry under `checkout.central`.
+### 4.3 Unified Entry Decision, O(page) Re-Snapshot & Seq-Tagged `RootReport`/`RootAck`
+The pull-based change feed (`GetChanges` / `ChangesResponse`) is the **sole** reconciliation mechanism, and **every** feed entry — whether incremental or from a re-snapshot — is decided by **one** unified rule of `(entry, LAST_SYNCED row, local state)` with no snapshot-specific apply branches:
 
-A slave initiates a **Feed Snapshot from `seq = 0`** in four cases:
+- **`ChangeKind::Present(meta)` with `entry.seq > 0 && last_synced.base_seq == Some(entry.seq)`** (master unchanged since this slave synced it): apply nothing; inspect local state and mark dirty to push if local was edited or deleted offline (or refresh `META` if already equal to `last_synced`).
+- **`ChangeKind::Present(meta)` with `entry.seq != last_synced.base_seq`** (master changed it, or slave never synced it): run the standard inbound merge rules (§5.1).
+- **`ChangeKind::Deleted`** (both real incremental tombstones and snapshot-missing deletes synthesized by the merge-join): apply the unified delete-wins rule (§5.2).
+
+A slave initiates a **Path-Ordered Re-Snapshot (`since_seq = 0`)** in four cases:
 1. **Initial sync** (`synced_seq == 0`).
-2. **Lagging past tombstone GC**: If `0 < since_seq < oldest_retained_seq`, master replies `ChangesResponse { truncated: true, .. }`, and the slave immediately starts a feed snapshot from `since_seq = 0`.
+2. **Lagging past tombstone GC**: If `0 < since_seq < oldest_retained_seq`, master replies `ChangesResponse { truncated: true, .. }`, and the slave immediately starts a snapshot from `since_seq = 0, after_path: None`.
 3. **Genuine local drift**: Slaves send seq-tagged `RootReport { checkout_id, path, root, seq: synced_seq }`. Master checks `matched = (seq == master_seq && roots_match(root, master_root))` (skipping subtree root lookup when `seq != master_seq`) and replies `RootAck { checkout_id, path, matched, seq: master_seq }`.
    - `ack.seq > checkout.synced_seq`: master is ahead; pull incrementally from `synced_seq` (no snapshot).
    - `matched && ack.seq == checkout.synced_seq`: converged; master records `SLAVE_SYNCED_SEQ[(peer, checkout_id)] = master_seq` and runs tombstone GC.
-   - `!matched && ack.seq == checkout.synced_seq` while the checkout is idle: initiate a feed snapshot from `since_seq = 0` (at most once per `seq`).
-4. **`--safe` preview/verification**: Builds the `SyncPlan` from incremental feed pages or a `safe_only` feed snapshot from `since_seq = 0` (including on `truncated: true`) without mutating disk or sending commits.
+   - `!matched && ack.seq == checkout.synced_seq` while the checkout is idle: initiate a snapshot from `since_seq = 0, after_path: None` (at most once per `seq`).
+4. **`--safe` preview/verification**: Builds the `SyncPlan` from incremental feed pages or a path-ordered snapshot (`since_seq = 0`) without mutating disk or sending commits.
 
-During a live feed snapshot, the slave tracks all `Present` paths in `seen`, preserves local edits/deletes when master is still at `last_synced`, and on completion sweeps local indexed paths absent from `seen` (dropping unchanged synced entries child-before-parent, marking new/modified entries dirty to commit), advances `synced_seq = master_seq`, and confirms convergence via `RootReport`.
+**O(page) streaming merge-join during re-snapshot**: The slave keeps only `start_seq` (captured on page 1 from `master_seq`) and `merge_cursor: Option<CanonicalPath>` — no checkout-sized `seen` set or absent-path buffer:
+1. For each page `(entries, next_after_path)`, the slave reads only the `LAST_SYNCED` slice under `checkout.central` in `(merge_cursor, next_after_path]` (or all remaining rows on the final page where `next_after_path` is `None`).
+2. A two-pointer merge-join in path order pairs matching `(entry, Some(ls_row))`, passes new master paths as `(entry, None)`, and synthesizes `(ChangeEntry { path, seq: 0, kind: Deleted }, Some(ls_row))` for any `LAST_SYNCED` path absent from the master page.
+3. The page batch is sorted (directories shallowest-first, files/symlinks next, deletes deepest-first) and executed through the single unified entry decision function, then `merge_cursor` advances to `next_after_path`.
+4. On the final page (`next_after_path == None`), any remaining local `META` path under `checkout.central` with no `LAST_SYNCED` row is genuinely new (deleted directories and their contents were already moved to `.arborsync-conflicts/` and removed) and is marked dirty to commit. The slave persists `SYNCED_SEQ = start_seq`, pulls an incremental `GetChanges(start_seq)` tail if `known_master_seq > start_seq`, runs any deferred reconnect rescan, and confirms convergence via `RootReport`.
 
 ### 4.4 Unified `Commit` & Seq-Only CAS
 All slave-to-master mutations use a single control message:
@@ -201,26 +212,31 @@ On master `Commit` when `base_seq != ENTRY_SEQ[path]`, `merge_cas(base, live, ne
 
 On slave inbound `ChangeKind::Present`: identical `FileNode` refreshes `last_synced` (`NoopRefresh`); matching kind and content updates metadata only (`ApplyMetaOnly`); local unchanged from `last_synced` applies cleanly (`Apply`); if master changed only metadata while slave has unsynced local content edits, slave defers (`DeferToLocalContent`) and commits so master's `merge_cas` merges both cleanly; otherwise slave preserves a conflict sidecar and applies master's entry (`SidecarThenApply`).
 
-### 5.2 Delete Semantics (`DropLocal` & Unindexed Preservation)
-- **`DropLocal`**: When master deleted a path (`ChangeKind::Deleted` or absent in a feed snapshot) and `local` matches `last_synced` (node or content hash) or is a directory, the slave removes the local entry cleanly without creating a sidecar.
-- **Concurrent edit vs. delete**: When master deleted a previously synced path (`last_synced.is_some()`) and `local` was modified to different content, the slave preserves the local content as a conflict sidecar and removes the live path (master wins).
-- **Never delete unindexed entries**: If `last_synced` is `None` (a newly created local file/directory, or a path recreated locally right after a local rename/delete), a remote `ChangeKind::Deleted` **never** deletes the unindexed local entry; it remains on disk to be committed to master.
+### 5.2 Delete Semantics (Delete Wins Over Offline Edits & New Files in Deleted Folders)
+Incremental tombstones and snapshot-synthesized deletes follow the exact same rule:
+- **Unchanged local entry**: When master deleted a previously synced path (`last_synced.is_some()`) and the local file or symlink matches `last_synced` (node or content hash), the slave deletes the local copy cleanly without creating a sidecar and clears its index and `LAST_SYNCED` state.
+- **Delete wins over offline edit**: When master deleted a previously synced file or symlink that the slave edited offline (local differs from `last_synced`), the slave moves the local version into `.arborsync-conflicts/` (preserving its relative path), deletes the live path, and clears its index, `LAST_SYNCED`, and pending dirty state. The delete stands and nothing is resurrected on master.
+- **New files in a deleted or moved folder**: When master deleted a previously synced directory, the slave moves **all** remaining local files and symlinks inside it that differ from `LAST_SYNCED` or have no `LAST_SYNCED` row (including newly created offline files and non-UTF-8 entries) into `.arborsync-conflicts/` preserving their relative paths, then removes the entire directory tree and clears all index, `LAST_SYNCED`, and dirty state under that prefix. Those files are **not** pushed and the folder is **not** recreated on master.
+- **Unindexed standalone files outside deleted folders**: If `last_synced` is `None` for a standalone path (not inside a deleted directory), a remote `ChangeKind::Deleted` does not delete the unindexed local entry; it remains on disk to be committed to master.
 
 ### 5.3 Conflict Sidecars
-- On any content/kind conflict (via `TransferOutcome::Rejected` on push or incoming divergence on pull), **master wins the live path**.
+- On any content/kind conflict (via `TransferOutcome::Rejected` on push, incoming divergence on pull, or delete-wins under §5.2), **master wins the live path**.
 - The losing local copy is preserved atomically under:
   ```
   <checkout>/.arborsync-conflicts/<relative_path>.<first_12_hex_of_content_hash>
   ```
 - Conflict sidecars live inside the reserved `.arborsync-conflicts` tree and are never synced back to master.
 
+### 5.4 Moves
+Changes do not follow moves. A folder or file move is treated as a delete at the old path plus creates at the new path; offline edits, new files, and deletes under the old path follow §5.2 (offline edits and new files under the old path are preserved in `.arborsync-conflicts/`, nothing is recreated at the old path, and an offline delete inside a moved folder is lost so the file reappears under the new folder).
+
 ---
 
-## 6. Content-Addressed FastCDC Transfers (Protocol v10)
+## 6. Content-Addressed FastCDC Transfers (Protocol v11)
 
 ### 6.1 Wire Framing & Limits
-- `PROTOCOL_VERSION = 10`, `PROTOCOL_PREAMBLE = b"arborsync-v10"`.
-- Control stream: `u32be length || bincode(Envelope { version: 10, msg: ProtocolMessage })`. Maximum frame size: **`MAX_CONTROL_FRAME = 2 MiB`** (`CHANGES_PAGE_MAX_BYTES = 1 MiB`). Oversized frames, mismatched versions, or trailing bytes terminate the connection.
+- `PROTOCOL_VERSION = 11`, `PROTOCOL_PREAMBLE = b"arborsync-v11"`.
+- Control stream: `u32be length || bincode(Envelope { version: 11, msg: ProtocolMessage })`. Maximum frame size: **`MAX_CONTROL_FRAME = 2 MiB`** (`CHANGES_PAGE_MAX_BYTES = 1 MiB`). Oversized frames, mismatched versions, or trailing bytes terminate the connection.
 - Bulk stream: `u32be header_len || bincode(BulkHeader { content_hash, chunk_count, size }) || framed_chunks...`.
   - Transport chunks are `u32be len || bytes` (`len <= MAX_BULK_CHUNK = 16 MiB`) whose concatenation has exact length `header.size` and contains chunk records `ChunkHash[32] || u32be chunk_len || chunk_bytes[chunk_len]` (`CHUNK_RECORD_HEADER_LEN = 36`).
 
@@ -287,7 +303,7 @@ Safe mode lets operators preview all pending sync actions before any local file 
 
 1. **Read-only preview (`arborsync slave --safe`)**:
    - Connects to master, subscribes, and pulls all pending `ChangesResponse` pages without mutating disk, advancing `synced_seq`, or sending any `BlobOffer` or `Commit`.
-   - Walks each checkout's local tree and computes a deterministic `SyncPlan` classifying every differing path into one of six actions: `PULL`, `DELETE_LOCAL`, `UPDATE_MODE`, `CONFLICT`, `PUSH_EDIT`, `PUSH_DELETE`.
+   - Walks each checkout's local tree and computes a deterministic `SyncPlan` classifying every differing path into one of six actions: `PULL`, `DELETE_LOCAL`, `UPDATE_MODE`, `CONFLICT`, `PUSH_EDIT`, `PUSH_DELETE` (using the same unified §5.1/§5.2 delete-wins and new-file-in-deleted-folder `CONFLICT` rules for both incremental and snapshot feeds).
    - Computes a deterministic **BLAKE3 plan hash** over `(checkout_id, sorted [(path, action, seq)])` — where `seq` is the master `ChangeEntry.seq` for master-driven entries (`PULL`, `UPDATE_MODE`, `CONFLICT`, tombstone `DELETE_LOCAL`, and `DeferToLocalContent` `PUSH_EDIT`; `None` for snapshot-sweep `DELETE_LOCAL` after tombstone GC) or `LAST_SYNCED.base_seq` for local pushes (`PUSH_EDIT`, `PUSH_DELETE`) — captures each planned path's `Option<StatFingerprint>` (`{ dev, ino, size, mtime_ns, ctime_ns }`), prints the human-readable plan report and hash, persists `SavedSyncPlan { plan_hash, entries, fingerprints }` in `SAVED_PLAN`, and holds the checkout without mutating anything.
 
 2. **Verified live execution (subsequent `arborsync slave`)**:

@@ -20,6 +20,7 @@ fn snap_resp(entries: Vec<ChangeEntry>, next_seq: u64, master_seq: u64) -> Proto
         checkout_id: "src".into(),
         entries,
         next_seq,
+        next_after_path: None,
         master_seq,
         truncated: false,
     }
@@ -93,27 +94,27 @@ fn take_rescan_stats_announces_every_file_in_a_wide_directory() {
 }
 
 #[test]
-fn snapshot_sweep_does_not_drop_offline_edited_file_and_announces_cas() {
+fn snapshot_delete_wins_over_offline_edit_and_moves_to_conflicts() {
     let sandbox = SyncSandbox::new();
     let mut slave = alice_slave(&sandbox, MemoryContent::new());
     slave.seed_remote_file("src", "/src/hello.txt", b"hello");
-    // Modify locally while offline before snapshot runs.
-    std::fs::write(slave.local("src").join("hello.txt"), b"edited-offline").unwrap();
+    // Modify locally while offline before snapshot runs (master deleted hello.txt).
+    let local = slave.local("src");
+    std::fs::write(local.join("hello.txt"), b"edited-offline").unwrap();
 
     let seq = slave.synced_seq("src").unwrap();
     let reqs = slave.send(root_ack("src", "/src", false, seq));
     assert!(matches!(
         &reqs[..],
-        [ProtocolMessage::GetChanges { checkout_id, since_seq: 0, .. }] if checkout_id == "src"
+        [ProtocolMessage::GetChanges { checkout_id, since_seq: 0, after_path: None, .. }] if checkout_id == "src"
     ));
     let out = slave.send_and_drain(snap_resp(vec![], seq, seq));
     let out = slave.settle_offers(out);
-    assert!(out.iter().any(|m| matches!(
-        m,
-        ProtocolMessage::Commit { ops, .. }
-            if ops.len() == 1 && ops[0].path == p("/src/hello.txt") && ops[0].base_seq.is_some()
-    )));
-    assert_eq!(std::fs::read(slave.local("src").join("hello.txt")).unwrap(), b"edited-offline");
+    assert!(out.iter().all(|m| !matches!(m, ProtocolMessage::Commit { .. })));
+    assert!(!local.join("hello.txt").exists());
+    assert!(slave.meta("src", &p("/src/hello.txt")).unwrap().is_none());
+    let sc = conflict_sidecar_path(&local, &p("/src/hello.txt"), &hash_bytes(b"edited-offline"));
+    assert_eq!(std::fs::read(&sc).unwrap(), b"edited-offline");
 }
 
 #[test]
@@ -264,21 +265,23 @@ fn snapshot_does_not_overwrite_offline_edit_or_unwalked_local_file_without_sidec
     std::fs::write(local.join("doc.txt"), v3).unwrap();
     std::fs::write(local.join("unwalked.txt"), local_bytes).unwrap();
 
+    let s1 = slave.alloc_seq();
+    let s2 = slave.alloc_seq();
     let _ = slave.send(snap_resp(
         vec![
             ChangeEntry {
                 path: p("/src/doc.txt"),
-                seq: 1,
+                seq: s1,
                 kind: ChangeKind::Present(file_meta_at(v2, MTIME + 1, 0o100644)),
             },
             ChangeEntry {
                 path: p("/src/unwalked.txt"),
-                seq: 2,
+                seq: s2,
                 kind: ChangeKind::Present(file_meta(master_bytes)),
             },
         ],
-        2,
-        2,
+        s2,
+        s2,
     ));
 
     let doc_sidecar = conflict_sidecar_path(&local, &p("/src/doc.txt"), &hash_bytes(v3));

@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, HashSet};
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
 
 use crate::crawl::{RescanStat, RescanStated, RescanWalk, STEP_BUDGET, WalkError, Walked};
 use crate::hashing::{HashKey, HashPlan};
@@ -7,15 +8,22 @@ use crate::merkle::file_node;
 use crate::meta::{self, FileMetadata, Inspected, Observation};
 use crate::path::{CanonicalPath, canonical_to_host, strip_central};
 use crate::protocol::{CHANGES_PAGE_MAX_BYTES, ChangeEntry, ChangeKind, ProtocolMessage};
-use crate::storage::CheckoutId;
+use crate::storage::{CheckoutId, LastSyncedRow};
 
 use super::cycle::DirtyMode;
-use super::{PlanGate, Reply, Slave, SlaveError, SlaveStep, SnapshotState, is_reserved};
+use super::{
+    PlanGate, Reply, SidecarPolicy, Slave, SlaveError, SlaveStep, SnapshotState, is_reserved,
+};
 
-pub(super) fn get_changes_msg(checkout_id: &str, since_seq: u64) -> ProtocolMessage {
+pub(super) fn get_changes_msg(
+    checkout_id: &str,
+    since_seq: u64,
+    after_path: Option<CanonicalPath>,
+) -> ProtocolMessage {
     ProtocolMessage::GetChanges {
         checkout_id: checkout_id.into(),
         since_seq,
+        after_path,
         max_bytes: CHANGES_PAGE_MAX_BYTES,
     }
 }
@@ -195,6 +203,7 @@ impl Slave {
                 ck.changes_in_flight = false;
                 ck.snapshot = None;
                 ck.pending_root_report = false;
+                ck.rescan_after_catchup = false;
                 ck.last_snapshot_seq = None;
                 (ck.id.clone(), ck.synced_seq)
             };
@@ -226,18 +235,19 @@ impl Slave {
         }
 
         for id in &live_ids {
-            out.extend(self.maybe_request_changes(id));
-            self.start_rescan(id)?;
+            if let Some(req) = self.maybe_request_changes(id) {
+                out.push(req);
+                self.checkouts.get_mut(id).unwrap().rescan_after_catchup = true;
+            } else {
+                self.start_rescan(id)?;
+            }
         }
         let plan = self.step_crawl(STEP_BUDGET)?;
         self.pending_hash.extend(plan.hash);
         for id in &live_ids {
             if self.crawl.rescanning(id) {
                 let ck = self.checkouts.get(id).unwrap();
-                if !ck.changes_in_flight
-                    && ck.snapshot.is_none()
-                    && ck.known_master_seq <= ck.synced_seq
-                {
+                if !ck.is_catching_up() {
                     out.push(self.root_report(id, &ck.id, &ck.central, ck.synced_seq)?);
                 }
             }
@@ -252,12 +262,20 @@ impl Slave {
         synced_seq: u64,
         master_seq: u64,
     ) -> Option<ProtocolMessage> {
+        self.pull_changes(checkout_id, synced_seq, master_seq)
+    }
+
+    fn pull_changes(
+        &mut self,
+        checkout_id: &str,
+        synced_seq: u64,
+        target_seq: u64,
+    ) -> Option<ProtocolMessage> {
         if synced_seq == 0 {
-            self.start_snapshot(checkout_id, master_seq)
-        } else {
-            self.checkouts.get_mut(checkout_id)?.changes_in_flight = true;
-            Some(get_changes_msg(checkout_id, synced_seq))
+            return self.start_snapshot(checkout_id, target_seq);
         }
+        self.checkouts.get_mut(checkout_id)?.changes_in_flight = true;
+        Some(get_changes_msg(checkout_id, synced_seq, None))
     }
 
     pub(super) fn start_snapshot(
@@ -269,24 +287,34 @@ impl Slave {
         ck.known_master_seq = ck.known_master_seq.max(target_seq);
         ck.snapshot = Some(SnapshotState::default());
         ck.changes_in_flight = true;
-        Some(get_changes_msg(checkout_id, 0))
+        Some(get_changes_msg(checkout_id, 0, None))
     }
 
     pub(super) fn maybe_request_changes(&mut self, checkout_id: &str) -> Option<ProtocolMessage> {
-        let ck = self.checkouts.get_mut(checkout_id)?;
-        if !ck.plan_gate.is_live()
-            || ck.changes_in_flight
-            || ck.snapshot.is_some()
-            || ck.known_master_seq <= ck.synced_seq
-        {
-            return None;
+        let (synced_seq, target_seq) = {
+            let ck = self.checkouts.get(checkout_id)?;
+            if ck.is_catching_up() || ck.known_master_seq <= ck.synced_seq {
+                return None;
+            }
+            (ck.synced_seq, ck.known_master_seq)
+        };
+        self.pull_changes(checkout_id, synced_seq, target_seq)
+    }
+
+    pub(super) fn advance_synced_seq(
+        &mut self,
+        checkout_id: &str,
+        seq: u64,
+    ) -> Result<(), SlaveError> {
+        if let Some(ck) = self.checkouts.get_mut(checkout_id) {
+            if seq > ck.synced_seq {
+                ck.synced_seq = seq;
+                self.store
+                    .set_synced_seq(&ck.id, seq)
+                    .map_err(SlaveError::index)?;
+            }
         }
-        if ck.synced_seq == 0 {
-            let target_seq = ck.known_master_seq;
-            return self.start_snapshot(checkout_id, target_seq);
-        }
-        ck.changes_in_flight = true;
-        Some(get_changes_msg(checkout_id, ck.synced_seq))
+        Ok(())
     }
 
     pub(super) fn root_report(
@@ -375,9 +403,7 @@ impl Slave {
             return Ok(());
         };
         if !ck.pending_root_report
-            || !ck.plan_gate.is_live()
-            || ck.changes_in_flight
-            || ck.snapshot.is_some()
+            || ck.is_catching_up()
             || ck.known_master_seq > ck.synced_seq
             || self.is_checkout_busy(checkout_id)
         {
@@ -395,128 +421,107 @@ impl Slave {
         Ok(())
     }
 
-    pub(super) fn apply_change_batch(
+    /// Apply a batch of `(ChangeEntry, Option<LastSyncedRow>)` through the single
+    /// unified entry decision rule (used identically for incremental catch-up and
+    /// re-snapshot).
+    fn apply_change_batch(
         &mut self,
         checkout_id: &str,
-        mut entries: Vec<ChangeEntry>,
-        is_snapshot: bool,
+        mut entries: Vec<(ChangeEntry, Option<LastSyncedRow>)>,
     ) -> Result<Result<Vec<ProtocolMessage>, String>, SlaveError> {
-        // Apply directories shallowest-first before files/symlinks, and deletes deepest-first.
-        entries.sort_by_key(|e| match &e.kind {
+        entries.sort_by_key(|(e, _)| match &e.kind {
             ChangeKind::Present(m) if m.is_dir() => (0u8, e.path.depth(), e.seq),
             ChangeKind::Present(_) => (1u8, e.path.depth(), e.seq),
             ChangeKind::Deleted => (2u8, usize::MAX - e.path.depth(), e.seq),
         });
         let central = self.checkout(checkout_id)?.central.clone();
         let mut out = Vec::new();
-        for entry in entries {
-            match entry.kind {
-                ChangeKind::Present(meta) => {
-                    if is_snapshot {
-                        if let Some(snap) = self
-                            .checkouts
-                            .get_mut(checkout_id)
-                            .and_then(|ck| ck.snapshot.as_mut())
-                        {
-                            snap.seen.insert(entry.path.clone());
-                        }
-                        if self.reserved_inbound(checkout_id, &entry.path)? {
-                            continue;
-                        }
-                        if self.handle_snapshot_unchanged_master(
-                            checkout_id,
-                            &central,
-                            &entry.path,
-                            &meta,
-                            entry.seq,
-                        )? {
-                            continue;
-                        }
-                    }
-                    let step = self.apply_remote_present(
-                        checkout_id.to_string(),
-                        entry.path,
-                        meta,
-                        entry.seq,
-                    )?;
-                    match step {
-                        SlaveStep::Reply(Reply::Send(msgs)) => out.extend(msgs),
-                        SlaveStep::Reply(Reply::Hangup { reason }) => return Ok(Err(reason)),
-                        SlaveStep::Reply(Reply::Bulk(_)) | SlaveStep::FulfillBulk { .. } => {}
-                    }
-                }
-                ChangeKind::Deleted => {
-                    if is_snapshot {
-                        if let Some(snap) = self
-                            .checkouts
-                            .get_mut(checkout_id)
-                            .and_then(|ck| ck.snapshot.as_mut())
-                        {
-                            snap.seen.remove(&entry.path);
-                            snap.absent_synced.retain(|(p, _, _)| p != &entry.path);
-                        }
-                    }
-                    let basis = match self.last_synced(checkout_id, &entry.path)? {
-                        Some(basis) => basis,
-                        None if entry.path == central => crate::hash::FileNode::ZERO,
-                        None => continue,
-                    };
-                    if let Reply::Send(msgs) =
-                        self.apply_remote_deleted(checkout_id.to_string(), entry.path, basis)?
-                    {
-                        out.extend(msgs);
-                    }
-                }
+        for (entry, last_synced) in entries {
+            if let Err(reason) =
+                self.apply_feed_entry(checkout_id, &central, entry, last_synced, &mut out)?
+            {
+                return Ok(Err(reason));
             }
         }
         Ok(Ok(out))
     }
 
-    /// During a feed snapshot, check if master is still at `last_synced` while
-    /// the slave modified or deleted `path` locally. Returns `true` if handled
-    /// locally (deferred to push/delete) so `on_announce` should not clobber it.
-    fn handle_snapshot_unchanged_master(
+    fn apply_feed_entry(
         &mut self,
         checkout_id: &str,
         central: &CanonicalPath,
-        path: &CanonicalPath,
-        master_meta: &FileMetadata,
-        entry_seq: u64,
-    ) -> Result<bool, SlaveError> {
-        let Some(row) = self.last_synced_row(checkout_id, path)? else {
-            return Ok(false);
-        };
-        let master_node = file_node(master_meta);
-        if row.node != master_node || row.base_seq.is_some_and(|b| entry_seq > b) {
-            return Ok(false);
+        entry: ChangeEntry,
+        last_synced: Option<LastSyncedRow>,
+        out: &mut Vec<ProtocolMessage>,
+    ) -> Result<Result<(), String>, SlaveError> {
+        if is_reserved(central, &entry.path) {
+            return Ok(Ok(()));
         }
-        let live_meta = match self.inspect_path_fast(checkout_id, path)? {
-            Some(meta) => meta,
-            None => {
-                if path != central {
-                    if let Some(snap) = self
-                        .checkouts
-                        .get_mut(checkout_id)
-                        .and_then(|ck| ck.snapshot.as_mut())
-                    {
-                        snap.absent_synced
-                            .push((path.clone(), row.meta, row.base_seq));
+        match entry.kind {
+            ChangeKind::Present(meta) => {
+                if entry.seq > 0
+                    && last_synced.as_ref().and_then(|r| r.base_seq) == Some(entry.seq)
+                {
+                    let row = last_synced.as_ref().unwrap();
+                    match self.inspect_path_fast(checkout_id, &entry.path)? {
+                        None => {
+                            if entry.path != *central {
+                                self.mark_dirty(checkout_id, entry.path, DirtyMode::CHANGED);
+                            }
+                        }
+                        Some(live_meta) if file_node(&live_meta) == row.node => {
+                            if self.meta(checkout_id, &entry.path)?.as_ref() != Some(&meta) {
+                                let ck = self.checkout(checkout_id)?.id.clone();
+                                self.index_ancestors(
+                                    checkout_id,
+                                    &entry.path,
+                                    index::LastSynced::Keep,
+                                )?;
+                                self.write_index(
+                                    &ck,
+                                    &entry.path,
+                                    Some(&meta),
+                                    index::LastSynced::Keep,
+                                )?;
+                            }
+                        }
+                        Some(live_meta) => {
+                            let mode = if live_meta.is_dir() {
+                                DirtyMode::SINGLE_ENTRY
+                            } else {
+                                DirtyMode::CHANGED
+                            };
+                            self.mark_dirty(checkout_id, entry.path, mode);
+                        }
                     }
+                    return Ok(Ok(()));
                 }
-                return Ok(true);
+                match self.apply_remote_present(
+                    checkout_id,
+                    entry.path,
+                    meta,
+                    entry.seq,
+                    last_synced,
+                )? {
+                    SlaveStep::Reply(Reply::Send(msgs)) => out.extend(msgs),
+                    SlaveStep::Reply(Reply::Hangup { reason }) => return Ok(Err(reason)),
+                    SlaveStep::Reply(Reply::Bulk(_)) | SlaveStep::FulfillBulk { .. } => {}
+                }
             }
-        };
-        if file_node(&live_meta) == master_node {
-            // Unchanged on both sides; let `on_announce` hit NoopRefresh to adopt base_seq.
-            return Ok(false);
+            ChangeKind::Deleted => {
+                if last_synced.is_none() && entry.path != *central {
+                    return Ok(Ok(()));
+                }
+                let agreed = last_synced.and_then(|r| r.content_hash);
+                self.remove_path_with_policy(
+                    checkout_id,
+                    &entry.path,
+                    SidecarPolicy::IfChangedFrom(agreed),
+                )?;
+                out.extend(self.advance_cycles_to_pending()?);
+            }
         }
-        let mode = if live_meta.is_dir() {
-            DirtyMode::SINGLE_ENTRY
-        } else {
-            DirtyMode::CHANGED
-        };
-        self.mark_dirty(checkout_id, path.clone(), mode);
-        Ok(true)
+        Ok(Ok(()))
     }
 
     fn inspect_path_fast(
@@ -524,6 +529,9 @@ impl Slave {
         checkout_id: &str,
         path: &CanonicalPath,
     ) -> Result<Option<FileMetadata>, SlaveError> {
+        if self.detect_on_disk_case_collision(checkout_id, path)?.is_some() {
+            return Ok(None);
+        }
         let host = self.host_for(checkout_id, path)?;
         let prev = self.meta_row(checkout_id, path)?;
         match meta::inspect_for_hash_with_stat(
@@ -543,217 +551,172 @@ impl Slave {
         }
     }
 
-    pub(super) fn apply_feed_page(
+    pub(super) fn apply_incremental_page(
         &mut self,
         checkout_id: &str,
         entries: Vec<ChangeEntry>,
         next_seq: u64,
-        target_seq: u64,
-        is_snapshot: bool,
         mut out: Vec<ProtocolMessage>,
     ) -> Result<SlaveStep, SlaveError> {
-        match self.apply_change_batch(checkout_id, entries, is_snapshot)? {
+        let ck_id = self.checkout(checkout_id)?.id.clone();
+        let batch = {
+            let read_txn = self.store.begin_read().map_err(SlaveError::index)?;
+            let mut batch = Vec::with_capacity(entries.len());
+            for entry in entries {
+                let ls = read_txn
+                    .get_last_synced_row(&ck_id, &entry.path)
+                    .map_err(SlaveError::index)?;
+                batch.push((entry, ls));
+            }
+            batch
+        };
+        match self.apply_change_batch(checkout_id, batch)? {
             Ok(msgs) => out.extend(msgs),
             Err(reason) => return Ok(SlaveStep::Reply(Reply::Hangup { reason })),
         }
-        let in_flight = self
+        self.advance_synced_seq(checkout_id, next_seq)?;
+        if !self
             .checkouts
             .get(checkout_id)
-            .is_some_and(|ck| ck.changes_in_flight);
-        if is_snapshot {
-            if !in_flight {
-                self.finish_snapshot(checkout_id, target_seq, &mut out)?;
-            }
-            return Ok(SlaveStep::Reply(Reply::Send(out)));
-        }
-        if let Some(ck) = self.checkouts.get_mut(checkout_id) {
-            if next_seq > ck.synced_seq {
-                ck.synced_seq = next_seq;
-                self.store
-                    .set_synced_seq(&ck.id, next_seq)
-                    .map_err(SlaveError::index)?;
-            }
-        }
-        if !in_flight {
-            if let Some(req) = self.maybe_request_changes(checkout_id) {
-                out.push(req);
-            } else {
-                self.maybe_emit_root_report(checkout_id, &mut out)?;
-            }
+            .is_some_and(|ck| ck.changes_in_flight)
+        {
+            self.finish_catchup_step(checkout_id, &mut out)?;
         }
         Ok(SlaveStep::Reply(Reply::Send(out)))
     }
 
-    fn finish_snapshot(
+    pub(super) fn apply_snapshot_page(
         &mut self,
         checkout_id: &str,
+        mut entries: Vec<ChangeEntry>,
+        next_after_path: Option<CanonicalPath>,
         master_seq: u64,
-        out: &mut Vec<ProtocolMessage>,
-    ) -> Result<(), SlaveError> {
-        let Some(snapshot) = self
+        mut out: Vec<ProtocolMessage>,
+    ) -> Result<SlaveStep, SlaveError> {
+        entries.sort_by(|a, b| a.path.cmp(&b.path));
+        let (ck_id, central) = self.checkout_id_central(checkout_id)?;
+        let merge_cursor = self
+            .checkouts
+            .get(checkout_id)
+            .and_then(|ck| ck.snapshot.as_ref())
+            .and_then(|s| s.merge_cursor.clone());
+        let ls_rows = self
+            .store
+            .begin_read()
+            .map_err(SlaveError::index)?
+            .range_last_synced_window(
+                &ck_id,
+                &central,
+                merge_cursor.as_ref(),
+                next_after_path.as_ref(),
+            )
+            .map_err(SlaveError::index)?;
+
+        let mut e_iter = entries.into_iter().peekable();
+        let mut l_iter = ls_rows.into_iter().peekable();
+        let mut batch = Vec::new();
+        loop {
+            let ord = match (e_iter.peek(), l_iter.peek()) {
+                (Some(e), Some((lp, _))) => e.path.cmp(lp),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => break,
+            };
+            match ord {
+                Ordering::Less => batch.push((e_iter.next().unwrap(), None)),
+                Ordering::Equal => {
+                    batch.push((e_iter.next().unwrap(), Some(l_iter.next().unwrap().1)));
+                }
+                Ordering::Greater => {
+                    let (path, row) = l_iter.next().unwrap();
+                    batch.push((
+                        ChangeEntry {
+                            path,
+                            seq: 0,
+                            kind: ChangeKind::Deleted,
+                        },
+                        Some(row),
+                    ));
+                }
+            }
+        }
+        if let Some(snap) = self
             .checkouts
             .get_mut(checkout_id)
-            .and_then(|ck| ck.snapshot.take())
-        else {
-            return Ok(());
-        };
-        let (ck_id, central) = self.checkout_id_central(checkout_id)?;
-
-        // Sweep local indexed paths absent from master, deepest-first so directories
-        // empty cleanly before removal and kept/pushed descendants protect ancestors.
-        let mut local_indexed = self
-            .store
-            .range_meta(&ck_id, &central)
-            .map_err(SlaveError::index)?;
-        local_indexed.sort_by_key(|(path, _)| std::cmp::Reverse(path.depth()));
-
-        let mut kept_dirs: HashSet<CanonicalPath> = HashSet::new();
-        for seen_path in &snapshot.seen {
-            for anc in seen_path.ancestors() {
-                if central.covers(&anc) {
-                    kept_dirs.insert(anc);
-                }
-            }
+            .and_then(|ck| ck.snapshot.as_mut())
+        {
+            snap.merge_cursor = next_after_path.clone();
         }
 
-        for (path, indexed_meta) in local_indexed {
-            if path == central || is_reserved(&central, &path) || snapshot.seen.contains(&path) {
-                continue;
-            }
-            if self.has_structural_cover(checkout_id, &path)
-                || self.is_path_busy(checkout_id, &path, false)
-            {
-                mark_ancestors(&central, &path, &mut kept_dirs);
-                continue;
-            }
-            let last_synced = self.last_synced(checkout_id, &path)?;
-            if indexed_meta.is_dir() && kept_dirs.contains(&path) {
-                if last_synced.is_some() {
-                    self.write_last_synced(checkout_id, &path, None, None, None)?;
-                }
-                self.mark_dirty(checkout_id, path.clone(), DirtyMode::SINGLE_ENTRY);
-                mark_ancestors(&central, &path, &mut kept_dirs);
-                continue;
-            }
-            if last_synced == Some(file_node(&indexed_meta)) {
-                match self.observe_live(checkout_id, &path)? {
-                    Observation::Unreadable => return Err(self.unreadable_err(checkout_id, &path)?),
-                    Observation::Absent => {
-                        self.write_index(&ck_id, &path, None, index::LastSynced::AdoptLeaf)?;
-                    }
-                    Observation::Present(live) if file_node(live.as_meta()) == file_node(&indexed_meta) => {
-                        self.drop_local(checkout_id, &path)?;
-                    }
-                    Observation::Present(live) => {
-                        let mode = if live.is_dir() {
-                            DirtyMode::SINGLE_ENTRY
-                        } else {
-                            DirtyMode::CHANGED
-                        };
-                        self.mark_dirty(checkout_id, path.clone(), mode);
-                        mark_ancestors(&central, &path, &mut kept_dirs);
-                    }
-                }
-            } else {
-                let mode = if indexed_meta.is_dir() {
-                    DirtyMode::SINGLE_ENTRY
-                } else {
-                    DirtyMode::CHANGED
-                };
-                self.mark_dirty(checkout_id, path.clone(), mode);
-                mark_ancestors(&central, &path, &mut kept_dirs);
-            }
+        match self.apply_change_batch(checkout_id, batch)? {
+            Ok(msgs) => out.extend(msgs),
+            Err(reason) => return Ok(SlaveStep::Reply(Reply::Hangup { reason })),
         }
 
-        // Prune stale LAST_SYNCED rows absent from both local index and master.
-        let stale_synced: Vec<CanonicalPath> = {
-            let read_txn = self.store.begin_read().map_err(SlaveError::index)?;
-            read_txn
-                .range_last_synced(&ck_id, &central)
-                .map_err(SlaveError::index)?
-                .into_iter()
-                .filter_map(|(path, _)| {
-                    if path != central
-                        && !snapshot.seen.contains(&path)
-                        && read_txn.get_meta(&ck_id, &path).ok().flatten().is_none()
-                    {
-                        Some(path)
-                    } else {
-                        None
-                    }
-                })
-                .collect()
-        };
-        if !stale_synced.is_empty() {
+        if next_after_path.is_none() {
+            let start_seq = self
+                .checkouts
+                .get_mut(checkout_id)
+                .and_then(|ck| ck.snapshot.take())
+                .and_then(|s| s.start_seq)
+                .unwrap_or(master_seq);
+
+            // Any remaining local META entry with no LAST_SYNCED row is genuinely new.
+            let mut new_local = Vec::new();
             self.store
-                .write_batch(|batch| {
-                    for path in &stale_synced {
-                        batch.del_last_synced(&ck_id, path)?;
+                .begin_read()
+                .map_err(SlaveError::index)?
+                .visit_unsynced_meta(&ck_id, &central, |path, meta| {
+                    if path != central && !is_reserved(&central, &path) {
+                        new_local.push((path, meta.is_dir()));
                     }
                     Ok(())
                 })
                 .map_err(SlaveError::index)?;
-        }
+            for (path, is_dir) in new_local {
+                if !self.has_structural_cover(checkout_id, &path)
+                    && !self.is_path_busy(checkout_id, &path, false)
+                {
+                    let mode = if is_dir {
+                        DirtyMode::SINGLE_ENTRY
+                    } else {
+                        DirtyMode::CHANGED
+                    };
+                    self.mark_dirty(checkout_id, path, mode);
+                }
+            }
 
-        // Emit CAS Deletes deepest-first for synced entries deleted locally while master stayed unchanged.
-        let mut absent_synced = snapshot.absent_synced;
-        absent_synced.sort_by_key(|(path, _, _)| std::cmp::Reverse(path.depth()));
-        let absent_set: HashSet<CanonicalPath> =
-            absent_synced.iter().map(|(p, _, _)| p.clone()).collect();
-        for (path, base, base_seq) in absent_synced {
-            if path == central || is_reserved(&central, &path) {
-                continue;
-            }
-            let has_active_descendant = snapshot
-                .seen
-                .iter()
-                .any(|s| s != &path && path.covers(s) && !absent_set.contains(s));
-            if has_active_descendant {
-                continue;
-            }
-            let host = self.host_for(checkout_id, &path)?;
-            if meta::still_present(&host).map_err(SlaveError::io(&host))? {
-                self.mark_dirty(checkout_id, path, DirtyMode::CHANGED);
-                continue;
-            }
-            if self.is_path_busy(checkout_id, &path, false) {
-                self.mark_dirty(checkout_id, path, DirtyMode::CHANGED);
-                continue;
-            }
-            let transfer_id = self.alloc_transfer_id();
+            self.advance_synced_seq(checkout_id, start_seq)?;
             if let Some(ck) = self.checkouts.get_mut(checkout_id) {
-                ck.cycle.record_delete(
-                    transfer_id,
-                    path.clone(),
-                    path.clone(),
-                    base_seq.is_some(),
-                );
+                ck.last_snapshot_seq = Some(start_seq);
+                ck.pending_root_report = true;
             }
-            out.push(ProtocolMessage::commit_delete(
-                transfer_id,
-                checkout_id,
-                path,
-                base_seq,
-                base,
-            ));
+            self.finish_catchup_step(checkout_id, &mut out)?;
         }
+        Ok(SlaveStep::Reply(Reply::Send(out)))
+    }
 
-        if let Some(ck) = self.checkouts.get_mut(checkout_id) {
-            if master_seq > ck.synced_seq {
-                ck.synced_seq = master_seq;
-                self.store
-                    .set_synced_seq(&ck.id, master_seq)
-                    .map_err(SlaveError::index)?;
-            }
-            ck.last_snapshot_seq = Some(master_seq);
-            ck.pending_root_report = true;
-        }
-        out.extend(self.advance_cycles_to_pending()?);
+    fn finish_catchup_step(
+        &mut self,
+        checkout_id: &str,
+        out: &mut Vec<ProtocolMessage>,
+    ) -> Result<(), SlaveError> {
         if let Some(req) = self.maybe_request_changes(checkout_id) {
             out.push(req);
-        } else {
-            self.maybe_emit_root_report(checkout_id, out)?;
+            return Ok(());
         }
+        let run_rescan = self
+            .checkouts
+            .get_mut(checkout_id)
+            .is_some_and(|ck| std::mem::take(&mut ck.rescan_after_catchup));
+        if run_rescan {
+            self.start_rescan(checkout_id)?;
+            let plan = self.step_crawl(STEP_BUDGET)?;
+            self.pending_hash.extend(plan.hash);
+            out.extend(plan.send);
+        }
+        out.extend(self.advance_cycles_to_pending()?);
+        self.maybe_emit_root_report(checkout_id, out)?;
         Ok(())
     }
 
@@ -925,26 +888,13 @@ impl Slave {
         let (ck_id, central, seq) = {
             let ck = self.checkouts.get_mut(&checkout_id).unwrap();
             ck.last_snapshot_seq = None;
-            if ck.changes_in_flight || ck.snapshot.is_some() || ck.known_master_seq > ck.synced_seq
-            {
+            if ck.is_catching_up() || ck.known_master_seq > ck.synced_seq {
                 ck.pending_root_report = true;
                 return Ok(Vec::new());
             }
             (ck.id.clone(), ck.central.clone(), ck.synced_seq)
         };
         Ok(vec![self.root_report(&checkout_id, &ck_id, &central, seq)?])
-    }
-}
-
-fn mark_ancestors(
-    central: &CanonicalPath,
-    path: &CanonicalPath,
-    kept_dirs: &mut HashSet<CanonicalPath>,
-) {
-    for anc in path.ancestors() {
-        if central.covers(&anc) {
-            kept_dirs.insert(anc);
-        }
     }
 }
 

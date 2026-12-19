@@ -11,7 +11,7 @@ use crate::storage::CheckoutId;
 use crate::watch::LocalEvent;
 
 use super::cycle::DirtyMode;
-use super::{Slave, SlaveError, StagedAnnounce, is_reserved};
+use super::{Slave, SlaveError, StagedAnnounce, is_reserved, stat_for_target};
 
 impl Slave {
     pub fn take_hash_jobs(&mut self) -> Vec<HashNeed> {
@@ -295,13 +295,7 @@ impl Slave {
                 .get(ck.as_str())
                 .map(|c| (c.local.clone(), c.central.clone()));
             self.write_indexes_with_stats(&ck, changes, |path| {
-                stats.get(path).copied().or_else(|| {
-                    let (local, central) = target.as_ref()?;
-                    let rel = crate::path::strip_central(central, path).ok()?;
-                    let host = crate::path::resolve_disk_spelling(local, &rel)
-                        .unwrap_or_else(|_| crate::path::canonical_to_host(local, &rel));
-                    meta::StatFingerprint::from_path(&host).ok().flatten()
-                })
+                stats.get(path).copied().or_else(|| stat_for_target(target.as_ref(), path))
             })?;
         }
         let mut out = Vec::new();
@@ -397,19 +391,40 @@ impl Slave {
         checkout_id: &str,
         path: &CanonicalPath,
     ) -> Result<Vec<ProtocolMessage>, SlaveError> {
-        let Some(previous) = self.meta(checkout_id, path)? else {
+        let previous = self.meta(checkout_id, path)?;
+        let last_row = self.last_synced_row(checkout_id, path)?;
+        if previous.is_none() && last_row.is_none() {
             return Ok(Vec::new());
-        };
+        }
         let ck = self.checkout(checkout_id)?.id.clone();
-        let entries = if previous.is_dir() {
-            let mut entries = self.store.range_meta(&ck, path).map_err(SlaveError::index)?;
-            entries.sort_by_key(|(entry_path, _)| std::cmp::Reverse(entry_path.depth()));
+        let is_dir = previous.as_ref().is_some_and(FileMetadata::is_dir)
+            || last_row
+                .as_ref()
+                .and_then(|r| r.meta.as_ref())
+                .is_some_and(FileMetadata::is_dir);
+        let entry_paths = if is_dir {
+            let set: HashSet<CanonicalPath> = self
+                .store
+                .range_meta(&ck, path)
+                .map_err(SlaveError::index)?
+                .into_iter()
+                .map(|(p, _)| p)
+                .chain(
+                    self.store
+                        .range_last_synced(&ck, path)
+                        .map_err(SlaveError::index)?
+                        .into_iter()
+                        .map(|(p, _)| p),
+                )
+                .collect();
+            let mut entries: Vec<CanonicalPath> = set.into_iter().collect();
+            entries.sort_by(|a, b| b.depth().cmp(&a.depth()).then_with(|| a.cmp(b)));
             entries
         } else {
-            vec![(path.clone(), previous)]
+            vec![path.clone()]
         };
-        let mut msgs = Vec::with_capacity(entries.len());
-        for (entry_path, _) in entries {
+        let mut msgs = Vec::with_capacity(entry_paths.len());
+        for entry_path in entry_paths {
             let row = self.last_synced_row(checkout_id, &entry_path)?;
             let base_seq = row.as_ref().and_then(|r| r.base_seq);
             let base = row.and_then(|r| r.meta);
@@ -430,7 +445,9 @@ impl Slave {
                 base,
             ));
         }
-        self.write_index(&ck, path, None, index::LastSynced::Keep)?;
+        if previous.is_some() {
+            self.write_index(&ck, path, None, index::LastSynced::Keep)?;
+        }
         Ok(msgs)
     }
 }

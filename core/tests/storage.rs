@@ -489,6 +489,7 @@ fn change_log_compacts_to_one_row_per_path_across_overwrites_and_recreates() {
             .read_changes_since(
                 &p("/"),
                 0,
+                None,
                 arborsync_core::protocol::CHANGES_PAGE_MAX_BYTES,
             )
             .unwrap();
@@ -536,6 +537,7 @@ fn tombstone_gc_preserves_live_change_log_rows_and_snapshot_from_zero() {
             .read_changes_since(
                 &p("/"),
                 0,
+                None,
                 arborsync_core::protocol::CHANGES_PAGE_MAX_BYTES,
             )
             .unwrap();
@@ -550,6 +552,7 @@ fn tombstone_gc_preserves_live_change_log_rows_and_snapshot_from_zero() {
                 .read_changes_since(
                     &p("/"),
                     1,
+                    None,
                     arborsync_core::protocol::CHANGES_PAGE_MAX_BYTES,
                 )
                 .unwrap()
@@ -560,6 +563,7 @@ fn tombstone_gc_preserves_live_change_log_rows_and_snapshot_from_zero() {
                 .read_changes_since(
                     &p("/"),
                     3,
+                    None,
                     arborsync_core::protocol::CHANGES_PAGE_MAX_BYTES,
                 )
                 .unwrap()
@@ -627,30 +631,33 @@ fn change_log_read_pages_by_encoded_bytes_and_fits_large_batch_in_one_mib() {
     // 1. With CHANGES_PAGE_MAX_BYTES (1 MiB), all 600 `/src` entries fit in a single page
     //    (unlike the old 256-entry cap) and encode cleanly inside MAX_CONTROL_FRAME.
     let single = store
-        .read_changes_since(&p("/src"), 0, CHANGES_PAGE_MAX_BYTES)
+        .read_changes_since(&p("/src"), 0, None, CHANGES_PAGE_MAX_BYTES)
         .unwrap();
     assert!(!single.truncated);
     assert_eq!(single.entries.len(), 600);
     assert_eq!(single.next_seq, master_seq);
+    assert_eq!(single.next_after_path, None);
     assert_eq!(single.master_seq, master_seq);
     let wire = encode_control(&ProtocolMessage::ChangesResponse {
         checkout_id: "src".into(),
         entries: single.entries.clone(),
         next_seq: single.next_seq,
+        next_after_path: single.next_after_path.clone(),
         master_seq: single.master_seq,
         truncated: single.truncated,
     })
     .expect("1 MiB ChangesResponse must encode cleanly");
     assert!(wire.len() - 4 <= MAX_CONTROL_FRAME);
 
-    // 2. With a tight byte budget (512 bytes), pagination splits accurately by encoded bytes,
-    //    never truncating mid-entry and always making forward progress.
-    let mut cursor = 0u64;
+    // 2. With a tight byte budget (512 bytes), incremental seq-ordered pagination splits accurately
+    //    by encoded bytes, never truncating mid-entry and always making forward progress.
+    let mut cursor = 1u64;
     let mut pages = 0usize;
     let mut collected = Vec::new();
     while cursor < master_seq {
-        let page = store.read_changes_since(&p("/src"), cursor, 512).unwrap();
+        let page = store.read_changes_since(&p("/src"), cursor, None, 512).unwrap();
         assert!(!page.truncated);
+        assert_eq!(page.next_after_path, None);
         assert!(page.next_seq > cursor, "next_seq must advance past cursor {cursor}");
         assert!(
             !page.entries.is_empty(),
@@ -675,13 +682,93 @@ fn change_log_read_pages_by_encoded_bytes_and_fits_large_batch_in_one_mib() {
         pages += 1;
         assert!(pages < 650, "byte-capped pagination loop did not terminate");
     }
-    assert!(pages > 10, "512-byte cap should split 600 entries across many pages (got {pages})");
-    assert_eq!(collected.len(), 600);
+    assert!(pages > 10, "512-byte cap should split 599 entries across many pages (got {pages})");
+    assert_eq!(collected.len(), 599);
     assert!(collected.windows(2).all(|w| w[0].seq < w[1].seq));
-    assert_eq!(collected, single.entries);
+    assert_eq!(collected, single.entries[1..]);
 
-    // 3. Even a 1-byte budget emits >= 1 complete entry and advances next_seq.
-    let tiny = store.read_changes_since(&p("/src"), 0, 1).unwrap();
-    assert_eq!(tiny.entries.len(), 1);
-    assert!(tiny.next_seq > 0 && tiny.next_seq <= master_seq);
+    // 3. Even a 1-byte budget emits >= 1 complete entry and advances after_path (snapshot) / next_seq (incremental).
+    let tiny_snap = store.read_changes_since(&p("/src"), 0, None, 1).unwrap();
+    assert_eq!(tiny_snap.entries.len(), 1);
+    assert_eq!(tiny_snap.next_seq, 0);
+    assert_eq!(tiny_snap.next_after_path, Some(tiny_snap.entries[0].path.clone()));
+    let tiny_inc = store.read_changes_since(&p("/src"), 1, None, 1).unwrap();
+    assert_eq!(tiny_inc.entries.len(), 1);
+    assert!(tiny_inc.next_seq > 1 && tiny_inc.next_seq <= master_seq);
+    assert_eq!(tiny_inc.next_after_path, None);
+}
+
+#[test]
+fn narrow_checkout_snapshot_pages_by_after_path_and_ignores_other_prefixes() {
+    let (_dir, store) = open_tmp();
+    let master = CheckoutId::master();
+
+    // Populate /other (and sorting siblings /narrow-extra, /narrow.txt, /narrow2) plus /narrow.
+    store
+        .write_batch(|batch| {
+            for i in 0..50u32 {
+                batch.put_meta(&master, &p(&format!("/other/f{i:03}.txt")), &meta(1))?;
+            }
+            batch.put_meta(&master, &p("/narrow-extra"), &meta(2))?;
+            batch.put_meta(&master, &p("/narrow.txt"), &meta(3))?;
+            batch.put_meta(&master, &p("/narrow2/x.txt"), &meta(4))?;
+            batch.put_meta(&master, &p("/narrow"), &FileMetadata::directory(0, 0o040755))?;
+            for i in (0..12u32).rev() {
+                // Insert in reverse path order to prove snapshot output is path-ordered, not seq-ordered.
+                batch.put_meta(
+                    &master,
+                    &p(&format!("/narrow/item-{i:02}.txt")),
+                    &meta((i + 10) as u8),
+                )?;
+            }
+            // Delete one /narrow entry so a tombstone exists under /narrow (must NOT appear in snapshot).
+            batch.del_meta(&master, &p("/narrow/item-05.txt"))?;
+            Ok(())
+        })
+        .unwrap();
+    let master_seq = store.master_seq().unwrap();
+
+    let mut after: Option<arborsync_core::path::CanonicalPath> = None;
+    let mut collected = Vec::new();
+    let mut pages = 0usize;
+    loop {
+        let page = store
+            .read_changes_since(&p("/narrow"), 0, after.as_ref(), 256)
+            .unwrap();
+        assert!(!page.truncated);
+        assert_eq!(page.master_seq, master_seq);
+        assert!(!page.entries.is_empty());
+        for e in &page.entries {
+            assert!(
+                p("/narrow").covers(&e.path),
+                "narrow snapshot leaked outside prefix: {}",
+                e.path.as_str()
+            );
+            assert!(matches!(e.kind, ChangeKind::Present(_)));
+            assert!(e.seq > 0, "snapshot entry must carry live ENTRY_SEQ");
+        }
+        collected.extend(page.entries);
+        pages += 1;
+        match page.next_after_path {
+            Some(cursor) => {
+                assert_eq!(page.next_seq, 0);
+                assert_eq!(cursor, collected.last().unwrap().path);
+                after = Some(cursor);
+            }
+            None => {
+                assert_eq!(page.next_seq, master_seq);
+                break;
+            }
+        }
+        assert!(pages < 20, "after_path pagination loop did not terminate");
+    }
+
+    assert!(pages >= 2, "256-byte cap must split /narrow across multiple pages (got {pages})");
+    // Exact live set under /narrow: /narrow plus 11 surviving item-XX.txt (item-05 deleted), in strict path order!
+    let expected: Vec<String> = std::iter::once("/narrow".to_string())
+        .chain((0..12u32).filter(|&i| i != 5).map(|i| format!("/narrow/item-{i:02}.txt")))
+        .collect();
+    let got: Vec<String> = collected.iter().map(|e| e.path.as_str().to_string()).collect();
+    assert_eq!(got, expected);
+    assert!(collected.windows(2).all(|w| w[0].path < w[1].path));
 }

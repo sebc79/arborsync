@@ -4,7 +4,6 @@ use std::path::PathBuf;
 use crate::apply;
 use crate::cdc::{BlobManifest, ChunkHash, ChunkRef, PartBuilder, StagedPart};
 use crate::hash::ContentHash;
-use crate::merkle::file_node;
 use crate::meta::{EntryKind, FileMetadata};
 use crate::path::CanonicalPath;
 use crate::protocol::{BulkHeader, ProtocolMessage, TransferId};
@@ -188,12 +187,10 @@ impl Slave {
                 waiter.sidecar_policy,
             )?;
             if waiter.incoming_seq.is_some() {
-                self.write_last_synced_seq(
+                self.set_last_synced(
                     &waiter.checkout_id,
                     &waiter.path,
-                    Some(file_node(&waiter.new)),
-                    Some(waiter.new.content_hash()),
-                    Some(&waiter.new),
+                    &waiter.new,
                     waiter.incoming_seq,
                 )?;
             }

@@ -76,6 +76,7 @@ fn get_changes(
             ProtocolMessage::GetChanges {
                 checkout_id: checkout_id.into(),
                 since_seq,
+                after_path: None,
                 max_bytes,
             },
         )
@@ -235,9 +236,9 @@ fn master_seq_monotonicity_tombstones_prefix_pagination_and_idempotent_replay() 
         "idempotent replay must not advance master_seq"
     );
 
-    // 3. Prefix-filtered pagination for Alice's "/src" checkout with limit = 1.
+    // 3. Prefix-filtered incremental pagination for Alice's "/src" checkout with limit = 1.
     let mut collected: Vec<ChangeEntry> = Vec::new();
-    let mut cursor = 0u64;
+    let mut cursor = seq0;
     let mut pages = 0usize;
     loop {
         let (entries, next_seq, mseq, truncated) = get_changes(&mut master, ALICE, "src", cursor, 1);
@@ -270,6 +271,15 @@ fn master_seq_monotonicity_tombstones_prefix_pagination_and_idempotent_replay() 
     assert_eq!(b_entries.len(), 1);
     assert_eq!(b_entries[0].seq, s5);
     assert_eq!(b_entries[0].kind, ChangeKind::Deleted);
+
+    // 4. Snapshot (since_seq = 0) returns ONLY live /src entries in path order (no tombstones).
+    let (snap_entries, snap_next, snap_mseq, snap_trunc) =
+        get_changes(&mut master, ALICE, "src", 0, CHANGES_PAGE_MAX_BYTES);
+    assert!(!snap_trunc);
+    assert_eq!(snap_next, s5);
+    assert_eq!(snap_mseq, s5);
+    assert!(snap_entries.iter().any(|e| e.path == p("/src/a.txt") && e.seq == s4));
+    assert!(!snap_entries.iter().any(|e| e.path == p("/src/b.txt")));
 }
 
 // =========================================================================
@@ -343,6 +353,7 @@ fn tombstone_gc_truncation_falls_back_to_merkle_without_resurrecting_delete() {
         .read_changes_since(
             &p("/src"),
             0,
+            None,
             arborsync_core::protocol::CHANGES_PAGE_MAX_BYTES,
         )
         .unwrap();
@@ -557,6 +568,7 @@ fn safe_mode_previews_without_mutating_executes_when_unchanged_and_holds_on_drif
             Ok(())
         })
         .unwrap();
+        st.set_synced_seq(&ck_src, s1).unwrap();
     }
 
     let mseq_preview = master.master_seq().unwrap();
@@ -988,6 +1000,7 @@ fn tombstone_and_change_log_lifecycle_empties_after_slaves_catch_up() {
             .read_changes_since(
                 &p("/"),
                 0,
+                None,
                 arborsync_core::protocol::CHANGES_PAGE_MAX_BYTES,
             )
             .unwrap();
@@ -1194,6 +1207,7 @@ fn master_open_prunes_removed_peers_and_enforces_tombstone_age_cap() {
                 .read_changes_since(
                     &p("/"),
                     s_base2,
+                    None,
                     arborsync_core::protocol::CHANGES_PAGE_MAX_BYTES,
                 )
                 .unwrap()
@@ -1205,6 +1219,7 @@ fn master_open_prunes_removed_peers_and_enforces_tombstone_age_cap() {
                 .read_changes_since(
                     &p("/"),
                     0,
+                    None,
                     arborsync_core::protocol::CHANGES_PAGE_MAX_BYTES,
                 )
                 .unwrap()
@@ -1509,7 +1524,7 @@ fn serial_get_changes_prefetches_next_page_before_apply_and_converges_root() {
     // Compute a byte budget that splits (s_init, target_seq] into exactly 3 pages.
     let all = master
         .storage_handle()
-        .read_changes_since(&p("/src"), s_init, CHANGES_PAGE_MAX_BYTES)
+        .read_changes_since(&p("/src"), s_init, None, CHANGES_PAGE_MAX_BYTES)
         .unwrap();
     let total_bytes: usize = all
         .entries
@@ -1557,6 +1572,7 @@ fn serial_get_changes_prefetches_next_page_before_apply_and_converges_root() {
         let ProtocolMessage::GetChanges {
             checkout_id,
             since_seq,
+            after_path,
             max_bytes,
         } = req
         else {
@@ -1564,6 +1580,7 @@ fn serial_get_changes_prefetches_next_page_before_apply_and_converges_root() {
         };
         assert_eq!(checkout_id, "src");
         assert_eq!(since_seq, expected_since);
+        assert_eq!(after_path, None);
         assert_eq!(max_bytes, CHANGES_PAGE_MAX_BYTES);
 
         let MasterReply::Send(resp) = master
@@ -1572,6 +1589,7 @@ fn serial_get_changes_prefetches_next_page_before_apply_and_converges_root() {
                 ProtocolMessage::GetChanges {
                     checkout_id,
                     since_seq,
+                    after_path,
                     max_bytes: page_budget,
                 },
             )
@@ -1613,6 +1631,7 @@ fn serial_get_changes_prefetches_next_page_before_apply_and_converges_root() {
                     ProtocolMessage::GetChanges {
                         checkout_id,
                         since_seq,
+                        after_path: None,
                         max_bytes,
                     } if checkout_id == "src"
                         && *since_seq == next_seq

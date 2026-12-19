@@ -11,8 +11,8 @@ use arborsync_core::protocol::{
 use arborsync_core::test_support::p;
 
 #[test]
-fn preamble_is_ascii_arborsync_v10() {
-    assert_eq!(PROTOCOL_PREAMBLE, b"arborsync-v10");
+fn preamble_is_ascii_arborsync_v11() {
+    assert_eq!(PROTOCOL_PREAMBLE, b"arborsync-v11");
 }
 
 #[test]
@@ -138,7 +138,7 @@ fn wire_paths_and_names_are_parsed_not_trusted() {
 }
 
 #[test]
-fn envelope_version_constant_is_ten() {
+fn envelope_version_constant_is_eleven() {
     let env = Envelope {
         version: PROTOCOL_VERSION,
         msg: ProtocolMessage::Error {
@@ -146,7 +146,7 @@ fn envelope_version_constant_is_ten() {
             message: "y".into(),
         },
     };
-    assert_eq!(env.version, 10);
+    assert_eq!(env.version, 11);
 }
 
 #[test]

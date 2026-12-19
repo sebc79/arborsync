@@ -919,6 +919,7 @@ pub fn changes_present(ck: &str, path: &str, seq: u64, meta: FileMetadata) -> Pr
             kind: ChangeKind::Present(meta),
         }],
         next_seq: seq,
+        next_after_path: None,
         master_seq: seq,
         truncated: false,
     }
@@ -933,6 +934,7 @@ pub fn changes_deleted(ck: &str, path: &str, seq: u64) -> ProtocolMessage {
             kind: ChangeKind::Deleted,
         }],
         next_seq: seq,
+        next_after_path: None,
         master_seq: seq,
         truncated: false,
     }

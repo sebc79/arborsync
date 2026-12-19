@@ -1222,6 +1222,7 @@ mod tests {
             .send(ProtocolMessage::GetChanges {
                 checkout_id: "knowledge".into(),
                 since_seq: 0,
+                after_path: None,
                 max_bytes: arborsync_core::protocol::CHANGES_PAGE_MAX_BYTES,
             })
             .unwrap();
