@@ -33,7 +33,6 @@ fn fetch_changes(
                 ProtocolMessage::GetChanges {
                     checkout_id: checkout_id.into(),
                     since_seq,
-                    until_seq: None,
                     max_bytes: arborsync_core::protocol::CHANGES_PAGE_MAX_BYTES,
                 },
             )
@@ -355,7 +354,6 @@ fn slave_rescan_then_reconcile_announces_a_file_the_watcher_never_saw() {
     ));
     let snap_reply = slave.send_and_drain(ProtocolMessage::ChangesResponse {
         checkout_id: "src".into(),
-        since_seq: 0,
         entries: vec![],
         next_seq: 0,
         master_seq: 0,

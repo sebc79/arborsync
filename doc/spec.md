@@ -1,4 +1,4 @@
-# ArborSync Protocol & Data Specification (v9)
+# ArborSync Protocol & Data Specification (v10)
 
 This document is the normative specification for ArborSync's architecture, data model, wire protocol, merge semantics, content-addressed transfer layer, apply safety, and preview mode.
 
@@ -122,36 +122,34 @@ Every committed mutation on master (from a slave `Commit`, local watcher, or res
 - **Tombstones**: Deleting (or renaming away) a path writes `TOMBSTONES[path] = (seq, deleted_at_secs)`. Recreating a path deletes its tombstone.
 - **1:1 compacted change log**: `CHANGE_LOG` maps `seq (u64be) -> path` with strict 1:1 compaction — writing or deleting a path removes any prior `CHANGE_LOG` row for that path before inserting the new `seq`, so each path has at most one row in `CHANGE_LOG` (its current live `ENTRY_SEQ` or active tombstone seq).
 - **Persisted `SLAVE_SYNCED_SEQ` & tombstone-only GC**:
-  - Master persists per-`(peer, checkout_id)` confirmed progress monotonically in `SLAVE_SYNCED_SEQ` (updated on converged `RootReport` and unbounded sequential `GetChanges` pulls).
+  - Master persists per-`(peer, checkout_id)` confirmed progress monotonically in `SLAVE_SYNCED_SEQ` (updated on converged `RootReport` and sequential `GetChanges` pulls).
   - At startup and on config reload, master prunes `SLAVE_SYNCED_SEQ` entries for peers removed from `master.toml`; on `Subscribe`, master prunes entries for checkouts no longer subscribed by that peer.
   - Master runs tombstone GC at startup, on config reload, on `Subscribe`, and as slaves advance `SLAVE_SYNCED_SEQ`. A tombstone is reclaimed when `tomb_seq <= min_slave_synced_seq` **or** `now_secs - deleted_at_secs >= TOMBSTONE_MAX_AGE_SECS` (7 days).
   - GC deletes **only** expired tombstones (from `TOMBSTONES` and their matching `CHANGE_LOG` rows) — **never** live `CHANGE_LOG` rows — and advances `oldest_retained_seq` to at least the highest reclaimed tombstone seq.
 
-### 4.2 Byte-Capped, 4-Way Pipelined Pull-Based Change Feed
+### 4.2 Serial, Byte-Capped Pull-Based Change Feed
 Master never pushes unbounded per-file queues to slaves. Instead:
 
 1. When master commits a mutation under a subscribed slave's prefix (from another slave or master-local disk), master marks that slave dirty and emits a single coalesced **`ChangesAvailable { master_seq }`** wake-up.
-2. On `SubscribeAck { checkouts, master_seq }` or `ChangesAvailable { master_seq }`, if `master_seq > checkout.synced_seq`, the slave pulls changes via:
+2. On `SubscribeAck { checkouts, master_seq }` or `ChangesAvailable { master_seq }`, if `master_seq > checkout.synced_seq` and no `GetChanges` is currently in flight for that checkout, the slave pulls changes via:
    ```
-   GetChanges { checkout_id, since_seq, until_seq: Option<u64>, max_bytes }
+   GetChanges { checkout_id, since_seq, max_bytes }
    ```
-   with `max_bytes = CHANGES_PAGE_MAX_BYTES` (`1 MiB`, clamped by master to `1..=1 MiB`).
-   - When `target_seq - start_seq <= 256`, the slave sends one unbounded request (`until_seq: None`).
-   - When the span exceeds 256, the slave splits `(start_seq, target_seq]` into up to **4** disjoint bounded windows (`until_seq: Some(end)`) and pipelines up to 4 `GetChanges` requests in flight concurrently.
-3. Master scans `CHANGE_LOG` for `since_seq < seq <= until_seq.unwrap_or(master_seq).min(master_seq)` filtered to `checkout.central`, capping encoded entry bytes to `max_bytes` (always including at least one entry if present), and replies:
+   with `max_bytes = CHANGES_PAGE_MAX_BYTES` (`1 MiB`, clamped by master to `1..=1 MiB`). At most **one** `GetChanges` is outstanding per checkout at any time.
+3. Master scans `CHANGE_LOG` for `since_seq < seq <= master_seq` filtered to `checkout.central`, capping encoded entry bytes to `max_bytes` (always including at least one entry if present), confirms `SLAVE_SYNCED_SEQ[(peer, checkout_id)]` monotonically (`next_seq` when `entries` is empty and `!truncated`, otherwise `since_seq.min(master_seq)`), runs tombstone GC, and replies:
    ```
-   ChangesResponse { checkout_id, since_seq, entries: Vec<ChangeEntry>, next_seq, master_seq, truncated }
+   ChangesResponse { checkout_id, entries: Vec<ChangeEntry>, next_seq, master_seq, truncated }
    ```
    where each `ChangeEntry` is `{ path, seq, kind: Present(FileMetadata) | Deleted }`.
-4. If a bounded window hits `max_bytes` before `window_end`, the slave pipelines the remainder `(next_seq, window_end]`. Out-of-order pages are buffered by `since_seq` and drained strictly in ascending contiguous order.
-5. Within each ready page, the slave applies directories shallowest-first, files/symlinks next, and deletes deepest-first, then advances and persists `SYNCED_SEQ[checkout_id] = next_seq`. After a pipelined wave completes, the slave emits a `RootReport` so master confirms progress in `SLAVE_SYNCED_SEQ`.
+4. Pages are applied strictly in arrival order. When another page is needed (`next_seq < known_master_seq`), the slave emits the next `GetChanges { checkout_id, since_seq: next_seq, max_bytes }` **before** applying the received page so the next round trip overlaps local apply while preserving the at-most-one-in-flight invariant.
+5. Within each received page, the slave applies directories shallowest-first, files/symlinks next, and deletes deepest-first, then advances and persists `SYNCED_SEQ[checkout_id] = next_seq`.
 
 ### 4.3 Feed-Only Reconciliation & Seq-Tagged `RootReport`/`RootAck`
 The pull-based change feed (`GetChanges` / `ChangesResponse`) is the **sole** reconciliation mechanism. Because `CHANGE_LOG` is strictly 1:1 compacted per path and GC never removes live entries, reading from `since_seq = 0` yields a complete, bounded, paginated snapshot of every live entry under `checkout.central`.
 
 A slave initiates a **Feed Snapshot from `seq = 0`** in four cases:
 1. **Initial sync** (`synced_seq == 0`).
-2. **Lagging past tombstone GC**: If `0 < since_seq < oldest_retained_seq`, master replies `ChangesResponse { truncated: true, .. }`, and the slave drains any active wave and restarts a feed snapshot from `since_seq = 0`.
+2. **Lagging past tombstone GC**: If `0 < since_seq < oldest_retained_seq`, master replies `ChangesResponse { truncated: true, .. }`, and the slave immediately starts a feed snapshot from `since_seq = 0`.
 3. **Genuine local drift**: Slaves send seq-tagged `RootReport { checkout_id, path, root, seq: synced_seq }`. Master checks `matched = (seq == master_seq && roots_match(root, master_root))` (skipping subtree root lookup when `seq != master_seq`) and replies `RootAck { checkout_id, path, matched, seq: master_seq }`.
    - `ack.seq > checkout.synced_seq`: master is ahead; pull incrementally from `synced_seq` (no snapshot).
    - `matched && ack.seq == checkout.synced_seq`: converged; master records `SLAVE_SYNCED_SEQ[(peer, checkout_id)] = master_seq` and runs tombstone GC.
@@ -218,11 +216,11 @@ On slave inbound `ChangeKind::Present`: identical `FileNode` refreshes `last_syn
 
 ---
 
-## 6. Content-Addressed FastCDC Transfers (Protocol v9)
+## 6. Content-Addressed FastCDC Transfers (Protocol v10)
 
 ### 6.1 Wire Framing & Limits
-- `PROTOCOL_VERSION = 9`, `PROTOCOL_PREAMBLE = b"arborsync-v9"`.
-- Control stream: `u32be length || bincode(Envelope { version: 9, msg: ProtocolMessage })`. Maximum frame size: **`MAX_CONTROL_FRAME = 2 MiB`** (`CHANGES_PAGE_MAX_BYTES = 1 MiB`). Oversized frames, mismatched versions, or trailing bytes terminate the connection.
+- `PROTOCOL_VERSION = 10`, `PROTOCOL_PREAMBLE = b"arborsync-v10"`.
+- Control stream: `u32be length || bincode(Envelope { version: 10, msg: ProtocolMessage })`. Maximum frame size: **`MAX_CONTROL_FRAME = 2 MiB`** (`CHANGES_PAGE_MAX_BYTES = 1 MiB`). Oversized frames, mismatched versions, or trailing bytes terminate the connection.
 - Bulk stream: `u32be header_len || bincode(BulkHeader { content_hash, chunk_count, size }) || framed_chunks...`.
   - Transport chunks are `u32be len || bytes` (`len <= MAX_BULK_CHUNK = 16 MiB`) whose concatenation has exact length `header.size` and contains chunk records `ChunkHash[32] || u32be chunk_len || chunk_bytes[chunk_len]` (`CHUNK_RECORD_HEADER_LEN = 36`).
 

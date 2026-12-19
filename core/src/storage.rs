@@ -421,13 +421,12 @@ impl RedbStorage {
     }
 
     /// Read a consistent MVCC byte-capped page of changes under `prefix` with
-    /// `since_seq < seq <= until_seq.unwrap_or(master_seq)`.
+    /// `since_seq < seq <= master_seq`.
     /// Sets `truncated: true` if `since_seq > 0 && since_seq < oldest_retained_seq`.
     pub fn read_changes_since(
         &self,
         prefix: &CanonicalPath,
         since_seq: u64,
-        until_seq: Option<u64>,
         max_bytes: u32,
     ) -> Result<ChangePage, RedbStoreError> {
         let txn = self.db.begin_read()?;
@@ -435,11 +434,10 @@ impl RedbStorage {
         let master_seq = read_u64_key(&seq_table, MASTER_SEQ_KEY)?;
         let oldest_retained = read_u64_key(&seq_table, OLDEST_RETAINED_SEQ_KEY)?;
         let truncated = since_seq > 0 && since_seq < oldest_retained;
-        let upper = until_seq.unwrap_or(master_seq).min(master_seq);
-        if since_seq >= upper {
+        if since_seq >= master_seq {
             return Ok(ChangePage {
                 entries: Vec::new(),
-                next_seq: since_seq.min(master_seq),
+                next_seq: master_seq,
                 master_seq,
                 truncated,
             });
@@ -450,7 +448,7 @@ impl RedbStorage {
         let master_ck = CheckoutId::master();
 
         let start = since_seq.saturating_add(1).to_be_bytes();
-        let end = upper.to_be_bytes();
+        let end = master_seq.to_be_bytes();
         let cap = max_bytes.max(1) as usize;
         let mut entries = Vec::new();
         let mut encoded_bytes = 0usize;
@@ -499,7 +497,7 @@ impl RedbStorage {
             scanned_seq = seq;
             entries.push(entry);
         }
-        let next_seq = if hit_limit { scanned_seq } else { upper };
+        let next_seq = if hit_limit { scanned_seq } else { master_seq };
         Ok(ChangePage {
             entries,
             next_seq,

@@ -382,13 +382,12 @@ fn control_summary(msg: &ProtocolMessage) -> String {
     match msg {
         ProtocolMessage::ChangesResponse {
             checkout_id,
-            since_seq,
             entries,
             next_seq,
             master_seq,
             truncated,
         } => format!(
-            "ChangesResponse checkout={checkout_id} since_seq={since_seq} entries={} next_seq={next_seq} master_seq={master_seq} truncated={truncated}",
+            "ChangesResponse checkout={checkout_id} entries={} next_seq={next_seq} master_seq={master_seq} truncated={truncated}",
             entries.len()
         ),
         ProtocolMessage::Commit { ops, .. } => {

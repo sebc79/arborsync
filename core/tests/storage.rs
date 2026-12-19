@@ -489,7 +489,6 @@ fn change_log_compacts_to_one_row_per_path_across_overwrites_and_recreates() {
             .read_changes_since(
                 &p("/"),
                 0,
-                None,
                 arborsync_core::protocol::CHANGES_PAGE_MAX_BYTES,
             )
             .unwrap();
@@ -537,7 +536,6 @@ fn tombstone_gc_preserves_live_change_log_rows_and_snapshot_from_zero() {
             .read_changes_since(
                 &p("/"),
                 0,
-                None,
                 arborsync_core::protocol::CHANGES_PAGE_MAX_BYTES,
             )
             .unwrap();
@@ -552,7 +550,6 @@ fn tombstone_gc_preserves_live_change_log_rows_and_snapshot_from_zero() {
                 .read_changes_since(
                     &p("/"),
                     1,
-                    None,
                     arborsync_core::protocol::CHANGES_PAGE_MAX_BYTES,
                 )
                 .unwrap()
@@ -563,7 +560,6 @@ fn tombstone_gc_preserves_live_change_log_rows_and_snapshot_from_zero() {
                 .read_changes_since(
                     &p("/"),
                     3,
-                    None,
                     arborsync_core::protocol::CHANGES_PAGE_MAX_BYTES,
                 )
                 .unwrap()
@@ -631,7 +627,7 @@ fn change_log_read_pages_by_encoded_bytes_and_fits_large_batch_in_one_mib() {
     // 1. With CHANGES_PAGE_MAX_BYTES (1 MiB), all 600 `/src` entries fit in a single page
     //    (unlike the old 256-entry cap) and encode cleanly inside MAX_CONTROL_FRAME.
     let single = store
-        .read_changes_since(&p("/src"), 0, None, CHANGES_PAGE_MAX_BYTES)
+        .read_changes_since(&p("/src"), 0, CHANGES_PAGE_MAX_BYTES)
         .unwrap();
     assert!(!single.truncated);
     assert_eq!(single.entries.len(), 600);
@@ -639,7 +635,6 @@ fn change_log_read_pages_by_encoded_bytes_and_fits_large_batch_in_one_mib() {
     assert_eq!(single.master_seq, master_seq);
     let wire = encode_control(&ProtocolMessage::ChangesResponse {
         checkout_id: "src".into(),
-        since_seq: 0,
         entries: single.entries.clone(),
         next_seq: single.next_seq,
         master_seq: single.master_seq,
@@ -654,7 +649,7 @@ fn change_log_read_pages_by_encoded_bytes_and_fits_large_batch_in_one_mib() {
     let mut pages = 0usize;
     let mut collected = Vec::new();
     while cursor < master_seq {
-        let page = store.read_changes_since(&p("/src"), cursor, None, 512).unwrap();
+        let page = store.read_changes_since(&p("/src"), cursor, 512).unwrap();
         assert!(!page.truncated);
         assert!(page.next_seq > cursor, "next_seq must advance past cursor {cursor}");
         assert!(
@@ -685,15 +680,8 @@ fn change_log_read_pages_by_encoded_bytes_and_fits_large_batch_in_one_mib() {
     assert!(collected.windows(2).all(|w| w[0].seq < w[1].seq));
     assert_eq!(collected, single.entries);
 
-    // 3. Even a 1-byte budget emits >= 1 complete entry, and `until_seq` bounds the scan window.
-    let tiny = store.read_changes_since(&p("/src"), 0, Some(25), 1).unwrap();
+    // 3. Even a 1-byte budget emits >= 1 complete entry and advances next_seq.
+    let tiny = store.read_changes_since(&p("/src"), 0, 1).unwrap();
     assert_eq!(tiny.entries.len(), 1);
-    assert!(tiny.next_seq <= 25);
-
-    let bounded = store
-        .read_changes_since(&p("/src"), 10, Some(50), CHANGES_PAGE_MAX_BYTES)
-        .unwrap();
-    assert_eq!(bounded.next_seq, 50);
-    assert!(!bounded.entries.is_empty());
-    assert!(bounded.entries.iter().all(|e| e.seq > 10 && e.seq <= 50));
+    assert!(tiny.next_seq > 0 && tiny.next_seq <= master_seq);
 }

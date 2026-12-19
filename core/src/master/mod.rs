@@ -339,13 +339,11 @@ impl Master {
             ProtocolMessage::GetChanges {
                 checkout_id,
                 since_seq,
-                until_seq,
                 max_bytes,
             } => Ok(MasterStep::Reply(Reply::Send(self.on_get_changes(
                 peer,
                 checkout_id,
                 since_seq,
-                until_seq,
                 max_bytes,
             )?))),
             other => Ok(MasterStep::Reply(Reply::Send(ProtocolMessage::error(

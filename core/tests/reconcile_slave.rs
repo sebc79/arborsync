@@ -18,7 +18,6 @@ fn sub_ack() -> ProtocolMessage {
 fn snap_resp(entries: Vec<ChangeEntry>, next_seq: u64, master_seq: u64) -> ProtocolMessage {
     ProtocolMessage::ChangesResponse {
         checkout_id: "src".into(),
-        since_seq: 0,
         entries,
         next_seq,
         master_seq,

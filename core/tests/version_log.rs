@@ -76,7 +76,6 @@ fn get_changes(
             ProtocolMessage::GetChanges {
                 checkout_id: checkout_id.into(),
                 since_seq,
-                until_seq: None,
                 max_bytes,
             },
         )
@@ -344,7 +343,6 @@ fn tombstone_gc_truncation_falls_back_to_merkle_without_resurrecting_delete() {
         .read_changes_since(
             &p("/src"),
             0,
-            None,
             arborsync_core::protocol::CHANGES_PAGE_MAX_BYTES,
         )
         .unwrap();
@@ -990,7 +988,6 @@ fn tombstone_and_change_log_lifecycle_empties_after_slaves_catch_up() {
             .read_changes_since(
                 &p("/"),
                 0,
-                None,
                 arborsync_core::protocol::CHANGES_PAGE_MAX_BYTES,
             )
             .unwrap();
@@ -1197,7 +1194,6 @@ fn master_open_prunes_removed_peers_and_enforces_tombstone_age_cap() {
                 .read_changes_since(
                     &p("/"),
                     s_base2,
-                    None,
                     arborsync_core::protocol::CHANGES_PAGE_MAX_BYTES,
                 )
                 .unwrap()
@@ -1209,7 +1205,6 @@ fn master_open_prunes_removed_peers_and_enforces_tombstone_age_cap() {
                 .read_changes_since(
                     &p("/"),
                     0,
-                    None,
                     arborsync_core::protocol::CHANGES_PAGE_MAX_BYTES,
                 )
                 .unwrap()
@@ -1434,13 +1429,13 @@ fn safe_mode_previews_truncated_tombstone_gc_via_feed_snapshot() {
 }
 
 // =========================================================================
-// Test 9 (Slice D): Pipelined GetChanges issues 2-4 concurrent disjoint
-//         windows, buffers out-of-order responses, applies in strict
-//         ascending seq order, and converges to the exact master root
+// Test 9 (Slice S5): Serial GetChanges keeps at most one request in flight,
+//         emits the next GetChanges(next_seq) AHEAD of local apply steps so
+//         RTT overlaps apply, applies pages in arrival order, and converges
 // =========================================================================
 
 #[test]
-fn pipelined_get_changes_buffers_out_of_order_windows_and_converges_root() {
+fn serial_get_changes_prefetches_next_page_before_apply_and_converges_root() {
     use arborsync_core::protocol::encode_control;
 
     let sandbox = SyncSandbox::new();
@@ -1488,20 +1483,20 @@ fn pipelined_get_changes_buffers_out_of_order_windows_and_converges_root() {
         Some(s_init)
     );
 
-    // 2. Disconnect Alice and write >1,000 files across 8 directories + delete init.txt on master.
+    // 2. Disconnect Alice, delete init.txt, and write 30 unique files across 3 dirs on master.
     master.disconnect(ALICE);
     alice.reset_session_state();
     fs::remove_file(master.central_root().join("src/init.txt")).unwrap();
+    master.rescan().unwrap();
     let tree = sandbox.tree(master.central_root());
-    for d in 0..8usize {
-        for f in 0..128usize {
-            let body = format!("payload-d{d}-b{}", f % 4);
-            tree.file(&format!("src/d{d}/f{f:03}.txt"), body.as_bytes());
+    for d in 0..3usize {
+        for f in 0..10usize {
+            let body = format!("payload-d{d}-f{f:02}");
+            tree.file(&format!("src/d{d}/f{f:02}.txt"), body.as_bytes());
         }
     }
     master.rescan().unwrap();
     let target_seq = master.master_seq().unwrap();
-    assert!(target_seq - s_init > 1000);
     assert!(
         master
             .storage_handle()
@@ -1511,113 +1506,166 @@ fn pipelined_get_changes_buffers_out_of_order_windows_and_converges_root() {
         "offline delete must leave tombstone until Alice catches up"
     );
 
-    // 3. Reconnect Alice: SubscribeAck must trigger 4 concurrent disjoint GetChanges windows
-    //    BEFORE any ChangesResponse is delivered.
+    // Compute a byte budget that splits (s_init, target_seq] into exactly 3 pages.
+    let all = master
+        .storage_handle()
+        .read_changes_since(&p("/src"), s_init, CHANGES_PAGE_MAX_BYTES)
+        .unwrap();
+    let total_bytes: usize = all
+        .entries
+        .iter()
+        .map(|e| bincode::serde::encode_to_vec(e, bincode::config::standard()).unwrap().len())
+        .sum();
+    let page_budget = ((total_bytes * 2) / 5) as u32;
+
+    // 3. Reconnect Alice: SubscribeAck must emit AT MOST ONE GetChanges(s_init).
     let sub_again = alice.subscribe();
     let MasterReply::Send(sub_ack) = master.handle(ALICE, sub_again).unwrap() else {
         panic!("expected SubscribeAck");
     };
-    let initial_out = alice.send(sub_ack);
-    let mut get_changes_reqs = Vec::new();
-    let mut other_initial = Vec::new();
-    for msg in initial_out {
+    let mut in_flight_get: Option<ProtocolMessage> = None;
+    let mut pending_to_master = Vec::new();
+    for msg in alice.send(sub_ack) {
         if matches!(msg, ProtocolMessage::GetChanges { .. }) {
-            get_changes_reqs.push(msg);
+            assert!(
+                in_flight_get.is_none(),
+                "at most one GetChanges may be outstanding per checkout"
+            );
+            in_flight_get = Some(msg);
         } else {
-            other_initial.push(msg);
+            pending_to_master.push(msg);
         }
     }
-    assert_eq!(
-        get_changes_reqs.len(),
-        4,
-        "slave must emit 4 pipelined GetChanges concurrently before first response"
+    assert!(
+        in_flight_get.is_some(),
+        "SubscribeAck must trigger an initial GetChanges"
     );
-    let mut prev_end = s_init;
-    for req in &get_changes_reqs {
+    // While GetChanges is in flight, a wake-up must NOT emit a second overlapping GetChanges.
+    assert!(
+        alice
+            .send(ProtocolMessage::ChangesAvailable {
+                master_seq: target_seq,
+            })
+            .is_empty(),
+        "ChangesAvailable while GetChanges is in flight must not emit a second GetChanges"
+    );
+
+    // 4. Drive the 3-page serial catch-up one page at a time.
+    let mut expected_since = s_init;
+    let mut pages = 0usize;
+    while let Some(req) = in_flight_get.take() {
         let ProtocolMessage::GetChanges {
             checkout_id,
             since_seq,
-            until_seq,
             max_bytes,
         } = req
         else {
             unreachable!();
         };
         assert_eq!(checkout_id, "src");
-        assert_eq!(*since_seq, prev_end, "windows must be contiguous and disjoint");
-        let end = until_seq.expect("pipelined windows must be bounded by until_seq");
-        assert!(end > *since_seq);
-        assert_eq!(*max_bytes, CHANGES_PAGE_MAX_BYTES);
-        prev_end = end;
-    }
-    assert_eq!(prev_end, target_seq, "pipelined windows must cover up to master_seq");
+        assert_eq!(since_seq, expected_since);
+        assert_eq!(max_bytes, CHANGES_PAGE_MAX_BYTES);
 
-    // 4. Master answers all 4 windows; SLAVE_SYNCED_SEQ must NOT advance from bounded windows.
-    let mut responses = Vec::new();
-    for req in get_changes_reqs {
-        let MasterReply::Send(resp) = master.handle(ALICE, req).unwrap() else {
+        let MasterReply::Send(resp) = master
+            .handle(
+                ALICE,
+                ProtocolMessage::GetChanges {
+                    checkout_id,
+                    since_seq,
+                    max_bytes: page_budget,
+                },
+            )
+            .unwrap()
+        else {
             panic!("expected ChangesResponse");
         };
-        encode_control(&resp).expect("pipelined ChangesResponse must fit MAX_CONTROL_FRAME");
-        responses.push(resp);
-    }
-    assert_eq!(
-        master.storage_handle().min_slave_synced_seq().unwrap(),
-        Some(s_init),
-        "pipelined bounded GetChanges must not prematurely advance SLAVE_SYNCED_SEQ"
-    );
-    assert!(
-        master
-            .storage_handle()
-            .tombstone_seq(&p("/src/init.txt"))
-            .unwrap()
-            .is_some(),
-        "tombstone must remain until slave confirms contiguous apply via RootReport"
-    );
+        encode_control(&resp).expect("ChangesResponse must fit MAX_CONTROL_FRAME");
+        assert_eq!(
+            master.storage_handle().min_slave_synced_seq().unwrap(),
+            Some(expected_since),
+            "every sequential GetChanges confirms since_seq in SLAVE_SYNCED_SEQ"
+        );
+        let ProtocolMessage::ChangesResponse {
+            next_seq,
+            master_seq,
+            truncated,
+            ..
+        } = &resp
+        else {
+            unreachable!();
+        };
+        let (next_seq, master_seq, truncated) = (*next_seq, *master_seq, *truncated);
+        assert!(!truncated);
+        assert_eq!(master_seq, target_seq);
+        assert!(next_seq > expected_since);
+        pages += 1;
 
-    // 5. Deliver responses strictly out of order: window 3, then 1, then 2, then 0.
-    let mut resps: Vec<Option<ProtocolMessage>> = responses.into_iter().map(Some).collect();
-    let mut pending_to_master = other_initial;
-    for idx in [3usize, 1, 2] {
-        let out = alice.send(resps[idx].take().unwrap());
-        pending_to_master.extend(out);
+        let mut out = alice.send(resp);
+        let get_count = out
+            .iter()
+            .filter(|m| matches!(m, ProtocolMessage::GetChanges { .. }))
+            .count();
+        if next_seq < target_seq {
+            assert_eq!(get_count, 1, "page {pages} must prefetch exactly one next GetChanges");
+            assert!(
+                matches!(
+                    &out[0],
+                    ProtocolMessage::GetChanges {
+                        checkout_id,
+                        since_seq,
+                        max_bytes,
+                    } if checkout_id == "src"
+                        && *since_seq == next_seq
+                        && *max_bytes == CHANGES_PAGE_MAX_BYTES
+                ),
+                "next GetChanges({next_seq}) must be emitted BEFORE apply steps: {out:?}"
+            );
+            assert!(
+                out[1..]
+                    .iter()
+                    .any(|m| matches!(m, ProtocolMessage::NeedBlob { .. })),
+                "received page {pages} must emit apply steps after the prefetched GetChanges"
+            );
+            in_flight_get = Some(out.remove(0));
+            assert!(
+                alice
+                    .send(ProtocolMessage::ChangesAvailable {
+                        master_seq: target_seq,
+                    })
+                    .is_empty(),
+                "no second overlapping GetChanges may be emitted while page {}+1 is in flight",
+                pages
+            );
+        } else {
+            assert_eq!(get_count, 0, "final page must not emit another GetChanges");
+        }
+        // Page must be applied immediately in arrival order.
         assert_eq!(
             alice.synced_seq("src").unwrap(),
-            s_init,
-            "out-of-order window {idx} must be buffered without advancing synced_seq"
+            next_seq,
+            "page {pages} must advance synced_seq immediately on arrival"
         );
-        assert!(
-            local_alice.join("init.txt").exists(),
-            "buffered window {idx} must not apply before window 0"
-        );
-        assert!(
-            !local_alice.join("d7/f127.txt").exists(),
-            "later window files must not apply before window 0"
-        );
+        if pages == 1 {
+            assert!(
+                !local_alice.join("init.txt").exists(),
+                "page 1 must apply the early delete of init.txt immediately"
+            );
+        }
+        pending_to_master.extend(out);
+        expected_since = next_seq;
     }
+    assert_eq!(pages, 3, "expected a 3-page catch-up (got {pages})");
 
-    // Delivering window 0 drains windows 0 -> 1 -> 2 -> 3 in strict ascending seq order!
-    pending_to_master.extend(alice.send(resps[0].take().unwrap()));
-    assert_eq!(
-        alice.synced_seq("src").unwrap(),
-        target_seq,
-        "draining window 0 must apply all buffered windows through target_seq"
-    );
-    assert!(
-        !local_alice.join("init.txt").exists(),
-        "tombstone from window 0 must delete init.txt"
-    );
-
-    // 6. Pump downloads, crawl completion, and final RootReport/RootAck until quiescent.
+    // 5. Pump downloads, crawl completion, and final RootReport/RootAck until quiescent.
     pending_to_master.extend(alice.finish_crawl().unwrap());
     pump_pair(&sandbox, &mut master, ALICE, &mut alice, pending_to_master);
 
-    // 7. Verify all 1,024 files, exact Merkle root convergence, and post-catchup tombstone GC.
-    for d in 0..8usize {
-        for f in 0..128usize {
-            let expected = format!("payload-d{d}-b{}", f % 4);
-            let actual = fs::read(local_alice.join(format!("d{d}/f{f:03}.txt"))).unwrap();
-            assert_eq!(actual, expected.as_bytes(), "mismatch at d{d}/f{f:03}.txt");
+    // 6. Verify all 30 files, exact Merkle root convergence, and post-catchup tombstone GC.
+    for d in 0..3usize {
+        for f in 0..10usize {
+            let expected = format!("payload-d{d}-f{f:02}");
+            let actual = fs::read(local_alice.join(format!("d{d}/f{f:02}.txt"))).unwrap();
+            assert_eq!(actual, expected.as_bytes(), "mismatch at d{d}/f{f:02}.txt");
         }
     }
     let alice_root = alice
@@ -1644,7 +1692,7 @@ fn pipelined_get_changes_buffers_out_of_order_windows_and_converges_root() {
     assert_eq!(
         master.storage_handle().min_slave_synced_seq().unwrap(),
         Some(target_seq),
-        "RootReport after pipelined catch-up must advance SLAVE_SYNCED_SEQ"
+        "RootReport after serial catch-up must advance SLAVE_SYNCED_SEQ"
     );
     assert_eq!(
         master

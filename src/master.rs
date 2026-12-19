@@ -1157,7 +1157,6 @@ mod tests {
                     ProtocolMessage::GetChanges {
                         checkout_id: "src".into(),
                         since_seq: seq0,
-                        until_seq: None,
                         max_bytes: arborsync_core::protocol::CHANGES_PAGE_MAX_BYTES,
                     },
                 )
@@ -1377,7 +1376,6 @@ mod tests {
                     ProtocolMessage::GetChanges {
                         checkout_id: "src".into(),
                         since_seq: seq0,
-                        until_seq: None,
                         max_bytes: arborsync_core::protocol::CHANGES_PAGE_MAX_BYTES,
                     },
                 )

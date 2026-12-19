@@ -34,7 +34,7 @@ use crate::tune::Tune;
 
 use bulk::{PendingDownload, PendingUpload};
 use cycle::{CheckoutCycle, DirtyMode, InFlightOp};
-use reconcile::{FeedEvent, FeedPage, FeedPipeline};
+use reconcile::get_changes_msg;
 
 pub use crate::apply::ApplyError;
 pub use crate::crawl::{RescanStat, RescanStated};
@@ -145,11 +145,10 @@ impl PlanGate {
     }
 }
 
+#[derive(Default)]
 pub(super) struct SnapshotState {
     pub(super) seen: HashSet<CanonicalPath>,
     pub(super) absent_synced: Vec<(CanonicalPath, Option<FileMetadata>, Option<u64>)>,
-    pub(super) target_seq: u64,
-    pub(super) safe_only: bool,
 }
 
 struct Checkout {
@@ -159,7 +158,7 @@ struct Checkout {
     case_insensitive: bool,
     synced_seq: u64,
     known_master_seq: u64,
-    feed: FeedPipeline,
+    changes_in_flight: bool,
     snapshot: Option<SnapshotState>,
     pending_root_report: bool,
     last_snapshot_seq: Option<u64>,
@@ -177,7 +176,7 @@ impl Checkout {
             case_insensitive,
             synced_seq,
             known_master_seq: 0,
-            feed: FeedPipeline::default(),
+            changes_in_flight: false,
             snapshot: None,
             pending_root_report: false,
             last_snapshot_seq: None,
@@ -612,7 +611,7 @@ impl Slave {
         self.crawl.clear();
         self.invalidate_all_hashes();
         for checkout in self.checkouts.values_mut() {
-            checkout.feed.clear();
+            checkout.changes_in_flight = false;
             checkout.known_master_seq = 0;
             checkout.snapshot = None;
             checkout.pending_root_report = false;
@@ -957,12 +956,11 @@ impl Slave {
             }
             ProtocolMessage::ChangesResponse {
                 checkout_id,
-                since_seq,
                 entries,
                 next_seq,
                 master_seq,
                 truncated,
-            } => self.on_changes_response(checkout_id, since_seq, entries, next_seq, master_seq, truncated),
+            } => self.on_changes_response(checkout_id, entries, next_seq, master_seq, truncated),
             ProtocolMessage::SubscribeReject {
                 reason,
                 denied_centrals,
@@ -1084,7 +1082,6 @@ impl Slave {
     fn on_changes_response(
         &mut self,
         checkout_id: String,
-        since_seq: u64,
         entries: Vec<ChangeEntry>,
         next_seq: u64,
         master_seq: u64,
@@ -1093,87 +1090,48 @@ impl Slave {
         let Some(ck) = self.checkouts.get_mut(&checkout_id) else {
             return Ok(SlaveStep::Reply(Reply::Send(Vec::new())));
         };
+        ck.changes_in_flight = false;
         ck.known_master_seq = ck.known_master_seq.max(master_seq);
         if ck.plan_gate.is_held() {
-            ck.feed.clear();
             return Ok(SlaveStep::Reply(Reply::Send(Vec::new())));
         }
         let in_plan_gate = !ck.plan_gate.is_live();
         let in_snapshot = ck.snapshot.is_some();
-        let (out, ready) = match ck.feed.on_response(
-            &checkout_id,
-            since_seq,
-            entries,
-            next_seq,
-            master_seq,
-            truncated,
-            in_snapshot,
-        ) {
-            FeedEvent::Ignore => return Ok(SlaveStep::Reply(Reply::Send(Vec::new()))),
-            FeedEvent::StartSnapshot { target_seq } => {
-                if let Some(collected) = ck.plan_gate.collecting_mut() {
-                    collected.clear();
-                }
-                return Ok(SlaveStep::Reply(Reply::Send(self.start_snapshot(
-                    &checkout_id,
-                    target_seq,
-                    in_plan_gate,
-                ))));
+        if truncated && !in_snapshot {
+            if let Some(collected) = ck.plan_gate.collecting_mut() {
+                collected.clear();
             }
-            FeedEvent::Ready { outbound, ready } => (outbound, ready),
-        };
-        if in_plan_gate {
-            return self.absorb_plan_pages(&checkout_id, ready, out);
+            return Ok(SlaveStep::Reply(Reply::Send(
+                self.start_snapshot(&checkout_id, master_seq)
+                    .into_iter()
+                    .collect(),
+            )));
         }
-        if in_snapshot {
-            return self.absorb_snapshot_pages(&checkout_id, ready, out);
-        }
-        self.absorb_live_pages(&checkout_id, ready, out)
-    }
 
-    fn absorb_plan_pages(
-        &mut self,
-        checkout_id: &str,
-        ready: Vec<FeedPage>,
-        mut out: Vec<ProtocolMessage>,
-    ) -> Result<SlaveStep, SlaveError> {
-        let done_seqs = {
-            let ck = self.checkouts.get_mut(checkout_id).unwrap();
-            let mut last_next = ck.feed.expected_seq();
-            let mut last_master = ck.known_master_seq;
-            for page in ready {
-                if let Some(snap) = ck.snapshot.as_mut() {
-                    debug_assert!(snap.safe_only);
-                    snap.target_seq = snap.target_seq.max(page.master_seq);
-                }
-                if let Some(collected) = ck.plan_gate.collecting_mut() {
-                    collected.extend(page.entries);
-                }
-                last_next = page.next_seq;
-                last_master = last_master.max(page.master_seq);
-            }
-            if ck.feed.is_active() {
-                None
-            } else {
-                let target = ck.snapshot.as_ref().map_or(last_master, |s| s.target_seq.max(last_master));
-                if last_next < target {
-                    out.extend(ck.feed.schedule(checkout_id, last_next, target));
-                    None
-                } else {
-                    Some((last_next, target))
-                }
-            }
-        };
-        if let Some((next_seq, master_seq)) = done_seqs {
-            return match self.finish_plan_gate(checkout_id, next_seq, master_seq)? {
-                SlaveStep::Reply(Reply::Send(msgs)) => {
-                    out.extend(msgs);
-                    Ok(SlaveStep::Reply(Reply::Send(out)))
-                }
-                other => Ok(other),
-            };
+        // Emit the next GetChanges BEFORE applying the current page so the next
+        // RTT overlaps local apply while keeping at most one request in flight.
+        let target_seq = ck.known_master_seq;
+        let mut out = Vec::new();
+        if next_seq < target_seq {
+            ck.changes_in_flight = true;
+            out.push(get_changes_msg(&checkout_id, next_seq));
         }
-        Ok(SlaveStep::Reply(Reply::Send(out)))
+
+        if in_plan_gate {
+            if let Some(collected) = self
+                .checkouts
+                .get_mut(&checkout_id)
+                .and_then(|ck| ck.plan_gate.collecting_mut())
+            {
+                collected.extend(entries);
+            }
+            if out.is_empty() {
+                return self.finish_plan_gate(&checkout_id, next_seq, target_seq);
+            }
+            return Ok(SlaveStep::Reply(Reply::Send(out)));
+        }
+
+        self.apply_feed_page(&checkout_id, entries, next_seq, target_seq, in_snapshot, out)
     }
 
     pub(super) fn finish_plan_gate(
@@ -1182,11 +1140,11 @@ impl Slave {
         next_seq: u64,
         master_seq: u64,
     ) -> Result<SlaveStep, SlaveError> {
-        let snapshot = self
+        let is_snapshot = self
             .checkouts
             .get_mut(checkout_id)
-            .and_then(|ck| ck.snapshot.take());
-        let is_snapshot = snapshot.is_some();
+            .and_then(|ck| ck.snapshot.take())
+            .is_some();
         let prev = std::mem::replace(
             &mut self.checkouts.get_mut(checkout_id).unwrap().plan_gate,
             PlanGate::Live,
@@ -1215,30 +1173,23 @@ impl Slave {
                     let mut out = Vec::new();
                     let apply_step = if is_snapshot {
                         if let Some(ck) = self.checkouts.get_mut(checkout_id) {
-                            ck.snapshot = Some(SnapshotState {
-                                seen: HashSet::new(),
-                                absent_synced: Vec::new(),
-                                target_seq: master_seq,
-                                safe_only: false,
-                            });
+                            ck.snapshot = Some(SnapshotState::default());
                         }
-                        self.absorb_snapshot_pages(
+                        self.apply_feed_page(
                             checkout_id,
-                            vec![FeedPage {
-                                entries: collected,
-                                next_seq: master_seq,
-                                master_seq,
-                            }],
+                            collected,
+                            master_seq,
+                            master_seq,
+                            true,
                             Vec::new(),
                         )?
                     } else {
-                        self.absorb_live_pages(
+                        self.apply_feed_page(
                             checkout_id,
-                            vec![FeedPage {
-                                entries: collected,
-                                next_seq,
-                                master_seq,
-                            }],
+                            collected,
+                            next_seq,
+                            master_seq,
+                            false,
                             Vec::new(),
                         )?
                     };
@@ -1266,46 +1217,6 @@ impl Slave {
                 Ok(SlaveStep::Reply(Reply::Send(Vec::new())))
             }
         }
-    }
-
-    fn absorb_live_pages(
-        &mut self,
-        checkout_id: &str,
-        ready: Vec<FeedPage>,
-        mut out: Vec<ProtocolMessage>,
-    ) -> Result<SlaveStep, SlaveError> {
-        let mut max_next = 0u64;
-        for page in ready {
-            match self.apply_change_batch(checkout_id, page.entries, false)? {
-                Ok(msgs) => out.extend(msgs),
-                Err(reason) => return Ok(SlaveStep::Reply(Reply::Hangup { reason })),
-            }
-            max_next = max_next.max(page.next_seq);
-        }
-        let idle = if let Some(ck) = self.checkouts.get_mut(checkout_id) {
-            if max_next > ck.synced_seq {
-                ck.synced_seq = max_next;
-                self.store
-                    .set_synced_seq(&ck.id, max_next)
-                    .map_err(SlaveError::index)?;
-            }
-            let idle = !ck.feed.is_active();
-            if idle && ck.feed.take_used_pipeline() {
-                ck.pending_root_report = true;
-            }
-            idle
-        } else {
-            false
-        };
-        if idle {
-            let reqs = self.maybe_request_changes(checkout_id);
-            if !reqs.is_empty() {
-                out.extend(reqs);
-            } else {
-                self.maybe_emit_root_report(checkout_id, &mut out)?;
-            }
-        }
-        Ok(SlaveStep::Reply(Reply::Send(out)))
     }
 
     pub(super) fn apply_remote_present(
@@ -1579,7 +1490,7 @@ impl Slave {
                             ck.known_master_seq = ck.known_master_seq.max(master_seq);
                             if can_fast_forward
                                 && master_seq == ck.synced_seq.saturating_add(1)
-                                && !ck.feed.is_active()
+                                && !ck.changes_in_flight
                                 && ck.snapshot.is_none()
                             {
                                 ck.synced_seq = master_seq;

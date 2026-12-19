@@ -64,7 +64,6 @@ fn pull_changes(
             ProtocolMessage::GetChanges {
                 checkout_id: checkout_id.into(),
                 since_seq,
-                until_seq: None,
                 max_bytes: arborsync_core::protocol::CHANGES_PAGE_MAX_BYTES,
             },
         )

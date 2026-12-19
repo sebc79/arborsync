@@ -5,9 +5,9 @@ use crate::hash::{ContentHash, FileNode, SubtreeRoot};
 use crate::meta::FileMetadata;
 use crate::path::CanonicalPath;
 
-pub const PROTOCOL_VERSION: u16 = 9;
+pub const PROTOCOL_VERSION: u16 = 10;
 /// Protocol identifier label (transport sessions negotiate per-transport TLS ALPN).
-pub const PROTOCOL_PREAMBLE: &[u8] = b"arborsync-v9";
+pub const PROTOCOL_PREAMBLE: &[u8] = b"arborsync-v10";
 /// Maximum control frame (header + bincode body). Larger → disconnect.
 pub const MAX_CONTROL_FRAME: usize = 2 * 1024 * 1024;
 /// Target encoded-byte budget for one `ChangesResponse` page (~1 MiB, comfortably
@@ -261,11 +261,10 @@ pub enum ProtocolMessage {
         master_seq: u64,
     },
     /// Slave -> Master: pull next byte-capped page of changes under
-    /// `checkout_id`'s prefix with `since_seq < seq <= until_seq` (or `master_seq`).
+    /// `checkout_id`'s prefix with `since_seq < seq <= master_seq`.
     GetChanges {
         checkout_id: String,
         since_seq: u64,
-        until_seq: Option<u64>,
         max_bytes: u32,
     },
     /// Master -> Slave: byte-capped page of changes since `since_seq` (or
@@ -273,7 +272,6 @@ pub enum ProtocolMessage {
     /// retention horizon).
     ChangesResponse {
         checkout_id: String,
-        since_seq: u64,
         entries: Vec<ChangeEntry>,
         next_seq: u64,
         master_seq: u64,

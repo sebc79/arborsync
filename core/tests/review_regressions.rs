@@ -407,7 +407,6 @@ fn directory_metadata_echo_is_silent_and_immediate_chmod_announces() {
             ProtocolMessage::GetChanges {
                 checkout_id: "bak".into(),
                 since_seq: seq0,
-                until_seq: None,
                 max_bytes: arborsync_core::protocol::CHANGES_PAGE_MAX_BYTES,
             },
         )
@@ -446,7 +445,6 @@ fn directory_metadata_echo_is_silent_and_immediate_chmod_announces() {
             ProtocolMessage::GetChanges {
                 checkout_id: "bak".into(),
                 since_seq: seq1,
-                until_seq: None,
                 max_bytes: arborsync_core::protocol::CHANGES_PAGE_MAX_BYTES,
             },
         )
@@ -619,7 +617,6 @@ fn inbound_pending_and_pending_pull_block_local_dirty_until_settled() {
     let pull_meta = file_meta(b"pulled-from-master");
     let pull_need = a.send(ProtocolMessage::ChangesResponse {
         checkout_id: "src".into(),
-        since_seq: 0,
         entries: vec![ChangeEntry {
             path: p("/src/pulled.txt"),
             seq: 1,
@@ -678,7 +675,6 @@ fn inbound_pending_and_pending_pull_block_local_dirty_until_settled() {
 fn dir_change(path: &str, seq: u64) -> ProtocolMessage {
     ProtocolMessage::ChangesResponse {
         checkout_id: "src".into(),
-        since_seq: seq.saturating_sub(1),
         entries: vec![ChangeEntry {
             path: p(path),
             seq,

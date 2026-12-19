@@ -135,7 +135,6 @@ impl Master {
         peer: [u8; 32],
         checkout_id: String,
         since_seq: u64,
-        until_seq: Option<u64>,
         max_bytes: u32,
     ) -> Result<ProtocolMessage, MasterError> {
         let checkout = CheckoutName::new(&checkout_id);
@@ -148,27 +147,20 @@ impl Master {
             .read_changes_since(
                 &session.central,
                 since_seq,
-                until_seq,
                 max_bytes.clamp(1, CHANGES_PAGE_MAX_BYTES),
             )
             .map_err(MasterError::index)?;
-        // Only unbounded sequential pulls confirm contiguous slave progress;
-        // pipelined bounded windows (`until_seq.is_some()`) may arrive out of
-        // order and confirm progress via `RootReport` once applied in order.
-        if until_seq.is_none() {
-            let confirmed_seq = if page.entries.is_empty() && !page.truncated {
-                page.next_seq
-            } else {
-                since_seq.min(page.master_seq)
-            };
-            self.store
-                .record_slave_synced_seq(session.slave.as_str(), &checkout_id, confirmed_seq)
-                .map_err(MasterError::index)?;
-            self.maybe_gc_tombstones()?;
-        }
+        let confirmed_seq = if page.entries.is_empty() && !page.truncated {
+            page.next_seq
+        } else {
+            since_seq.min(page.master_seq)
+        };
+        self.store
+            .record_slave_synced_seq(session.slave.as_str(), &checkout_id, confirmed_seq)
+            .map_err(MasterError::index)?;
+        self.maybe_gc_tombstones()?;
         Ok(ProtocolMessage::ChangesResponse {
             checkout_id,
-            since_seq,
             entries: page.entries,
             next_seq: page.next_seq,
             master_seq: page.master_seq,
