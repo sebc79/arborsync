@@ -2,7 +2,9 @@ use std::collections::HashSet;
 
 use arborsync_core::hash::{ContentHash, DirNode, FileNode};
 use arborsync_core::meta::FileMetadata;
-use arborsync_core::protocol::ChangeKind;
+use arborsync_core::protocol::{
+    CHANGES_PAGE_MAX_BYTES, ChangeKind, MAX_CONTROL_FRAME, ProtocolMessage, encode_control,
+};
 use arborsync_core::storage::{CheckoutId, RedbStorage, TOMBSTONE_MAX_AGE_SECS};
 use arborsync_core::test_support::p;
 use redb::{Database, ReadableTable, ReadableTableMetadata, TableDefinition};
@@ -483,7 +485,14 @@ fn change_log_compacts_to_one_row_per_path_across_overwrites_and_recreates() {
                 .write_batch(|batch| batch.put_meta(&master, &path, &meta(i)))
                 .unwrap();
         }
-        let page = store.read_changes_since(&p("/"), 0, 100).unwrap();
+        let page = store
+            .read_changes_since(
+                &p("/"),
+                0,
+                None,
+                arborsync_core::protocol::CHANGES_PAGE_MAX_BYTES,
+            )
+            .unwrap();
         assert!(!page.truncated);
         assert_eq!(page.entries.len(), 1);
         assert_eq!(page.entries[0].path, path);
@@ -524,15 +533,42 @@ fn tombstone_gc_preserves_live_change_log_rows_and_snapshot_from_zero() {
         assert_eq!(store.tombstone_seq(&doomed).unwrap(), None);
 
         // Full re-snapshot from seq 0 MUST NOT be truncated and MUST still contain live file A.
-        let snap = store.read_changes_since(&p("/"), 0, 100).unwrap();
+        let snap = store
+            .read_changes_since(
+                &p("/"),
+                0,
+                None,
+                arborsync_core::protocol::CHANGES_PAGE_MAX_BYTES,
+            )
+            .unwrap();
         assert!(!snap.truncated, "since_seq = 0 must never be truncated");
         assert_eq!(snap.entries.len(), 1);
         assert_eq!(snap.entries[0].path, keep);
         assert_eq!(snap.entries[0].kind, ChangeKind::Present(meta(1)));
 
         // Incremental sync from 1 (< oldest_retained = 3) MUST be truncated; from 3 is not.
-        assert!(store.read_changes_since(&p("/"), 1, 100).unwrap().truncated);
-        assert!(!store.read_changes_since(&p("/"), 3, 100).unwrap().truncated);
+        assert!(
+            store
+                .read_changes_since(
+                    &p("/"),
+                    1,
+                    None,
+                    arborsync_core::protocol::CHANGES_PAGE_MAX_BYTES,
+                )
+                .unwrap()
+                .truncated
+        );
+        assert!(
+            !store
+                .read_changes_since(
+                    &p("/"),
+                    3,
+                    None,
+                    arborsync_core::protocol::CHANGES_PAGE_MAX_BYTES,
+                )
+                .unwrap()
+                .truncated
+        );
     }
 
     let db = Database::open(&db_path).unwrap();
@@ -568,4 +604,96 @@ fn slave_synced_seq_monotonic_min_and_prune_lifecycle() {
     let db = Database::open(&db_path).unwrap();
     let txn = db.begin_read().unwrap();
     assert_eq!(txn.open_table(SLAVE_SYNCED_SEQ).unwrap().len().unwrap(), 0);
+}
+
+#[test]
+fn change_log_read_pages_by_encoded_bytes_and_fits_large_batch_in_one_mib() {
+    let (_dir, store) = open_tmp();
+    let master = CheckoutId::master();
+
+    // Seed 600 entries under `/src` plus interleaved entries under `/other`.
+    store
+        .write_batch(|batch| {
+            for i in 0..600u32 {
+                let path = p(&format!("/src/dir/file-{i:04}.txt"));
+                batch.put_meta(&master, &path, &meta((i % 251) as u8))?;
+                if i % 10 == 0 {
+                    let other = p(&format!("/other/skip-{i:04}.txt"));
+                    batch.put_meta(&master, &other, &meta(9))?;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    let master_seq = store.master_seq().unwrap();
+    assert_eq!(master_seq, 660);
+
+    // 1. With CHANGES_PAGE_MAX_BYTES (1 MiB), all 600 `/src` entries fit in a single page
+    //    (unlike the old 256-entry cap) and encode cleanly inside MAX_CONTROL_FRAME.
+    let single = store
+        .read_changes_since(&p("/src"), 0, None, CHANGES_PAGE_MAX_BYTES)
+        .unwrap();
+    assert!(!single.truncated);
+    assert_eq!(single.entries.len(), 600);
+    assert_eq!(single.next_seq, master_seq);
+    assert_eq!(single.master_seq, master_seq);
+    let wire = encode_control(&ProtocolMessage::ChangesResponse {
+        checkout_id: "src".into(),
+        since_seq: 0,
+        entries: single.entries.clone(),
+        next_seq: single.next_seq,
+        master_seq: single.master_seq,
+        truncated: single.truncated,
+    })
+    .expect("1 MiB ChangesResponse must encode cleanly");
+    assert!(wire.len() - 4 <= MAX_CONTROL_FRAME);
+
+    // 2. With a tight byte budget (512 bytes), pagination splits accurately by encoded bytes,
+    //    never truncating mid-entry and always making forward progress.
+    let mut cursor = 0u64;
+    let mut pages = 0usize;
+    let mut collected = Vec::new();
+    while cursor < master_seq {
+        let page = store.read_changes_since(&p("/src"), cursor, None, 512).unwrap();
+        assert!(!page.truncated);
+        assert!(page.next_seq > cursor, "next_seq must advance past cursor {cursor}");
+        assert!(
+            !page.entries.is_empty(),
+            "tight byte budget must emit at least one entry while entries remain"
+        );
+        let encoded_bytes: usize = page
+            .entries
+            .iter()
+            .map(|e| bincode::serde::encode_to_vec(e, bincode::config::standard()).unwrap().len())
+            .sum();
+        if page.entries.len() > 1 {
+            assert!(
+                encoded_bytes <= 512,
+                "multi-entry page encoded to {encoded_bytes} bytes (> 512)"
+            );
+        }
+        for e in &page.entries {
+            assert!(p("/src").covers(&e.path));
+        }
+        collected.extend(page.entries);
+        cursor = page.next_seq;
+        pages += 1;
+        assert!(pages < 650, "byte-capped pagination loop did not terminate");
+    }
+    assert!(pages > 10, "512-byte cap should split 600 entries across many pages (got {pages})");
+    assert_eq!(collected.len(), 600);
+    assert!(collected.windows(2).all(|w| w[0].seq < w[1].seq));
+    assert_eq!(collected, single.entries);
+
+    // 3. Even a 1-byte budget emits >= 1 complete entry, and `until_seq` bounds the scan window.
+    let tiny = store.read_changes_since(&p("/src"), 0, Some(25), 1).unwrap();
+    assert_eq!(tiny.entries.len(), 1);
+    assert!(tiny.next_seq <= 25);
+
+    let bounded = store
+        .read_changes_since(&p("/src"), 10, Some(50), CHANGES_PAGE_MAX_BYTES)
+        .unwrap();
+    assert_eq!(bounded.next_seq, 50);
+    assert!(!bounded.entries.is_empty());
+    assert!(bounded.entries.iter().all(|e| e.seq > 10 && e.seq <= 50));
 }

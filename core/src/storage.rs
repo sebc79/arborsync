@@ -420,32 +420,28 @@ impl RedbStorage {
             .transpose()
     }
 
-    /// Read a consistent MVCC page of changes under `prefix` with `seq > since_seq`.
-    /// Returns `truncated: true` if `since_seq > 0 && since_seq < oldest_retained_seq`.
+    /// Read a consistent MVCC byte-capped page of changes under `prefix` with
+    /// `since_seq < seq <= until_seq.unwrap_or(master_seq)`.
+    /// Sets `truncated: true` if `since_seq > 0 && since_seq < oldest_retained_seq`.
     pub fn read_changes_since(
         &self,
         prefix: &CanonicalPath,
         since_seq: u64,
-        limit: u32,
+        until_seq: Option<u64>,
+        max_bytes: u32,
     ) -> Result<ChangePage, RedbStoreError> {
         let txn = self.db.begin_read()?;
         let seq_table = txn.open_table(MASTER_SEQ)?;
         let master_seq = read_u64_key(&seq_table, MASTER_SEQ_KEY)?;
         let oldest_retained = read_u64_key(&seq_table, OLDEST_RETAINED_SEQ_KEY)?;
-        if since_seq > 0 && since_seq < oldest_retained {
-            return Ok(ChangePage {
-                entries: Vec::new(),
-                next_seq: since_seq,
-                master_seq,
-                truncated: true,
-            });
-        }
-        if since_seq >= master_seq || limit == 0 {
+        let truncated = since_seq > 0 && since_seq < oldest_retained;
+        let upper = until_seq.unwrap_or(master_seq).min(master_seq);
+        if since_seq >= upper {
             return Ok(ChangePage {
                 entries: Vec::new(),
                 next_seq: since_seq.min(master_seq),
                 master_seq,
-                truncated: false,
+                truncated,
             });
         }
         let change_log = txn.open_table(CHANGE_LOG)?;
@@ -454,10 +450,11 @@ impl RedbStorage {
         let master_ck = CheckoutId::master();
 
         let start = since_seq.saturating_add(1).to_be_bytes();
-        let end = master_seq.to_be_bytes();
-        let cap = limit as usize;
+        let end = upper.to_be_bytes();
+        let cap = max_bytes.max(1) as usize;
         let mut entries = Vec::new();
-        let mut next_seq = since_seq;
+        let mut encoded_bytes = 0usize;
+        let mut scanned_seq = since_seq;
         let mut hit_limit = false;
 
         for row in change_log.range(start.as_slice()..=end.as_slice())? {
@@ -470,37 +467,44 @@ impl RedbStorage {
             let raw_path = std::str::from_utf8(v.value())
                 .map_err(|e| RedbStoreError::Bincode(e.to_string()))?;
             let path = CanonicalPath::from_stored(raw_path);
-            next_seq = seq;
 
             if !prefix.covers(&path) {
+                scanned_seq = seq;
                 continue;
             }
-            if let Some(meta) = get_row_from_table(&meta_table, &master_ck, &path, decode_meta)? {
-                entries.push(ChangeEntry {
+            let entry = if let Some(meta) =
+                get_row_from_table(&meta_table, &master_ck, &path, decode_meta)?
+            {
+                ChangeEntry {
                     path,
                     seq,
                     kind: ChangeKind::Present(meta),
-                });
+                }
             } else if tombstones_table.get(path.as_str().as_bytes())?.is_some() {
-                entries.push(ChangeEntry {
+                ChangeEntry {
                     path,
                     seq,
                     kind: ChangeKind::Deleted,
-                });
-            }
-            if entries.len() >= cap {
+                }
+            } else {
+                scanned_seq = seq;
+                continue;
+            };
+            let entry_bytes = encoded_entry_bytes(&entry)?;
+            if !entries.is_empty() && encoded_bytes.saturating_add(entry_bytes) > cap {
                 hit_limit = true;
                 break;
             }
+            encoded_bytes = encoded_bytes.saturating_add(entry_bytes);
+            scanned_seq = seq;
+            entries.push(entry);
         }
-        if !hit_limit {
-            next_seq = master_seq;
-        }
+        let next_seq = if hit_limit { scanned_seq } else { upper };
         Ok(ChangePage {
             entries,
             next_seq,
             master_seq,
-            truncated: false,
+            truncated,
         })
     }
 
@@ -1833,6 +1837,13 @@ where
         }
     }
     Ok(())
+}
+
+fn encoded_entry_bytes(entry: &ChangeEntry) -> Result<usize, RedbStoreError> {
+    let mut w = bincode::enc::write::SizeWriter::default();
+    bincode::serde::encode_into_writer(entry, &mut w, bincode::config::standard())
+        .map_err(|e| RedbStoreError::Bincode(e.to_string()))?;
+    Ok(w.bytes_written)
 }
 
 #[cfg(test)]

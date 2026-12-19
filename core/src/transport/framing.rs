@@ -382,12 +382,13 @@ fn control_summary(msg: &ProtocolMessage) -> String {
     match msg {
         ProtocolMessage::ChangesResponse {
             checkout_id,
+            since_seq,
             entries,
             next_seq,
             master_seq,
             truncated,
         } => format!(
-            "ChangesResponse checkout={checkout_id} entries={} next_seq={next_seq} master_seq={master_seq} truncated={truncated}",
+            "ChangesResponse checkout={checkout_id} since_seq={since_seq} entries={} next_seq={next_seq} master_seq={master_seq} truncated={truncated}",
             entries.len()
         ),
         ProtocolMessage::Commit { ops, .. } => {
@@ -450,7 +451,7 @@ impl ControlBuffer {
         let len = u32::from_be_bytes(header) as usize;
         if len > MAX_CONTROL_FRAME {
             log::warn!(
-                "incoming control length {len} exceeds 1 MiB (header {:02x} {:02x} {:02x} {:02x})",
+                "incoming control length {len} exceeds 2 MiB (header {:02x} {:02x} {:02x} {:02x})",
                 header[0],
                 header[1],
                 header[2],

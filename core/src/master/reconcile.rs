@@ -4,7 +4,7 @@ use crate::hash::SubtreeRoot;
 use crate::index;
 use crate::keys::format_hex_key;
 use crate::path::CanonicalPath;
-use crate::protocol::{CheckoutAck, CheckoutRef, ProtocolMessage};
+use crate::protocol::{CHANGES_PAGE_MAX_BYTES, CheckoutAck, CheckoutRef, ProtocolMessage};
 use crate::rules::roots_match_for_checkout;
 use crate::storage::CheckoutId;
 
@@ -138,7 +138,8 @@ impl Master {
         peer: [u8; 32],
         checkout_id: String,
         since_seq: u64,
-        limit: u32,
+        until_seq: Option<u64>,
+        max_bytes: u32,
     ) -> Result<ProtocolMessage, MasterError> {
         let checkout = CheckoutName::new(&checkout_id);
         let session = match self.live_checkout(&peer, &checkout) {
@@ -147,19 +148,30 @@ impl Master {
         };
         let page = self
             .store
-            .read_changes_since(&session.central, since_seq, limit.clamp(1, 1024))
+            .read_changes_since(
+                &session.central,
+                since_seq,
+                until_seq,
+                max_bytes.clamp(1, CHANGES_PAGE_MAX_BYTES),
+            )
             .map_err(MasterError::index)?;
-        let confirmed_seq = if page.entries.is_empty() && !page.truncated {
-            page.next_seq
-        } else {
-            since_seq.min(page.master_seq)
-        };
-        self.store
-            .record_slave_synced_seq(session.slave.as_str(), &checkout_id, confirmed_seq)
-            .map_err(MasterError::index)?;
-        self.maybe_gc_tombstones()?;
+        // Only unbounded sequential pulls confirm contiguous slave progress;
+        // pipelined bounded windows (`until_seq.is_some()`) may arrive out of
+        // order and confirm progress via `RootReport` once applied in order.
+        if until_seq.is_none() {
+            let confirmed_seq = if page.entries.is_empty() && !page.truncated {
+                page.next_seq
+            } else {
+                since_seq.min(page.master_seq)
+            };
+            self.store
+                .record_slave_synced_seq(session.slave.as_str(), &checkout_id, confirmed_seq)
+                .map_err(MasterError::index)?;
+            self.maybe_gc_tombstones()?;
+        }
         Ok(ProtocolMessage::ChangesResponse {
             checkout_id,
+            since_seq,
             entries: page.entries,
             next_seq: page.next_seq,
             master_seq: page.master_seq,

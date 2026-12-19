@@ -16,8 +16,8 @@ use arborsync_core::meta::{FileMetadata, hash_bytes};
 use arborsync_core::path::CanonicalPath;
 use arborsync_core::plan::PlanAction;
 use arborsync_core::protocol::{
-    ChangeEntry, ChangeKind, CommitOp, ProtocolMessage, TransferFailure, TransferId,
-    TransferOutcome, TransferResult,
+    CHANGES_PAGE_MAX_BYTES, ChangeEntry, ChangeKind, CommitOp, ProtocolMessage, TransferFailure,
+    TransferId, TransferOutcome, TransferResult,
 };
 use arborsync_core::slave::Slave;
 use arborsync_core::storage::{CheckoutId, LastSyncedRow, RedbStorage, TOMBSTONE_MAX_AGE_SECS};
@@ -68,7 +68,7 @@ fn get_changes(
     peer: [u8; 32],
     checkout_id: &str,
     since_seq: u64,
-    limit: u32,
+    max_bytes: u32,
 ) -> (Vec<ChangeEntry>, u64, u64, bool) {
     match master
         .handle(
@@ -76,7 +76,8 @@ fn get_changes(
             ProtocolMessage::GetChanges {
                 checkout_id: checkout_id.into(),
                 since_seq,
-                limit,
+                until_seq: None,
+                max_bytes,
             },
         )
         .unwrap()
@@ -134,7 +135,7 @@ fn pump_pair(
         }
     };
 
-    for _ in 0..300 {
+    for _ in 0..10_000 {
         if let Some(m) = to_slave.pop_front() {
             let reply = slave.handle(m).unwrap();
             handle_slave_reply(reply, master, &mut to_master, &mut to_slave);
@@ -340,7 +341,12 @@ fn tombstone_gc_truncation_falls_back_to_merkle_without_resurrecting_delete() {
     // Live entry /src/keep.txt must still be returned by a full snapshot from seq 0 after GC!
     let snap = master
         .storage_handle()
-        .read_changes_since(&p("/src"), 0, 100)
+        .read_changes_since(
+            &p("/src"),
+            0,
+            None,
+            arborsync_core::protocol::CHANGES_PAGE_MAX_BYTES,
+        )
         .unwrap();
     assert!(!snap.truncated);
     assert!(
@@ -815,7 +821,12 @@ fn tombstone_and_change_log_lifecycle_empties_after_slaves_catch_up() {
 
         let snap = master
             .storage_handle()
-            .read_changes_since(&p("/"), 0, 100)
+            .read_changes_since(
+                &p("/"),
+                0,
+                None,
+                arborsync_core::protocol::CHANGES_PAGE_MAX_BYTES,
+            )
             .unwrap();
         assert!(!snap.truncated);
         assert!(
@@ -873,10 +884,10 @@ fn master_open_prunes_removed_peers_and_enforces_tombstone_age_cap() {
         );
         master.sub_both();
         // Both peers confirm sync at initial seq (empty GetChanges advances SLAVE_SYNCED_SEQ).
-        let (_, _, m0, _) = get_changes(&mut master, ALICE, "src", 0, 100);
-        let (_, _, _, _) = get_changes(&mut master, BACKUP, "bak", 0, 100);
+        let (_, _, m0, _) = get_changes(&mut master, ALICE, "src", 0, CHANGES_PAGE_MAX_BYTES);
+        let (_, _, _, _) = get_changes(&mut master, BACKUP, "bak", 0, CHANGES_PAGE_MAX_BYTES);
         // Confirm backup caught up via GetChanges(m0) so SLAVE_SYNCED_SEQ[(backup-1, bak)] = m0.
-        let (_, _, _, _) = get_changes(&mut master, BACKUP, "bak", m0, 100);
+        let (_, _, _, _) = get_changes(&mut master, BACKUP, "bak", m0, CHANGES_PAGE_MAX_BYTES);
         s_base = m0;
 
         // Backup disconnects and stays pinned at s_base.
@@ -897,7 +908,7 @@ fn master_open_prunes_removed_peers_and_enforces_tombstone_age_cap() {
             .unwrap();
         s_tomb1 = master.master_seq().unwrap();
         assert!(s_tomb1 > s_base);
-        let (_, _, _, _) = get_changes(&mut master, ALICE, "src", s_tomb1, 100);
+        let (_, _, _, _) = get_changes(&mut master, ALICE, "src", s_tomb1, CHANGES_PAGE_MAX_BYTES);
 
         // Tombstone MUST still be retained because backup-1 is pinned at s_base.
         assert_eq!(
@@ -957,7 +968,7 @@ fn master_open_prunes_removed_peers_and_enforces_tombstone_age_cap() {
         );
         master.sub_both();
         s_base2 = master.master_seq().unwrap();
-        let _ = get_changes(&mut master, BACKUP, "bak", s_base2, 100);
+        let _ = get_changes(&mut master, BACKUP, "bak", s_base2, CHANGES_PAGE_MAX_BYTES);
         master.disconnect(BACKUP);
 
         let (_, s_put) = commit_file_with(
@@ -973,7 +984,7 @@ fn master_open_prunes_removed_peers_and_enforces_tombstone_age_cap() {
             .handle(ALICE, commit_delete("src", "/src/aged.txt", Some(s_put)))
             .unwrap();
         s_tomb2 = master.master_seq().unwrap();
-        let _ = get_changes(&mut master, ALICE, "src", s_tomb2, 100);
+        let _ = get_changes(&mut master, ALICE, "src", s_tomb2, CHANGES_PAGE_MAX_BYTES);
         assert_eq!(
             master
                 .storage_handle()
@@ -1017,14 +1028,24 @@ fn master_open_prunes_removed_peers_and_enforces_tombstone_age_cap() {
         assert!(
             master
                 .storage_handle()
-                .read_changes_since(&p("/"), s_base2, 100)
+                .read_changes_since(
+                    &p("/"),
+                    s_base2,
+                    None,
+                    arborsync_core::protocol::CHANGES_PAGE_MAX_BYTES,
+                )
                 .unwrap()
                 .truncated
         );
         assert!(
             !master
                 .storage_handle()
-                .read_changes_since(&p("/"), 0, 100)
+                .read_changes_since(
+                    &p("/"),
+                    0,
+                    None,
+                    arborsync_core::protocol::CHANGES_PAGE_MAX_BYTES,
+                )
                 .unwrap()
                 .truncated
         );
@@ -1244,4 +1265,227 @@ fn safe_mode_previews_truncated_tombstone_gc_via_feed_snapshot() {
         .collect();
     assert_eq!(actions.get(&p("/src/old.txt")), Some(&PlanAction::DeleteLocal));
     assert_eq!(actions.get(&p("/src/fresh.txt")), Some(&PlanAction::Pull));
+}
+
+// =========================================================================
+// Test 9 (Slice D): Pipelined GetChanges issues 2-4 concurrent disjoint
+//         windows, buffers out-of-order responses, applies in strict
+//         ascending seq order, and converges to the exact master root
+// =========================================================================
+
+#[test]
+fn pipelined_get_changes_buffers_out_of_order_windows_and_converges_root() {
+    use arborsync_core::protocol::encode_control;
+
+    let sandbox = SyncSandbox::new();
+    let master_cfg = sandbox.write_master_config(vec![slave_acl("dev-alice", ALICE, &["/src"])]);
+    let mut master = TestMaster::new(
+        Master::open(
+            LoadedMaster::load(&master_cfg).unwrap(),
+            RedbStorage::in_memory().unwrap(),
+        )
+        .unwrap(),
+        MemoryContent::new(),
+    );
+
+    let local_alice = sandbox.add_checkout("dev-alice", "src");
+    let cfg_alice = sandbox.write_slave_config(
+        "dev-alice",
+        vec![CheckoutConfig {
+            id: "src".into(),
+            central: "/src".into(),
+            local: local_alice.to_string_lossy().into_owned(),
+        }],
+        vec![format_hex_key(&MASTER_PIN)],
+    );
+    let mut alice = TestSlave::new(
+        Slave::open(
+            LoadedSlave::load(&cfg_alice).unwrap(),
+            RedbStorage::in_memory().unwrap(),
+        )
+        .unwrap(),
+        MemoryContent::new(),
+    );
+
+    // 1. Seed one initial file and sync Alice so synced_seq > 0 and SLAVE_SYNCED_SEQ is recorded.
+    sandbox.tree(master.central_root()).file("src/init.txt", b"initial");
+    master.rescan().unwrap();
+    let sub = alice.subscribe();
+    pump_pair(&sandbox, &mut master, ALICE, &mut alice, vec![sub]);
+    let rescan_init = alice.run_rescan_stats("src");
+    pump_pair(&sandbox, &mut master, ALICE, &mut alice, rescan_init);
+    assert_eq!(fs::read(local_alice.join("init.txt")).unwrap(), b"initial");
+    let s_init = alice.synced_seq("src").unwrap();
+    assert!(s_init > 0);
+    assert_eq!(
+        master.storage_handle().min_slave_synced_seq().unwrap(),
+        Some(s_init)
+    );
+
+    // 2. Disconnect Alice and write >1,000 files across 8 directories + delete init.txt on master.
+    master.disconnect(ALICE);
+    alice.reset_session_state();
+    fs::remove_file(master.central_root().join("src/init.txt")).unwrap();
+    let tree = sandbox.tree(master.central_root());
+    for d in 0..8usize {
+        for f in 0..128usize {
+            let body = format!("payload-d{d}-b{}", f % 4);
+            tree.file(&format!("src/d{d}/f{f:03}.txt"), body.as_bytes());
+        }
+    }
+    master.rescan().unwrap();
+    let target_seq = master.master_seq().unwrap();
+    assert!(target_seq - s_init > 1000);
+    assert!(
+        master
+            .storage_handle()
+            .tombstone_seq(&p("/src/init.txt"))
+            .unwrap()
+            .is_some(),
+        "offline delete must leave tombstone until Alice catches up"
+    );
+
+    // 3. Reconnect Alice: SubscribeAck must trigger 4 concurrent disjoint GetChanges windows
+    //    BEFORE any ChangesResponse is delivered.
+    let sub_again = alice.subscribe();
+    let MasterReply::Send(sub_ack) = master.handle(ALICE, sub_again).unwrap() else {
+        panic!("expected SubscribeAck");
+    };
+    let initial_out = alice.send(sub_ack);
+    let mut get_changes_reqs = Vec::new();
+    let mut other_initial = Vec::new();
+    for msg in initial_out {
+        if matches!(msg, ProtocolMessage::GetChanges { .. }) {
+            get_changes_reqs.push(msg);
+        } else {
+            other_initial.push(msg);
+        }
+    }
+    assert_eq!(
+        get_changes_reqs.len(),
+        4,
+        "slave must emit 4 pipelined GetChanges concurrently before first response"
+    );
+    let mut prev_end = s_init;
+    for req in &get_changes_reqs {
+        let ProtocolMessage::GetChanges {
+            checkout_id,
+            since_seq,
+            until_seq,
+            max_bytes,
+        } = req
+        else {
+            unreachable!();
+        };
+        assert_eq!(checkout_id, "src");
+        assert_eq!(*since_seq, prev_end, "windows must be contiguous and disjoint");
+        let end = until_seq.expect("pipelined windows must be bounded by until_seq");
+        assert!(end > *since_seq);
+        assert_eq!(*max_bytes, CHANGES_PAGE_MAX_BYTES);
+        prev_end = end;
+    }
+    assert_eq!(prev_end, target_seq, "pipelined windows must cover up to master_seq");
+
+    // 4. Master answers all 4 windows; SLAVE_SYNCED_SEQ must NOT advance from bounded windows.
+    let mut responses = Vec::new();
+    for req in get_changes_reqs {
+        let MasterReply::Send(resp) = master.handle(ALICE, req).unwrap() else {
+            panic!("expected ChangesResponse");
+        };
+        encode_control(&resp).expect("pipelined ChangesResponse must fit MAX_CONTROL_FRAME");
+        responses.push(resp);
+    }
+    assert_eq!(
+        master.storage_handle().min_slave_synced_seq().unwrap(),
+        Some(s_init),
+        "pipelined bounded GetChanges must not prematurely advance SLAVE_SYNCED_SEQ"
+    );
+    assert!(
+        master
+            .storage_handle()
+            .tombstone_seq(&p("/src/init.txt"))
+            .unwrap()
+            .is_some(),
+        "tombstone must remain until slave confirms contiguous apply via RootReport"
+    );
+
+    // 5. Deliver responses strictly out of order: window 3, then 1, then 2, then 0.
+    let mut resps: Vec<Option<ProtocolMessage>> = responses.into_iter().map(Some).collect();
+    let mut pending_to_master = other_initial;
+    for idx in [3usize, 1, 2] {
+        let out = alice.send(resps[idx].take().unwrap());
+        pending_to_master.extend(out);
+        assert_eq!(
+            alice.synced_seq("src").unwrap(),
+            s_init,
+            "out-of-order window {idx} must be buffered without advancing synced_seq"
+        );
+        assert!(
+            local_alice.join("init.txt").exists(),
+            "buffered window {idx} must not apply before window 0"
+        );
+        assert!(
+            !local_alice.join("d7/f127.txt").exists(),
+            "later window files must not apply before window 0"
+        );
+    }
+
+    // Delivering window 0 drains windows 0 -> 1 -> 2 -> 3 in strict ascending seq order!
+    pending_to_master.extend(alice.send(resps[0].take().unwrap()));
+    assert_eq!(
+        alice.synced_seq("src").unwrap(),
+        target_seq,
+        "draining window 0 must apply all buffered windows through target_seq"
+    );
+    assert!(
+        !local_alice.join("init.txt").exists(),
+        "tombstone from window 0 must delete init.txt"
+    );
+
+    // 6. Pump downloads, crawl completion, and final RootReport/RootAck until quiescent.
+    pending_to_master.extend(alice.finish_crawl().unwrap());
+    pump_pair(&sandbox, &mut master, ALICE, &mut alice, pending_to_master);
+
+    // 7. Verify all 1,024 files, exact Merkle root convergence, and post-catchup tombstone GC.
+    for d in 0..8usize {
+        for f in 0..128usize {
+            let expected = format!("payload-d{d}-b{}", f % 4);
+            let actual = fs::read(local_alice.join(format!("d{d}/f{f:03}.txt"))).unwrap();
+            assert_eq!(actual, expected.as_bytes(), "mismatch at d{d}/f{f:03}.txt");
+        }
+    }
+    let alice_root = alice
+        .storage()
+        .get_dir_node(&CheckoutId::new("src"), &p("/src"))
+        .unwrap()
+        .expect("alice /src dir node");
+    let master_root = master
+        .storage_handle()
+        .get_dir_node(&CheckoutId::master(), &p("/src"))
+        .unwrap()
+        .expect("master /src dir node");
+    assert_eq!(alice_root, master_root, "slave must converge to exact master root");
+    let final_report = alice
+        .rescan("src")
+        .unwrap()
+        .into_iter()
+        .find(|m| matches!(m, ProtocolMessage::RootReport { .. }))
+        .expect("RootReport");
+    assert!(matches!(
+        master.handle(ALICE, final_report).unwrap(),
+        MasterReply::Send(ProtocolMessage::RootAck { matched: true, seq, .. }) if seq == target_seq
+    ));
+    assert_eq!(
+        master.storage_handle().min_slave_synced_seq().unwrap(),
+        Some(target_seq),
+        "RootReport after pipelined catch-up must advance SLAVE_SYNCED_SEQ"
+    );
+    assert_eq!(
+        master
+            .storage_handle()
+            .tombstone_seq(&p("/src/init.txt"))
+            .unwrap(),
+        None,
+        "tombstone must be GC'd once RootReport confirms catch-up"
+    );
 }

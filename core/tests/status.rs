@@ -240,6 +240,7 @@ fn slave_changes_and_root_report_increment_counters() {
     slave
         .handle(ProtocolMessage::ChangesResponse {
             checkout_id: "src".into(),
+            since_seq: 0,
             entries: Vec::new(),
             next_seq: 0,
             master_seq: 0,

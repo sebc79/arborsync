@@ -5,18 +5,21 @@ use crate::hash::{ContentHash, FileNode, SubtreeRoot};
 use crate::meta::FileMetadata;
 use crate::path::CanonicalPath;
 
-pub const PROTOCOL_VERSION: u16 = 7;
+pub const PROTOCOL_VERSION: u16 = 8;
 /// Protocol identifier label (transport sessions negotiate per-transport TLS ALPN).
-pub const PROTOCOL_PREAMBLE: &[u8] = b"arborsync-v7";
+pub const PROTOCOL_PREAMBLE: &[u8] = b"arborsync-v8";
 /// Maximum control frame (header + bincode body). Larger → disconnect.
-pub const MAX_CONTROL_FRAME: usize = 1024 * 1024;
+pub const MAX_CONTROL_FRAME: usize = 2 * 1024 * 1024;
+/// Target encoded-byte budget for one `ChangesResponse` page (~1 MiB, comfortably
+/// inside `MAX_CONTROL_FRAME`).
+pub const CHANGES_PAGE_MAX_BYTES: u32 = 1024 * 1024;
 /// One bulk chunk. A larger chunk is refused before the receiver allocates it.
 /// The logical body is the concatenation and may exceed this.
 pub const MAX_BULK_CHUNK: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum FrameError {
-    #[error("control frame exceeds 1 MiB")]
+    #[error("control frame exceeds 2 MiB")]
     TooLarge,
     #[error("bulk chunk exceeds 16 MiB")]
     BulkTooLarge,
@@ -258,17 +261,20 @@ pub enum ProtocolMessage {
     ChangesAvailable {
         master_seq: u64,
     },
-    /// Slave -> Master: pull next page of changes under `checkout_id`'s prefix
-    /// with `seq > since_seq`.
+    /// Slave -> Master: pull next byte-capped page of changes under
+    /// `checkout_id`'s prefix with `since_seq < seq <= until_seq` (or `master_seq`).
     GetChanges {
         checkout_id: String,
         since_seq: u64,
-        limit: u32,
+        until_seq: Option<u64>,
+        max_bytes: u32,
     },
-    /// Master -> Slave: page of changes since `since_seq` (or `truncated: true`
-    /// if `since_seq` is older than master's tombstone retention horizon).
+    /// Master -> Slave: byte-capped page of changes since `since_seq` (or
+    /// `truncated: true` if `since_seq` is older than master's tombstone
+    /// retention horizon).
     ChangesResponse {
         checkout_id: String,
+        since_seq: u64,
         entries: Vec<ChangeEntry>,
         next_seq: u64,
         master_seq: u64,

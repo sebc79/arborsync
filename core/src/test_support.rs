@@ -913,6 +913,7 @@ pub fn commit_rename(
 pub fn changes_present(ck: &str, path: &str, seq: u64, meta: FileMetadata) -> ProtocolMessage {
     ProtocolMessage::ChangesResponse {
         checkout_id: ck.into(),
+        since_seq: seq.saturating_sub(1),
         entries: vec![ChangeEntry {
             path: p(path),
             seq,
@@ -927,6 +928,7 @@ pub fn changes_present(ck: &str, path: &str, seq: u64, meta: FileMetadata) -> Pr
 pub fn changes_deleted(ck: &str, path: &str, seq: u64) -> ProtocolMessage {
     ProtocolMessage::ChangesResponse {
         checkout_id: ck.into(),
+        since_seq: seq.saturating_sub(1),
         entries: vec![ChangeEntry {
             path: p(path),
             seq,

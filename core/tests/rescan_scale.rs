@@ -85,6 +85,7 @@ fn measure(n: usize) {
         slave
             .handle(ProtocolMessage::ChangesResponse {
                 checkout_id: "src".into(),
+                since_seq: 0,
                 entries: vec![],
                 next_seq: 0,
                 master_seq: 0,
