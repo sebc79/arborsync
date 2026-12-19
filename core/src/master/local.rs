@@ -275,6 +275,7 @@ impl Master {
             plan.hash.push(need);
         }
         self.status.rescan(None);
+        self.maybe_gc_tombstones()?;
         Ok(plan)
     }
 

@@ -94,7 +94,7 @@ All hashes are 32-byte BLAKE3 digests, strongly typed in memory (`ContentHash`, 
   - Empty directory hash is `BLAKE3("")`.
 
 ### 3.3 StatFingerprint & Racy-Clean Rule
-Each `META` row (`MetaRow`, schema v3) stores `FileMetadata`, an optional POSIX `StatFingerprint { dev, ino, size, mtime_ns, ctime_ns }`, and `observed_at_ns: i64`.
+Each `META` row (`MetaRow`, schema v4) stores `FileMetadata`, an optional POSIX `StatFingerprint { dev, ino, size, mtime_ns, ctime_ns }`, and `observed_at_ns: i64`.
 
 During rescans and event inspection, ArborSync skips re-hashing a regular file only when:
 1. All five `StatFingerprint` fields match the cached row, **and**
@@ -105,8 +105,8 @@ Symlinks are always re-read (`readlink`) because target strings are tiny and fas
 ### 3.4 Storage & Rebuildable Cache Schema
 State is stored in an embedded **redb** database (`index.redb` on master, `cache.redb` on slave), partitioned by `CheckoutId` (`""` on master, checkout id on slave):
 
-- **Cache tables** (rebuilt automatically from disk on `META_SCHEMA_VERSION = 3` mismatch): `META`, `DIR_NODES`, `CHILDREN`, `CONTENT_INDEX`.
-- **Durable sync-state tables**: `LAST_SYNCED`, `FSEVENTS_CURSORS`, `SYNCED_SEQ`, `SAVED_PLAN` (slave); `MASTER_SEQ`, `ENTRY_SEQ`, `TOMBSTONES`, `CHANGE_LOG` (master).
+- **Cache tables** (rebuilt automatically from disk on `META_SCHEMA_VERSION = 4` mismatch): `META`, `DIR_NODES`, `CHILDREN`, `CONTENT_INDEX`.
+- **Durable sync-state tables**: `LAST_SYNCED`, `FSEVENTS_CURSORS`, `SYNCED_SEQ`, `SAVED_PLAN` (slave); `MASTER_SEQ`, `ENTRY_SEQ`, `TOMBSTONES`, `CHANGE_LOG`, `SLAVE_SYNCED_SEQ` (master).
 
 If `RedbStorage::open` detects an incompatible `META_SCHEMA_VERSION`, it drops and recreates the rebuildable cache tables cleanly without requiring manual migration.
 
@@ -118,8 +118,8 @@ If `RedbStorage::open` detects an incompatible `META_SCHEMA_VERSION`, it drops a
 Every committed mutation on master (from a slave CAS accept, local watcher, or rescan) advances the monotonic 64-bit `MASTER_SEQ` counter in the same redb write transaction as the index update:
 
 - **Live entries**: `ENTRY_SEQ` maps `path -> seq` for every present entry.
-- **Tombstones**: Deleting (or renaming away) a path writes `TOMBSTONES[path] = seq`. Recreating a path deletes its tombstone.
-- **Change log**: `CHANGE_LOG` maps `seq -> path` (with superseded earlier entries for the same path compacted out as newer mutations overwrite them).
+- **Tombstones**: Deleting (or renaming away) a path writes `TOMBSTONES[path] = (seq, deleted_at_secs)`. Recreating a path deletes its tombstone.
+- **Change log**: `CHANGE_LOG` maps `seq -> path` with strict 1:1 compaction (at most one row per path — its current live `ENTRY_SEQ` or active `TOMBSTONES` seq). Tombstone GC deletes only expired tombstone rows and never live `CHANGE_LOG` rows.
 
 ### 4.2 Pull-Based Change Feed
 Master never pushes unbounded per-file queues to slaves. Instead:

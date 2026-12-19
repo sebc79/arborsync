@@ -1,10 +1,16 @@
+use std::collections::HashSet;
+
 use arborsync_core::hash::{ContentHash, DirNode, FileNode};
 use arborsync_core::meta::FileMetadata;
-use arborsync_core::storage::{CheckoutId, RedbStorage};
+use arborsync_core::protocol::ChangeKind;
+use arborsync_core::storage::{CheckoutId, RedbStorage, TOMBSTONE_MAX_AGE_SECS};
 use arborsync_core::test_support::p;
-use redb::{Database, ReadableTable, TableDefinition};
+use redb::{Database, ReadableTable, ReadableTableMetadata, TableDefinition};
 
 const META: TableDefinition<&[u8], &[u8]> = TableDefinition::new("meta");
+const TOMBSTONES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("tombstones");
+const CHANGE_LOG: TableDefinition<&[u8], &[u8]> = TableDefinition::new("change_log");
+const SLAVE_SYNCED_SEQ: TableDefinition<&[u8], &[u8]> = TableDefinition::new("slave_synced_seq");
 
 fn open_tmp() -> (tempfile::TempDir, RedbStorage) {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -345,7 +351,7 @@ fn a_meta_row_from_a_different_schema_clears_and_rebuilds_cache_on_open() {
     let path = dir.path().join("index.redb");
     let ck = CheckoutId::master();
 
-    for unsupported in [1u16, 2u16, 99u16] {
+    for unsupported in [1u16, 2u16, 3u16, 99u16] {
         {
             let store = RedbStorage::open(&path).unwrap();
             store
@@ -453,4 +459,113 @@ fn read_txn_sees_consistent_snapshot_and_last_synced_row() {
         fresh.get_meta(&ck, &p("/src/b.txt")).unwrap(),
         Some(meta(2))
     );
+}
+
+#[test]
+fn change_log_compacts_to_one_row_per_path_across_overwrites_and_recreates() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("index.redb");
+    let master = CheckoutId::master();
+    let path = p("/src/hot.txt");
+
+    {
+        let store = RedbStorage::open(&db_path).unwrap();
+        for i in 0u8..100 {
+            store
+                .write_batch(|batch| batch.put_meta(&master, &path, &meta(i)))
+                .unwrap();
+        }
+        store
+            .write_batch(|batch| batch.del_meta(&master, &path))
+            .unwrap();
+        for i in 100u8..105 {
+            store
+                .write_batch(|batch| batch.put_meta(&master, &path, &meta(i)))
+                .unwrap();
+        }
+        let page = store.read_changes_since(&p("/"), 0, 100).unwrap();
+        assert!(!page.truncated);
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.entries[0].path, path);
+        assert_eq!(page.entries[0].kind, ChangeKind::Present(meta(104)));
+    }
+
+    let db = Database::open(&db_path).unwrap();
+    let txn = db.begin_read().unwrap();
+    assert_eq!(
+        txn.open_table(CHANGE_LOG).unwrap().len().unwrap(),
+        1,
+        "CHANGE_LOG must hold exactly 1 row for 1 live path after 105 overwrites + delete/recreate"
+    );
+    assert_eq!(txn.open_table(TOMBSTONES).unwrap().len().unwrap(), 0);
+}
+
+#[test]
+fn tombstone_gc_preserves_live_change_log_rows_and_snapshot_from_zero() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("index.redb");
+    let master = CheckoutId::master();
+    let keep = p("/src/keep.txt");
+    let doomed = p("/src/doomed.txt");
+
+    {
+        let store = RedbStorage::open(&db_path).unwrap();
+        store
+            .write_batch(|batch| {
+                batch.put_meta(&master, &keep, &meta(1))?; // seq 1
+                batch.put_meta(&master, &doomed, &meta(2))?; // seq 2
+                batch.del_meta(&master, &doomed)?; // seq 3 (tombstone)
+                Ok(())
+            })
+            .unwrap();
+
+        let removed = store.gc_tombstones(3, TOMBSTONE_MAX_AGE_SECS, 0).unwrap();
+        assert_eq!(removed, 1);
+        assert_eq!(store.tombstone_seq(&doomed).unwrap(), None);
+
+        // Full re-snapshot from seq 0 MUST NOT be truncated and MUST still contain live file A.
+        let snap = store.read_changes_since(&p("/"), 0, 100).unwrap();
+        assert!(!snap.truncated, "since_seq = 0 must never be truncated");
+        assert_eq!(snap.entries.len(), 1);
+        assert_eq!(snap.entries[0].path, keep);
+        assert_eq!(snap.entries[0].kind, ChangeKind::Present(meta(1)));
+
+        // Incremental sync from 1 (< oldest_retained = 3) MUST be truncated; from 3 is not.
+        assert!(store.read_changes_since(&p("/"), 1, 100).unwrap().truncated);
+        assert!(!store.read_changes_since(&p("/"), 3, 100).unwrap().truncated);
+    }
+
+    let db = Database::open(&db_path).unwrap();
+    let txn = db.begin_read().unwrap();
+    assert_eq!(txn.open_table(TOMBSTONES).unwrap().len().unwrap(), 0);
+    assert_eq!(txn.open_table(CHANGE_LOG).unwrap().len().unwrap(), 1);
+}
+
+#[test]
+fn slave_synced_seq_monotonic_min_and_prune_lifecycle() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("index.redb");
+    {
+        let store = RedbStorage::open(&db_path).unwrap();
+        assert_eq!(store.min_slave_synced_seq().unwrap(), None);
+
+        store.record_slave_synced_seq("alice", "src", 5).unwrap();
+        store.record_slave_synced_seq("alice", "src", 3).unwrap();
+        store.record_slave_synced_seq("bob", "bak", 10).unwrap();
+        assert_eq!(store.min_slave_synced_seq().unwrap(), Some(5));
+
+        store.record_slave_synced_seq("alice", "src", 12).unwrap();
+        assert_eq!(store.min_slave_synced_seq().unwrap(), Some(10));
+
+        let valid: HashSet<String> = ["alice".to_string()].into_iter().collect();
+        assert_eq!(store.prune_slave_synced_seqs(&valid).unwrap(), 1);
+        assert_eq!(store.min_slave_synced_seq().unwrap(), Some(12));
+
+        assert_eq!(store.prune_slave_synced_seqs(&HashSet::new()).unwrap(), 1);
+        assert_eq!(store.min_slave_synced_seq().unwrap(), None);
+    }
+
+    let db = Database::open(&db_path).unwrap();
+    let txn = db.begin_read().unwrap();
+    assert_eq!(txn.open_table(SLAVE_SYNCED_SEQ).unwrap().len().unwrap(), 0);
 }

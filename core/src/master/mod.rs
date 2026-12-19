@@ -30,7 +30,9 @@ use crate::path::{
 };
 use crate::protocol::{ProtocolMessage, TransferFailure, TransferId};
 use crate::status::{MasterStatus, PeerLive, Queues, StatusLedger};
-use crate::storage::{CheckoutId, RedbStorage, RedbStoreError};
+use crate::storage::{
+    CheckoutId, RedbStorage, RedbStoreError, TOMBSTONE_MAX_AGE_SECS, now_wall_secs,
+};
 use crate::transfer::BulkTransfer;
 use crate::tune::Tune;
 
@@ -157,9 +159,11 @@ impl Master {
             status: StatusLedger::default(),
             pending_notifies: HashMap::new(),
         };
+        master.prune_unknown_peers()?;
         // A clean directory hash still names files the disk has lost. Surveying
         // on open drops those rows so the next reconcile can copy them back.
         master.rescan()?;
+        master.maybe_gc_tombstones()?;
         Ok(master)
     }
 
@@ -460,10 +464,28 @@ impl Master {
         self.store.master_seq().map_err(MasterError::index)
     }
 
-    pub fn gc_tombstones(&self, up_to_seq: u64) -> Result<u64, MasterError> {
+    pub(super) fn maybe_gc_tombstones(&self) -> Result<u64, MasterError> {
+        let cutoff = self
+            .store
+            .min_slave_synced_seq()
+            .map_err(MasterError::index)?
+            .unwrap_or(0);
         self.store
-            .gc_tombstones(up_to_seq)
+            .gc_tombstones(cutoff, TOMBSTONE_MAX_AGE_SECS, now_wall_secs())
             .map_err(MasterError::index)
+    }
+
+    fn prune_unknown_peers(&self) -> Result<(), MasterError> {
+        let valid_peers: HashSet<String> = self
+            .cfg
+            .slaves()
+            .iter()
+            .map(|acl| acl.id().to_string())
+            .collect();
+        self.store
+            .prune_slave_synced_seqs(&valid_peers)
+            .map_err(MasterError::index)?;
+        Ok(())
     }
 
     pub fn central_root(&self) -> &std::path::Path {
@@ -619,6 +641,12 @@ impl Master {
         plan.drop_peers = drop_peers;
         plan.drop_slave_ids.sort();
         plan.drop_slave_ids.dedup();
+        if let Err(err) = self
+            .prune_unknown_peers()
+            .and_then(|()| self.maybe_gc_tombstones().map(|_| ()))
+        {
+            log::warn!("tombstone GC after reload failed: {err}");
+        }
         Ok(plan)
     }
 

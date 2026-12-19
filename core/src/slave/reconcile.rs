@@ -5,7 +5,7 @@ use crate::apply;
 use crate::crawl::{
     DirListPage, RescanStat, RescanStated, RescanWalk, STEP_BUDGET, WalkError, Walked,
 };
-use crate::hash::ContentHash;
+use crate::hash::{ContentHash, SubtreeRoot};
 use crate::hashing::{HashKey, HashPlan};
 use crate::index;
 use crate::merkle::{DirChild, file_node};
@@ -297,12 +297,23 @@ impl Slave {
         checkout_id: &str,
         path: CanonicalPath,
         matched: bool,
+        master_root: SubtreeRoot,
     ) -> Result<Reply, SlaveError> {
-        let (_ck, central) = self.checkout_id_central(checkout_id)?;
+        let (ck_id, central) = self.checkout_id_central(checkout_id)?;
         if matched {
             let mut out = Vec::new();
-            if let Some(ck) = self.checkouts.get_mut(checkout_id) {
-                if let Some(merkle_seq) = ck.pending_merkle_seq.take() {
+            let merkle_seq = self
+                .checkouts
+                .get_mut(checkout_id)
+                .and_then(|ck| ck.pending_merkle_seq.take());
+            if let Some(merkle_seq) = merkle_seq {
+                if path == central
+                    && index::subtree_root(&self.store, &ck_id, &path).map_err(SlaveError::index)?
+                        == master_root
+                {
+                    self.adopt_matched_last_synced(&ck_id, &path)?;
+                }
+                if let Some(ck) = self.checkouts.get_mut(checkout_id) {
                     if merkle_seq > ck.synced_seq {
                         ck.synced_seq = merkle_seq;
                         self.store
@@ -310,6 +321,8 @@ impl Slave {
                             .map_err(SlaveError::index)?;
                     }
                 }
+            }
+            if let Some(ck) = self.checkouts.get_mut(checkout_id) {
                 if ck.known_master_seq > ck.synced_seq && !ck.changes_in_flight {
                     ck.changes_in_flight = true;
                     out.push(ProtocolMessage::GetChanges {
@@ -323,6 +336,42 @@ impl Slave {
         }
         let path = if central.covers(&path) { path } else { central };
         Ok(Reply::Send(vec![dir_list_request(checkout_id, path)]))
+    }
+
+    fn adopt_matched_last_synced(
+        &self,
+        ck: &CheckoutId,
+        prefix: &CanonicalPath,
+    ) -> Result<(), SlaveError> {
+        let missing: Vec<(CanonicalPath, FileMetadata)> = {
+            let read_txn = self.store.begin_read().map_err(SlaveError::index)?;
+            let mut out = Vec::new();
+            for (entry_path, meta) in read_txn.range_meta(ck, prefix).map_err(SlaveError::index)? {
+                if entry_path == *prefix {
+                    continue;
+                }
+                let want = file_node(&meta);
+                let synced = read_txn
+                    .get_last_synced_row(ck, &entry_path)
+                    .map_err(SlaveError::index)?
+                    .map(|row| row.node);
+                if synced != Some(want) {
+                    out.push((entry_path, meta));
+                }
+            }
+            out
+        };
+        if missing.is_empty() {
+            return Ok(());
+        }
+        self.store
+            .write_batch(|batch| {
+                for (entry_path, meta) in &missing {
+                    batch.put_last_synced_meta(ck, entry_path, meta)?;
+                }
+                Ok(())
+            })
+            .map_err(SlaveError::index)
     }
 
     pub(super) fn on_dir_list(

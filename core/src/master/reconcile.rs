@@ -72,6 +72,11 @@ impl Master {
                 format_hex_key(&displaced)
             );
         }
+        let active_checkouts: HashSet<&str> = checkouts.iter().map(|c| c.id.as_str()).collect();
+        self.store
+            .prune_slave_checkouts(slave.as_str(), &active_checkouts)
+            .map_err(MasterError::index)?;
+        self.maybe_gc_tombstones()?;
         let mut acks = Vec::with_capacity(checkouts.len());
         for checkout in checkouts {
             acks.push(CheckoutAck {
@@ -111,6 +116,13 @@ impl Master {
             Some(root),
             Some(master_root),
         );
+        if matched && path == session.central {
+            let master_seq = self.master_seq()?;
+            self.store
+                .record_slave_synced_seq(session.slave.as_str(), &checkout_id, master_seq)
+                .map_err(MasterError::index)?;
+            self.maybe_gc_tombstones()?;
+        }
         Ok(ProtocolMessage::RootAck {
             checkout_id,
             path,
@@ -173,21 +185,23 @@ impl Master {
         limit: u32,
     ) -> Result<ProtocolMessage, MasterError> {
         let checkout = CheckoutName::new(&checkout_id);
-        let central = match self.roster.checkout_central(&peer, &checkout) {
-            Some(central) => central.clone(),
-            None => {
-                let err = if self.roster.slave_of(&peer).is_none() {
-                    super::roster::NotSubscribed::NoSession
-                } else {
-                    super::roster::NotSubscribed::UnknownCheckout
-                };
-                return Ok(err.into_error(&checkout));
-            }
+        let session = match self.live_checkout(&peer, &checkout) {
+            Ok(session) => session,
+            Err(err) => return Ok(err.into_error(&checkout)),
         };
         let page = self
             .store
-            .read_changes_since(&central, since_seq, limit.clamp(1, 1024))
+            .read_changes_since(&session.central, since_seq, limit.clamp(1, 1024))
             .map_err(MasterError::index)?;
+        let confirmed_seq = if page.entries.is_empty() && !page.truncated {
+            page.next_seq
+        } else {
+            since_seq.min(page.master_seq)
+        };
+        self.store
+            .record_slave_synced_seq(session.slave.as_str(), &checkout_id, confirmed_seq)
+            .map_err(MasterError::index)?;
+        self.maybe_gc_tombstones()?;
         Ok(ProtocolMessage::ChangesResponse {
             checkout_id,
             entries: page.entries,

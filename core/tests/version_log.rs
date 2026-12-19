@@ -14,7 +14,7 @@ use arborsync_core::LoadedSlave;
 use arborsync_core::config::CheckoutConfig;
 use arborsync_core::hash::FileNode;
 use arborsync_core::keys::format_hex_key;
-use arborsync_core::master::Reply as MasterReply;
+use arborsync_core::master::{Master, Reply as MasterReply};
 use arborsync_core::merkle::file_node;
 use arborsync_core::meta::{FileMetadata, hash_bytes};
 use arborsync_core::path::CanonicalPath;
@@ -23,11 +23,19 @@ use arborsync_core::protocol::{
     ChangeEntry, ChangeKind, ProtocolMessage, TransferId, TransferOutcome, TransferResult,
 };
 use arborsync_core::slave::Slave;
-use arborsync_core::storage::{CheckoutId, LastSyncedRow, RedbStorage};
+use arborsync_core::storage::{CheckoutId, LastSyncedRow, RedbStorage, TOMBSTONE_MAX_AGE_SECS};
 use arborsync_core::test_support::{
     ALICE, BACKUP, MASTER_PIN, MemoryContent, SyncSandbox, TestMaster, TestSlave, file_meta, p,
-    two_slave_master,
+    slave_acl, two_slave_master,
 };
+use arborsync_core::LoadedMaster;
+use redb::{Database, ReadableTableMetadata, TableDefinition};
+
+const TOMBSTONES_TBL: TableDefinition<&[u8], &[u8]> = TableDefinition::new("tombstones");
+const CHANGE_LOG_TBL: TableDefinition<&[u8], &[u8]> = TableDefinition::new("change_log");
+const META_TBL: TableDefinition<&[u8], &[u8]> = TableDefinition::new("meta");
+const SLAVE_SYNCED_SEQ_TBL: TableDefinition<&[u8], &[u8]> =
+    TableDefinition::new("slave_synced_seq");
 
 #[allow(clippy::too_many_arguments)]
 fn commit_file_with(
@@ -359,7 +367,22 @@ fn tombstone_gc_truncation_falls_back_to_merkle_without_resurrecting_delete() {
     // Master runs tombstone GC past Alice's old synced_seq!
     let seq_now = master.master_seq().unwrap();
     assert!(seq_now > alice_synced_before);
-    master.gc_tombstones(seq_now).unwrap();
+    master
+        .storage_handle()
+        .gc_tombstones(seq_now, TOMBSTONE_MAX_AGE_SECS, 0)
+        .unwrap();
+    // Live entry /src/keep.txt must still be returned by a full snapshot from seq 0 after GC!
+    let snap = master
+        .storage_handle()
+        .read_changes_since(&p("/src"), 0, 100)
+        .unwrap();
+    assert!(!snap.truncated);
+    assert!(
+        snap.entries
+            .iter()
+            .any(|e| e.path == p("/src/keep.txt") && matches!(e.kind, ChangeKind::Present(_))),
+        "live entry /src/keep.txt must survive tombstone GC in CHANGE_LOG"
+    );
 
     // Reconnect Alice: SubscribeAck -> GetChanges -> truncated: true -> Merkle fallback!
     let sub_again = alice.subscribe();
@@ -714,4 +737,365 @@ fn safe_mode_previews_without_mutating_executes_when_unchanged_and_holds_on_drif
             b"surprise"
         );
     }
+}
+
+// =========================================================================
+// Test 5: Rule 5 store lifecycle — TOMBSTONES and CHANGE_LOG tombstone rows
+//         empty cleanly once all synced checkouts advance past the deletes
+// =========================================================================
+
+#[test]
+fn tombstone_and_change_log_lifecycle_empties_after_slaves_catch_up() {
+    let sandbox = SyncSandbox::new();
+    let master_db = sandbox.master_db();
+    let master_cfg = sandbox.write_master_config(vec![
+        slave_acl("dev-alice", ALICE, &["/src"]),
+        slave_acl("backup-1", BACKUP, &["/"]),
+    ]);
+
+    let local_alice = sandbox.add_checkout("dev-alice", "src");
+    let cfg_alice = sandbox.write_slave_config(
+        "dev-alice",
+        vec![CheckoutConfig {
+            id: "src".into(),
+            central: "/src".into(),
+            local: local_alice.to_string_lossy().into_owned(),
+        }],
+        vec![format_hex_key(&MASTER_PIN)],
+    );
+    let mut alice = TestSlave::new(
+        Slave::open(
+            LoadedSlave::load(&cfg_alice).unwrap(),
+            RedbStorage::in_memory().unwrap(),
+        )
+        .unwrap(),
+        MemoryContent::new(),
+    );
+
+    let local_backup = sandbox.add_checkout("backup-1", "bak");
+    let cfg_backup = sandbox.write_slave_config(
+        "backup-1",
+        vec![CheckoutConfig {
+            id: "bak".into(),
+            central: "/".into(),
+            local: local_backup.to_string_lossy().into_owned(),
+        }],
+        vec![format_hex_key(&MASTER_PIN)],
+    );
+    let mut backup = TestSlave::new(
+        Slave::open(
+            LoadedSlave::load(&cfg_backup).unwrap(),
+            RedbStorage::in_memory().unwrap(),
+        )
+        .unwrap(),
+        MemoryContent::new(),
+    );
+
+    {
+        let mut master = TestMaster::new(
+            Master::open(
+                LoadedMaster::load(&master_cfg).unwrap(),
+                RedbStorage::open(&master_db).unwrap(),
+            )
+            .unwrap(),
+            MemoryContent::new(),
+        );
+
+        let sub_a = alice.subscribe();
+        pump_pair(&sandbox, &mut master, ALICE, &mut alice, vec![sub_a]);
+        let sub_b = backup.subscribe();
+        pump_pair(&sandbox, &mut master, BACKUP, &mut backup, vec![sub_b]);
+
+        // Create two files on master and sync both slaves.
+        fs::create_dir_all(sandbox.central_root().join("src")).unwrap();
+        fs::write(sandbox.central_root().join("src/one.txt"), b"one").unwrap();
+        fs::write(sandbox.central_root().join("src/two.txt"), b"two").unwrap();
+        master.rescan().unwrap();
+        pump_pair(&sandbox, &mut master, ALICE, &mut alice, Vec::new());
+        pump_pair(&sandbox, &mut master, BACKUP, &mut backup, Vec::new());
+        assert_eq!(fs::read(local_alice.join("one.txt")).unwrap(), b"one");
+        assert_eq!(fs::read(local_backup.join("src/two.txt")).unwrap(), b"two");
+
+        // Delete both files on master and sync both slaves.
+        fs::remove_file(sandbox.central_root().join("src/one.txt")).unwrap();
+        fs::remove_file(sandbox.central_root().join("src/two.txt")).unwrap();
+        master.rescan().unwrap();
+        assert!(
+            master
+                .storage_handle()
+                .tombstone_seq(&p("/src/one.txt"))
+                .unwrap()
+                .is_some()
+        );
+        pump_pair(&sandbox, &mut master, ALICE, &mut alice, Vec::new());
+        pump_pair(&sandbox, &mut master, BACKUP, &mut backup, Vec::new());
+        assert!(!local_alice.join("one.txt").exists());
+        assert!(!local_backup.join("src/two.txt").exists());
+
+        // Periodic rescan RootReport confirms both checkouts converged to master_seq,
+        // allowing production maybe_gc_tombstones() to reclaim every tombstone.
+        let a_rescan = alice.run_rescan_stats("src");
+        pump_pair(&sandbox, &mut master, ALICE, &mut alice, a_rescan);
+        let b_rescan = backup.run_rescan_stats("bak");
+        pump_pair(&sandbox, &mut master, BACKUP, &mut backup, b_rescan);
+
+        assert_eq!(
+            master
+                .storage_handle()
+                .tombstone_seq(&p("/src/one.txt"))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            master
+                .storage_handle()
+                .tombstone_seq(&p("/src/two.txt"))
+                .unwrap(),
+            None
+        );
+
+        let snap = master
+            .storage_handle()
+            .read_changes_since(&p("/"), 0, 100)
+            .unwrap();
+        assert!(!snap.truncated);
+        assert!(
+            snap.entries
+                .iter()
+                .all(|e| matches!(e.kind, ChangeKind::Present(_))),
+            "CHANGE_LOG must have 0 tombstone rows after GC: {:?}",
+            snap.entries
+        );
+    }
+
+    // Inspect physical redb tables directly.
+    let db = Database::open(&master_db).unwrap();
+    let txn = db.begin_read().unwrap();
+    let live_count = txn.open_table(META_TBL).unwrap().len().unwrap();
+    assert_eq!(
+        txn.open_table(TOMBSTONES_TBL).unwrap().len().unwrap(),
+        0,
+        "TOMBSTONES must be completely empty (0 rows)"
+    );
+    assert_eq!(
+        txn.open_table(CHANGE_LOG_TBL).unwrap().len().unwrap(),
+        live_count,
+        "CHANGE_LOG row count must equal exact live entry count (0 tombstone rows)"
+    );
+    assert_eq!(
+        txn.open_table(SLAVE_SYNCED_SEQ_TBL).unwrap().len().unwrap(),
+        2
+    );
+}
+
+// =========================================================================
+// Test 6: Startup peer pruning in Master::open & offline age-cap expiry
+// =========================================================================
+
+#[test]
+fn master_open_prunes_removed_peers_and_enforces_tombstone_age_cap() {
+    let sandbox = SyncSandbox::new();
+    let master_db = sandbox.master_db();
+    let both_cfg = sandbox.write_master_config(vec![
+        slave_acl("dev-alice", ALICE, &["/src"]),
+        slave_acl("backup-1", BACKUP, &["/"]),
+    ]);
+
+    let s_base;
+    let s_tomb1;
+    {
+        let mut master = TestMaster::new(
+            Master::open(
+                LoadedMaster::load(&both_cfg).unwrap(),
+                RedbStorage::open(&master_db).unwrap(),
+            )
+            .unwrap(),
+            MemoryContent::new(),
+        );
+        master.sub_both();
+        // Both peers confirm sync at initial seq (empty GetChanges advances SLAVE_SYNCED_SEQ).
+        let (_, _, m0, _) = get_changes(&mut master, ALICE, "src", 0, 100);
+        let (_, _, _, _) = get_changes(&mut master, BACKUP, "bak", 0, 100);
+        // Confirm backup caught up via GetChanges(m0) so SLAVE_SYNCED_SEQ[(backup-1, bak)] = m0.
+        let (_, _, _, _) = get_changes(&mut master, BACKUP, "bak", m0, 100);
+        s_base = m0;
+
+        // Backup disconnects and stays pinned at s_base.
+        master.disconnect(BACKUP);
+
+        // Alice creates & deletes /src/ephemeral.txt, then catches up past s_tomb1.
+        let (_, s_put) = commit_file_with(
+            &mut master,
+            ALICE,
+            "src",
+            "/src/ephemeral.txt",
+            b"temp",
+            None,
+            None,
+            false,
+        );
+        let del_basis = file_node(&file_meta(b"temp"));
+        let _ = master
+            .handle(
+                ALICE,
+                ProtocolMessage::Delete {
+                    transfer_id: TransferId(77),
+                    checkout_id: "src".into(),
+                    path: p("/src/ephemeral.txt"),
+                    basis: del_basis,
+                    base_seq: Some(s_put),
+                    authoritative: false,
+                },
+            )
+            .unwrap();
+        s_tomb1 = master.master_seq().unwrap();
+        assert!(s_tomb1 > s_base);
+        let (_, _, _, _) = get_changes(&mut master, ALICE, "src", s_tomb1, 100);
+
+        // Tombstone MUST still be retained because backup-1 is pinned at s_base.
+        assert_eq!(
+            master
+                .storage_handle()
+                .tombstone_seq(&p("/src/ephemeral.txt"))
+                .unwrap(),
+            Some(s_tomb1)
+        );
+    }
+
+    // Part A: Remove backup-1 from MasterConfig and restart Master::open.
+    // Startup must prune backup-1 from SLAVE_SYNCED_SEQ and immediately GC s_tomb1!
+    let alice_only_cfg =
+        sandbox.write_master_config(vec![slave_acl("dev-alice", ALICE, &["/src"])]);
+    {
+        let master = Master::open(
+            LoadedMaster::load(&alice_only_cfg).unwrap(),
+            RedbStorage::open(&master_db).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            master
+                .storage_handle()
+                .tombstone_seq(&p("/src/ephemeral.txt"))
+                .unwrap(),
+            None,
+            "Master::open must prune removed peer and GC newly unpinned tombstone"
+        );
+    }
+    {
+        let db = Database::open(&master_db).unwrap();
+        let txn = db.begin_read().unwrap();
+        assert_eq!(txn.open_table(TOMBSTONES_TBL).unwrap().len().unwrap(), 0);
+        assert_eq!(
+            txn.open_table(SLAVE_SYNCED_SEQ_TBL).unwrap().len().unwrap(),
+            1
+        );
+    }
+
+    // Part B: With backup-1 configured and offline (lagging), backdate a new tombstone
+    // past TOMBSTONE_MAX_AGE_SECS and verify Master::open reclaims it via the age cap.
+    let both_cfg = sandbox.write_master_config(vec![
+        slave_acl("dev-alice", ALICE, &["/src"]),
+        slave_acl("backup-1", BACKUP, &["/"]),
+    ]);
+    let s_base2;
+    let s_tomb2;
+    {
+        let mut master = TestMaster::new(
+            Master::open(
+                LoadedMaster::load(&both_cfg).unwrap(),
+                RedbStorage::open(&master_db).unwrap(),
+            )
+            .unwrap(),
+            MemoryContent::new(),
+        );
+        master.sub_both();
+        s_base2 = master.master_seq().unwrap();
+        let _ = get_changes(&mut master, BACKUP, "bak", s_base2, 100);
+        master.disconnect(BACKUP);
+
+        let (_, s_put) = commit_file_with(
+            &mut master,
+            ALICE,
+            "src",
+            "/src/aged.txt",
+            b"old-data",
+            None,
+            None,
+            false,
+        );
+        let del_basis = file_node(&file_meta(b"old-data"));
+        let _ = master
+            .handle(
+                ALICE,
+                ProtocolMessage::Delete {
+                    transfer_id: TransferId(78),
+                    checkout_id: "src".into(),
+                    path: p("/src/aged.txt"),
+                    basis: del_basis,
+                    base_seq: Some(s_put),
+                    authoritative: false,
+                },
+            )
+            .unwrap();
+        s_tomb2 = master.master_seq().unwrap();
+        let _ = get_changes(&mut master, ALICE, "src", s_tomb2, 100);
+        assert_eq!(
+            master
+                .storage_handle()
+                .tombstone_seq(&p("/src/aged.txt"))
+                .unwrap(),
+            Some(s_tomb2)
+        );
+    }
+
+    // Backdate /src/aged.txt tombstone's deleted_at_secs to 0 (well past TOMBSTONE_MAX_AGE_SECS).
+    {
+        let db = Database::open(&master_db).unwrap();
+        let txn = db.begin_write().unwrap();
+        {
+            let mut table = txn.open_table(TOMBSTONES_TBL).unwrap();
+            let mut aged = [0u8; 16];
+            aged[..8].copy_from_slice(&s_tomb2.to_le_bytes());
+            aged[8..].copy_from_slice(&0u64.to_le_bytes());
+            table.insert(b"/src/aged.txt".as_slice(), aged.as_slice()).unwrap();
+        }
+        txn.commit().unwrap();
+    }
+
+    // Reopen with BOTH peers configured; age-cap GC in Master::open must still delete it!
+    {
+        let master = Master::open(
+            LoadedMaster::load(&both_cfg).unwrap(),
+            RedbStorage::open(&master_db).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            master
+                .storage_handle()
+                .tombstone_seq(&p("/src/aged.txt"))
+                .unwrap(),
+            None,
+            "Master::open must reclaim tombstones older than TOMBSTONE_MAX_AGE_SECS even with lagging peer"
+        );
+        // Lagging backup-1 at s_base2 (< s_tomb2) must now get truncated = true;
+        // brand-new snapshot at since_seq = 0 must NOT be truncated!
+        assert!(
+            master
+                .storage_handle()
+                .read_changes_since(&p("/"), s_base2, 100)
+                .unwrap()
+                .truncated
+        );
+        assert!(
+            !master
+                .storage_handle()
+                .read_changes_since(&p("/"), 0, 100)
+                .unwrap()
+                .truncated
+        );
+    }
+
+    let db = Database::open(&master_db).unwrap();
+    let txn = db.begin_read().unwrap();
+    assert_eq!(txn.open_table(TOMBSTONES_TBL).unwrap().len().unwrap(), 0);
 }

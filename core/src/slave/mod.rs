@@ -943,11 +943,12 @@ impl Slave {
                 checkout_id,
                 path,
                 matched,
-                ..
+                master_root,
             } => Ok(SlaveStep::Reply(self.on_root_ack(
                 &checkout_id,
                 path,
                 matched,
+                master_root,
             )?)),
             ProtocolMessage::DirListResponse {
                 checkout_id,
