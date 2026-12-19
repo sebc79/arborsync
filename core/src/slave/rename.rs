@@ -1,9 +1,8 @@
-use std::fs;
 use std::path::Path;
 
 use crate::index;
-use crate::meta::{self, PathPresence};
-use crate::path::{CanonicalPath, canonical_to_host, confine_host, strip_central};
+use crate::meta;
+use crate::path::{CanonicalPath, canonical_to_host, strip_central};
 use crate::protocol::ProtocolMessage;
 
 use super::cycle::DirtyMode;
@@ -30,16 +29,26 @@ impl Slave {
         let from_present = meta::still_present(&from_host).map_err(SlaveError::io(&from_host))?;
 
         let host = self.host_for(checkout_id, &to)?;
-        let Some(from_prev) = self.meta(checkout_id, &from)? else {
-            if meta::still_present(&host).map_err(SlaveError::io(&host))? {
-                self.mark_dirty(checkout_id, to, DirtyMode::CHANGED);
-            }
+        let from_prev = self.meta(checkout_id, &from)?;
+        let from_row = self.last_synced_row(checkout_id, &from)?;
+        let from_seq = from_row.as_ref().and_then(|r| r.base_seq);
+        let Some(from_prev) = from_prev.filter(|_| from_seq.is_some()) else {
             if from_present {
                 self.mark_dirty(checkout_id, from, DirtyMode::CHANGED);
+            } else {
+                if self.meta(checkout_id, &from)?.is_some() {
+                    let ck = self.checkout(checkout_id)?.id.clone();
+                    self.write_index(&ck, &from, None, index::LastSynced::Keep)?;
+                }
+                self.clear_dirty_for_path(checkout_id, &from, false);
+            }
+            if meta::still_present(&host).map_err(SlaveError::io(&host))?
+                || self.meta(checkout_id, &to)?.is_some()
+            {
+                self.mark_dirty(checkout_id, to, DirtyMode::CHANGED);
             }
             return Ok(Vec::new());
         };
-        let from_row = self.last_synced_row(checkout_id, &from)?;
         let to_row = self.last_synced_row(checkout_id, &to)?;
 
         let found = match meta::collect_for_rescan_status(&host, Some(&from_prev))
@@ -47,7 +56,7 @@ impl Slave {
         {
             meta::Collected::Present(found) => found,
             meta::Collected::Absent => {
-                self.mark_dirty(checkout_id, from, DirtyMode::CHANGED);
+                self.fallback_rename_dirty(checkout_id, from, to);
                 return Ok(Vec::new());
             }
             meta::Collected::Skipped => return Ok(Vec::new()),
@@ -60,7 +69,11 @@ impl Slave {
         let dir_matches = !from_present
             || !found.is_dir()
             || (found == from_prev && self.dir_index_matches_disk(checkout_id, &from, &host)?);
-        if !same_content || !agreed_matches || !dir_matches {
+        let to_compatible = to_row
+            .as_ref()
+            .and_then(|r| r.meta.as_ref())
+            .is_none_or(|prev| prev.is_dir() == found.is_dir());
+        if !same_content || !agreed_matches || !dir_matches || !to_compatible {
             self.fallback_rename_dirty(checkout_id, from, to);
             return Ok(Vec::new());
         }
@@ -76,7 +89,6 @@ impl Slave {
         if from_present {
             self.mark_dirty(checkout_id, from.clone(), DirtyMode::CHANGED);
         }
-        let from_seq = from_row.as_ref().and_then(|r| r.base_seq);
         let from_base = from_row.and_then(|r| r.meta);
         let to_seq = to_row.as_ref().and_then(|r| r.base_seq);
         let to_base = to_row.and_then(|r| r.meta);
@@ -129,28 +141,5 @@ impl Slave {
             }
         }
         Ok(true)
-    }
-
-    pub(super) fn undo_rename_disk(
-        &self,
-        checkout_id: &str,
-        from: &CanonicalPath,
-        to: &CanonicalPath,
-    ) -> Result<bool, SlaveError> {
-        let checkout = self.checkout(checkout_id)?;
-        let from_host = confine_host(&checkout.local, &strip_central(&checkout.central, from)?)?;
-        let to_host = confine_host(&checkout.local, &strip_central(&checkout.central, to)?)?;
-        let to_exists =
-            meta::probe_presence(&to_host).map_err(SlaveError::io(&to_host))? == PathPresence::Here;
-        let from_gone = meta::probe_presence(&from_host).map_err(SlaveError::io(&from_host))?
-            == PathPresence::Gone;
-        if to_exists && from_gone {
-            if let Some(parent) = from_host.parent() {
-                fs::create_dir_all(parent).map_err(SlaveError::io(parent))?;
-            }
-            fs::rename(&to_host, &from_host).map_err(SlaveError::io(&from_host))?;
-            return Ok(true);
-        }
-        Ok(false)
     }
 }

@@ -12,7 +12,8 @@ use arborsync_core::merkle::{self, file_node};
 use arborsync_core::meta::{EntryKind, FileMetadata, hash_bytes};
 use arborsync_core::path::RESERVED_CONFLICTS;
 use arborsync_core::protocol::{
-    ChangeEntry, ChangeKind, ProtocolMessage, TransferFailure, TransferOutcome, TransferResult,
+    ChangeEntry, ChangeKind, ProtocolMessage, TransferFailure, TransferId, TransferOutcome,
+    TransferResult,
 };
 use arborsync_core::test_support::{
     ALICE, BACKUP, MTIME, MemoryContent, SyncSandbox, commit_create, commit_delete, commit_put,
@@ -388,20 +389,64 @@ fn handle_rename_rejects_a_stale_from_basis_and_leaves_disk() {
 }
 
 #[test]
-fn handle_rename_rejects_when_to_already_exists() {
+fn handle_rename_overwrites_existing_target_when_to_seq_matches_and_rejects_mismatch() {
     let sandbox = SyncSandbox::new();
     let mut master = two_slave_master(&sandbox, MemoryContent::new());
-    master.sub_alice();
+    master.sub_both();
     sandbox.tree(&sandbox.central_root()).file("src/old.txt", b"moved");
     sandbox.tree(&sandbox.central_root()).file("src/new.txt", b"taken");
     master.note_local(LocalEvent::Changed(p("/src/old.txt"))).unwrap();
     master.note_local(LocalEvent::Changed(p("/src/new.txt"))).unwrap();
+    let (_, _) = (master.poll(BACKUP), master.poll(ALICE));
     let from_m = master.meta(&p("/src/old.txt")).unwrap().unwrap();
+    let to_m = master.meta(&p("/src/new.txt")).unwrap().unwrap();
     let from_seq = master.entry_seq("/src/old.txt");
+    let to_seq = master.entry_seq("/src/new.txt");
 
-    let (path, _) = master.expect_cas_reject(ALICE, commit_rename("src", "/src/old.txt", from_seq, "/src/new.txt", from_m));
+    // Missing to_seq (target unexpectedly exists) rejects.
+    let (path, _) = master.expect_cas_reject(ALICE, commit_rename("src", "/src/old.txt", from_seq, "/src/new.txt", from_m.clone()));
     assert_eq!(path, p("/src/new.txt"));
     assert!(sandbox.central_exists("src/old.txt") && sandbox.central_exists("src/new.txt"));
+
+    // Stale to_seq rejects without mutating disk.
+    let stale_to = ProtocolMessage::commit_rename(
+        TransferId(101),
+        "src",
+        p("/src/old.txt"),
+        from_seq,
+        Some(from_m.clone()),
+        p("/src/new.txt"),
+        Some(999),
+        Some(to_m.clone()),
+        from_m.clone(),
+    );
+    let (path, cur) = master.expect_cas_reject(ALICE, stale_to);
+    assert_eq!((path, cur), (p("/src/new.txt"), Some(to_m.clone())));
+    assert_eq!(sandbox.read_central("src/new.txt"), b"taken");
+
+    // Matching (from_seq, to_seq) atomically replaces target in one commit and fans out.
+    let seq0 = master.master_seq().unwrap();
+    let overwrite = ProtocolMessage::commit_rename(
+        TransferId(102),
+        "src",
+        p("/src/old.txt"),
+        from_seq,
+        Some(from_m.clone()),
+        p("/src/new.txt"),
+        to_seq,
+        Some(to_m),
+        from_m.clone(),
+    );
+    assert_eq!(
+        master.expect_rename_accept(ALICE, overwrite, "/src/old.txt", "/src/new.txt"),
+        Some(file_node(&from_m))
+    );
+    assert!(!sandbox.central_exists("src/old.txt"));
+    assert_eq!(sandbox.read_central("src/new.txt"), b"moved");
+    assert!(matches!(&master.poll(BACKUP)[..], [ProtocolMessage::ChangesAvailable { .. }]));
+    let (changes, _) = pull_changes(&mut master, BACKUP, "bak", seq0);
+    assert!(changes.iter().any(|e| e.path == p("/src/old.txt") && e.kind == ChangeKind::Deleted));
+    assert!(changes.iter().any(|e| matches!(&e.kind, ChangeKind::Present(m) if e.path == p("/src/new.txt") && m.content_hash() == from_m.content_hash())));
 }
 
 #[test]
@@ -1487,7 +1532,7 @@ fn master_refuses_case_colliding_commits_when_case_insensitive_checkout_covers_p
     let reply = master
         .handle(
             ALICE,
-            commit_rename("src", "/src/other.txt", other_seq, "/src/readme", other_meta),
+            commit_rename("src", "/src/other.txt", other_seq, "/src/readme", other_meta.clone()),
         )
         .unwrap();
     assert!(matches!(
@@ -1497,6 +1542,26 @@ fn master_refuses_case_colliding_commits_when_case_insensitive_checkout_covers_p
             ..
         })) if existing == "/src/README"
     ));
+
+    // 3b. Overwriting /src/README at its exact spelling is NOT a case collision.
+    let readme_meta = master.meta(&p("/src/README")).unwrap().unwrap();
+    let readme_seq = master.entry_seq("/src/README");
+    let overwrite_readme = ProtocolMessage::commit_rename(
+        TransferId(201),
+        "src",
+        p("/src/other.txt"),
+        other_seq,
+        Some(other_meta.clone()),
+        p("/src/README"),
+        readme_seq,
+        Some(readme_meta),
+        other_meta.clone(),
+    );
+    assert_eq!(
+        master.expect_rename_accept(ALICE, overwrite_readme, "/src/other.txt", "/src/README"),
+        Some(file_node(&other_meta))
+    );
+    assert_eq!(sandbox.read_central("src/README"), b"other");
 
     // 4. Local commit on master for a colliding directory /src/README_DIR vs /src/readme_dir is refused.
     master.seed_file(ALICE, "src", "/src/Docs/a.txt", b"a");

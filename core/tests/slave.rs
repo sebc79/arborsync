@@ -18,7 +18,7 @@ use arborsync_core::cdc::FastCdc;
 use arborsync_core::test_support::{
     MASTER_PIN as MASTER, MTIME, MemoryContent, SyncSandbox, alice_slave, backup_slave,
     bulk_chunks_for_bytes, cas_accept, cas_accept_seq, cas_reject, changes_deleted,
-    changes_present, dir_child_dir, dir_file, dir_meta, dir_meta_at, fake_file, file_meta,
+    changes_present, dir_child_dir, dir_file, dir_meta, fake_file, file_meta,
     file_meta_at, mem_store, msg_transfer_id, p, root_ack, symlink_meta,
 };
 
@@ -560,27 +560,6 @@ fn running_as_root() -> bool {
 }
 
 #[test]
-fn cas_reject_after_a_failed_rename_undo_clears_the_path_that_still_has_the_bytes() {
-    if running_as_root() {
-        eprintln!("skipping permission-denied rename-undo test under root (geteuid() == 0)");
-        return;
-    }
-    let sandbox = SyncSandbox::new();
-    let mut slave = alice_slave(&sandbox, MemoryContent::new());
-    slave.seed_local_src("locked/old.txt", b"loser");
-    let local = slave.local("src");
-    std::fs::rename(local.join("locked/old.txt"), local.join("new.txt")).unwrap();
-    let out = slave.note_local("src", LocalEvent::Renamed { from: p("/src/locked/old.txt"), to: p("/src/new.txt") }).unwrap();
-    let id = msg_transfer_id(&out[0]);
-    std::fs::set_permissions(local.join("locked"), std::fs::Permissions::from_mode(0o555)).unwrap();
-
-    slave.send(cas_reject(id, "src", "/src/new.txt", None));
-    std::fs::set_permissions(local.join("locked"), std::fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(!local.join("new.txt").exists());
-    assert_sidecar(&local, "/src/new.txt", b"loser");
-}
-
-#[test]
 fn reserved_tmp_rename_produces_no_message() {
     let sandbox = SyncSandbox::new();
     let mut slave = alice_slave(&sandbox, MemoryContent::new());
@@ -774,7 +753,7 @@ fn local_rename_with_edit_falls_back_to_delete_and_announce() {
 }
 
 #[test]
-fn cas_reject_on_rename_from_sidecars_moved_back_file() {
+fn cas_reject_on_rename_from_adopts_winner_at_from_and_reannounces_to() {
     let sandbox = SyncSandbox::new();
     let (v1, v2) = (b"v1-original", b"v2-from-master");
     let mut slave = alice_slave(&sandbox, MemoryContent::with_bodies(&[v2]));
@@ -785,14 +764,21 @@ fn cas_reject_on_rename_from_sidecars_moved_back_file() {
     let out = slave.settle_offers(out);
     let id = msg_transfer_id(&out[0]);
 
-    slave.send(cas_reject(id, "src", "/src/a.txt", Some(file_meta_at(v2, MTIME + 1, 0o100644))));
+    let follow = slave.send(cas_reject(id, "src", "/src/a.txt", Some(file_meta_at(v2, MTIME + 1, 0o100644))));
+    let mut follow = slave.settle_offers(follow);
+    let drained = slave.drain_hashes().unwrap();
+    follow.extend(slave.settle_offers(drained));
     assert_eq!(std::fs::read(local.join("a.txt")).unwrap(), v2);
-    assert!(!local.join("b.txt").exists() && slave.meta("src", &p("/src/b.txt")).unwrap().is_none());
-    assert_sidecar(&local, "/src/a.txt", v1);
+    assert_eq!(std::fs::read(local.join("b.txt")).unwrap(), v1);
+    assert!(follow.iter().any(|m| matches!(
+        m,
+        ProtocolMessage::Commit { ops, .. }
+            if matches!(ops.as_slice(), [CommitOp { path, new: Some(new), .. }] if path == &p("/src/b.txt") && new.content_hash() == hash_bytes(v1))
+    )));
 }
 
 #[test]
-fn cas_reject_on_rename_to_restores_from_and_adopts_winner_at_to() {
+fn cas_reject_on_rename_to_sidecars_local_and_adopts_winner_at_to() {
     let sandbox = SyncSandbox::new();
     let (v1, winner) = (b"v1-moved", b"winner-at-destination");
     let mut slave = alice_slave(&sandbox, MemoryContent::with_bodies(&[winner]));
@@ -803,11 +789,12 @@ fn cas_reject_on_rename_to_restores_from_and_adopts_winner_at_to() {
     let out = slave.settle_offers(out);
     let id = msg_transfer_id(&out[0]);
 
-    slave.send(cas_reject(id, "src", "/src/b.txt", Some(file_meta_at(winner, MTIME + 1, 0o100644))));
-    assert_eq!(std::fs::read(local.join("a.txt")).unwrap(), v1);
+    let follow = slave.send(cas_reject(id, "src", "/src/b.txt", Some(file_meta_at(winner, MTIME + 1, 0o100644))));
+    assert!(!local.join("a.txt").exists());
     assert_eq!(std::fs::read(local.join("b.txt")).unwrap(), winner);
-    assert!(slave.meta("src", &p("/src/a.txt")).unwrap().is_some());
+    assert_sidecar(&local, "/src/b.txt", v1);
     assert_eq!(slave.meta("src", &p("/src/b.txt")).unwrap().unwrap().content_hash(), hash_bytes(winner));
+    assert!(follow.iter().any(|m| matches!(m, ProtocolMessage::RootReport { checkout_id, .. } if checkout_id == "src")));
 }
 
 #[test]
@@ -1016,61 +1003,23 @@ fn directory_rename_remaps_descendants_and_last_synced_without_rehashing() {
     // 1. Local directory rename remaps descendants without reading disk.
     std::fs::rename(local.join("dir"), local.join("local_moved")).unwrap();
     let out = slave.note_local("src", LocalEvent::Renamed { from: p("/src/dir"), to: p("/src/local_moved") }).unwrap();
-    let id = match &out[..] {
-        [ProtocolMessage::Commit { transfer_id, ops, .. }]
+    assert!(matches!(
+        &out[..],
+        [ProtocolMessage::Commit { ops, .. }]
             if matches!(
                 ops.as_slice(),
                 [
                     CommitOp { path: from, new: None, .. },
                     CommitOp { path: to, new: Some(_), .. },
                 ] if from == &p("/src/dir") && to == &p("/src/local_moved")
-            ) =>
-        {
-            *transfer_id
-        }
-        other => panic!("expected rename Commit, got {other:?}"),
-    };
+            )
+    ));
     assert_eq!(slave.last_synced("src", &p("/src/dir/nested/file.txt")).unwrap(), None);
     assert_eq!(slave.last_synced("src", &p("/src/local_moved/nested/file.txt")).unwrap(), Some(file_node(&child_m)));
     assert_eq!(slave.meta("src", &p("/src/local_moved/nested/file.txt")).unwrap(), Some(child_m.clone()));
     assert_eq!(store.get_dir_node(&ck, &p("/src/dir")).unwrap(), None);
     assert_eq!(store.get_dir_node(&ck, &p("/src/local_moved")).unwrap(), Some(exp_dir));
-
-    // 2. CasReject on `to` undoes directory rename back to /src/dir.
-    slave.send(cas_reject(id, "src", "/src/local_moved", Some(dir_meta_at(MTIME + 1, 0o040755))));
-    assert_eq!(slave.meta("src", &p("/src/dir/nested/file.txt")).unwrap(), Some(child_m.clone()));
-    assert_eq!(slave.last_synced("src", &p("/src/dir/nested/file.txt")).unwrap(), Some(file_node(&child_m)));
-    assert_eq!(slave.last_synced("src", &p("/src/local_moved/nested/file.txt")).unwrap(), None);
-    assert_eq!(store.get_dir_node(&ck, &p("/src/dir")).unwrap(), Some(exp_dir));
-    let _ = std::fs::set_permissions(local.join("dir/nested/file.txt"), std::fs::Permissions::from_mode(0o644));
-}
-
-#[test]
-fn cas_reject_on_rename_from_with_failed_undo_targets_from_not_to() {
-    if running_as_root() {
-        eprintln!("skipping permission-denied rename-undo test under root (geteuid() == 0)");
-        return;
-    }
-    let sandbox = SyncSandbox::new();
-    let mut slave = alice_slave(&sandbox, MemoryContent::new());
-    slave.seed_local_src("locked/old.txt", b"loser");
-    let local = slave.local("src");
-    std::fs::rename(local.join("locked/old.txt"), local.join("new.txt")).unwrap();
-    let out = slave.note_local("src", LocalEvent::Renamed { from: p("/src/locked/old.txt"), to: p("/src/new.txt") }).unwrap();
-    let id = msg_transfer_id(&out[0]);
-    std::fs::set_permissions(local.join("locked"), std::fs::Permissions::from_mode(0o555)).unwrap();
-
-    let winner = file_meta_at(b"winner", MTIME + 5, 0o100644);
-    let out = slave.send(cas_reject(id, "src", "/src/locked/old.txt", Some(winner.clone())));
-    std::fs::set_permissions(local.join("locked"), std::fs::Permissions::from_mode(0o755)).unwrap();
-
-    assert!(!local.join("new.txt").exists());
-    assert_sidecar(&local, "/src/new.txt", b"loser");
-    assert!(matches!(
-        &out[..],
-        [ProtocolMessage::NeedBlob { content_hash }]
-            if *content_hash == winner.content_hash()
-    ));
+    let _ = std::fs::set_permissions(local.join("local_moved/nested/file.txt"), std::fs::Permissions::from_mode(0o644));
 }
 
 #[test]

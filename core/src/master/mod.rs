@@ -1103,11 +1103,19 @@ impl Master {
                 live_to_seq.unwrap_or(0),
             ));
         }
-        if current_to.is_some()
-            || to_seq.is_some()
-            || to_base.is_some()
-            || self.has_non_dir_ancestor(&to)?
-        {
+        let to_ok = match (&current_to, to_seq) {
+            (None, None) => to_base.is_none(),
+            (Some(prev), Some(seq)) => {
+                live_to_seq == Some(seq)
+                    && if to_new.is_dir() {
+                        prev.is_dir() && !self.dir_has_children(&to)?
+                    } else {
+                        !prev.is_dir()
+                    }
+            }
+            _ => false,
+        };
+        if !to_ok || self.has_non_dir_ancestor(&to)? {
             return Ok(commit_rejected(
                 transfer_id,
                 checkout_id,
@@ -1134,7 +1142,15 @@ impl Master {
         }
 
         let expected_from = apply::ExpectedEntry::from_meta(&from_previous);
-        match apply::mutate_rename(&self.central_root, &from, &to, expected_from, &to_new)? {
+        let expected_to = current_to.as_ref().map(apply::ExpectedEntry::from_meta);
+        match apply::mutate_rename(
+            &self.central_root,
+            &from,
+            &to,
+            expected_from,
+            expected_to,
+            &to_new,
+        )? {
             apply::RenameMutationResult::Applied => {}
             apply::RenameMutationResult::DivergedFrom(obs) => {
                 return Ok(commit_rejected(

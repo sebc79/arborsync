@@ -1620,62 +1620,18 @@ impl Slave {
                 let mut preserve_recreated = false;
                 match op.as_ref().map(|(_, inner)| inner) {
                     Some(InFlightOp::Rename { from, to }) => {
-                        match self.undo_rename_disk(&checkout_id, from, to) {
-                            Ok(true) => {
-                                let moved = self.meta(&checkout_id, to)?;
-                                let ck = self.checkout(&checkout_id)?.id.clone();
-                                if let Some(moved) = moved {
-                                    self.index_ancestors(
-                                        &checkout_id,
-                                        from,
-                                        index::LastSynced::Keep,
-                                    )?;
-                                    self.rename_index(
-                                        &ck,
-                                        to,
-                                        from,
-                                        &moved,
-                                        index::LastSynced::Keep,
-                                    )?;
-                                } else {
-                                    self.write_index(&ck, to, None, index::LastSynced::Keep)?;
-                                }
+                        if path == *from {
+                            let host = self.host_for(&checkout_id, from)?;
+                            if current.is_none()
+                                && meta::still_present(&host).map_err(SlaveError::io(&host))?
+                            {
+                                preserve_recreated = true;
                             }
-                            Ok(false) => {
-                                if path == *from {
-                                    let host = self.host_for(&checkout_id, from)?;
-                                    if current.is_none()
-                                        && meta::still_present(&host)
-                                            .map_err(SlaveError::io(&host))?
-                                    {
-                                        preserve_recreated = true;
-                                    } else if let Observation::Present(live) =
-                                        meta::observe_path(&host).map_err(SlaveError::io(&host))?
-                                    {
-                                        let ck = self.checkout(&checkout_id)?.id.clone();
-                                        self.index_ancestors(
-                                            &checkout_id,
-                                            from,
-                                            index::LastSynced::Keep,
-                                        )?;
-                                        self.write_index(
-                                            &ck,
-                                            from,
-                                            Some(live.as_meta()),
-                                            index::LastSynced::Keep,
-                                        )?;
-                                    }
-                                }
-                            }
-                            Err(_) => {
-                                if path != *to {
-                                    self.remove_path_with_policy(
-                                        &checkout_id,
-                                        to,
-                                        SidecarPolicy::AlwaysIfDiffers,
-                                    )?;
-                                }
-                            }
+                            self.mark_dirty(&checkout_id, to.clone(), DirtyMode::CHANGED);
+                        }
+                        if let Some(ck) = self.checkouts.get_mut(&checkout_id) {
+                            ck.pending_root_report = true;
+                            ck.last_snapshot_seq = None;
                         }
                     }
                     Some(InFlightOp::Delete { .. }) => {
@@ -1687,6 +1643,11 @@ impl Slave {
                         }
                     }
                     Some(InFlightOp::Announce { .. }) | None => {}
+                }
+                if master_seq > 0 {
+                    if let Some(ck) = self.checkouts.get_mut(&checkout_id) {
+                        ck.known_master_seq = ck.known_master_seq.max(master_seq);
+                    }
                 }
                 if preserve_recreated {
                     self.write_last_synced(&checkout_id, &path, None, None, None)?;
@@ -1714,6 +1675,9 @@ impl Slave {
                     )?,
                 };
                 let mut pumped = self.advance_cycles_to_pending()?;
+                if master_seq > 0 {
+                    pumped.extend(self.maybe_request_changes(&checkout_id));
+                }
                 self.maybe_emit_root_report(&checkout_id, &mut pumped)?;
                 if pumped.is_empty() {
                     return Ok(step);

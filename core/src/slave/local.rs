@@ -104,11 +104,8 @@ impl Slave {
             match done.outcome {
                 HashOutcome::File(found) => {
                     let current = self.meta(&id, &path)?;
-                    if current.as_ref() == Some(&found) {
-                        self.finish_rescan_hash(&id, &path, Some((found, current)));
-                        continue;
-                    }
-                    if current.as_ref() != done.previous.as_ref() {
+                    if current.as_ref() != Some(&found) && current.as_ref() != done.previous.as_ref()
+                    {
                         self.finish_rescan_hash(&id, &path, None);
                         self.mark_dirty(&id, path, DirtyMode::CHANGED);
                         continue;

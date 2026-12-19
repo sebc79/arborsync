@@ -695,40 +695,34 @@ fn exchange_with_dir_widen(
     }
 }
 
-fn rename_with_dir_widen(from: &Path, to: &Path) -> Result<Option<u32>, ApplyError> {
-    match fs::rename(from, to) {
-        Ok(()) => Ok(None),
-        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-            let md = fs::symlink_metadata(from).map_err(at(from))?;
-            if !md.file_type().is_dir() {
-                return Err(at(from)(err));
-            }
-            let orig_mode = make_dir_owner_rwx(from)?;
-            match fs::rename(from, to) {
-                Ok(()) => Ok(Some(orig_mode)),
-                Err(retry_err) => {
-                    let _ = fs::set_permissions(from, Permissions::from_mode(orig_mode & 0o7777));
-                    Err(at(from)(retry_err))
-                }
-            }
-        }
-        Err(err) => Err(at(from)(err)),
-    }
-}
-
-fn rename_noreplace_with_dir_widen(
+fn rename_entry_with_dir_widen(
     from: &Path,
     to: &Path,
-    is_dir: bool,
+    is_dir: Option<bool>,
+    replace: bool,
 ) -> Result<Option<u32>, io::Error> {
-    match rename_noreplace(from, to, is_dir) {
+    let do_rename = || {
+        if replace {
+            fs::rename(from, to)
+        } else {
+            rename_noreplace(from, to, is_dir.unwrap_or(false))
+        }
+    };
+    match do_rename() {
         Ok(()) => Ok(None),
-        Err(err) if err.kind() == io::ErrorKind::PermissionDenied && is_dir => {
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            let dir = match is_dir {
+                Some(d) => d,
+                None => fs::symlink_metadata(from)?.file_type().is_dir(),
+            };
+            if !dir {
+                return Err(err);
+            }
             let orig_mode = make_dir_owner_rwx(from).map_err(|e| match e {
                 ApplyError::Io { source, .. } => source,
                 _ => io::Error::new(io::ErrorKind::PermissionDenied, e.to_string()),
             })?;
-            match rename_noreplace(from, to, is_dir) {
+            match do_rename() {
                 Ok(()) => Ok(Some(orig_mode)),
                 Err(retry_err) => {
                     let _ = fs::set_permissions(from, Permissions::from_mode(orig_mode & 0o7777));
@@ -801,7 +795,8 @@ fn move_root_children_to_tmp(root: &Path) -> Result<Option<SwappedOut>, ApplyErr
     };
     for c_name in non_reserved {
         let name = OsStr::from_bytes(c_name.as_bytes());
-        match rename_with_dir_widen(&root.join(name), &trash_root.join(name)) {
+        let src = root.join(name);
+        match rename_entry_with_dir_widen(&src, &trash_root.join(name), None, true).map_err(at(&src)) {
             Ok(_) => {}
             Err(ApplyError::Io { source, .. }) if meta::is_absent_err(&source) => {}
             Err(err) => return Err(err),
@@ -1009,6 +1004,24 @@ fn observe_for_divergence(target: &Path) -> Result<ObservedEntry, ApplyError> {
     Ok(ObservedEntry::from_observation(obs))
 }
 
+fn verify_expected(
+    target: &Path,
+    expected: &ExpectedEntry,
+    require_empty_dir: bool,
+) -> Result<Result<VerifiedMetadata, ObservedEntry>, ApplyError> {
+    let obs = meta::observe_path(target).map_err(at(target))?;
+    let Observation::Present(verified) = obs else {
+        return Ok(Err(ObservedEntry::from_observation(obs)));
+    };
+    if !expected.matches(target, &verified) {
+        return Ok(Err(ObservedEntry::Present(verified)));
+    }
+    if require_empty_dir && expected.expects_dir() && !dir_is_empty(target)? {
+        return Ok(Err(ObservedEntry::NonEmptyDir(verified)));
+    }
+    Ok(Ok(verified))
+}
+
 fn apply_meta_verified(
     target: &Path,
     new: &FileMetadata,
@@ -1186,21 +1199,8 @@ pub(crate) fn mutate(
                 return apply_meta_verified(&target, &FileMetadata::from(meta), Some(&expected));
             }
 
-            let pre_obs = meta::observe_path(&target).map_err(at(&target))?;
-            let Observation::Present(pre_verified) = pre_obs else {
-                return Ok(MutationResult::Diverged(ObservedEntry::from_observation(
-                    pre_obs,
-                )));
-            };
-            if !expected.matches(&target, &pre_verified) {
-                return Ok(MutationResult::Diverged(ObservedEntry::Present(
-                    pre_verified,
-                )));
-            }
-            if expected.expects_dir() && !dir_is_empty(&target)? {
-                return Ok(MutationResult::Diverged(ObservedEntry::NonEmptyDir(
-                    pre_verified,
-                )));
+            if let Err(obs) = verify_expected(&target, &expected, true)? {
+                return Ok(MutationResult::Diverged(obs));
             }
 
             let new_meta = new.meta();
@@ -1245,17 +1245,10 @@ pub(crate) fn mutate(
             if path.as_str() == "/" {
                 return Err(ApplyError::EscapesRoot);
             }
-            let pre_obs = meta::observe_path(&target).map_err(at(&target))?;
-            let Observation::Present(pre_verified) = pre_obs else {
-                return Ok(MutationResult::Diverged(ObservedEntry::from_observation(
-                    pre_obs,
-                )));
+            let pre_verified = match verify_expected(&target, &expected, false)? {
+                Ok(v) => v,
+                Err(obs) => return Ok(MutationResult::Diverged(obs)),
             };
-            if !expected.matches(&target, &pre_verified) {
-                return Ok(MutationResult::Diverged(ObservedEntry::Present(
-                    pre_verified,
-                )));
-            }
             if expected.expects_dir() {
                 let _widen = widen_parent(&target)?;
                 return match fs::remove_dir(&target) {
@@ -1430,27 +1423,27 @@ pub(crate) fn mutate(
 }
 
 /// Conditional rename (`from` -> `to`) that verifies `from` matches
-/// `expected_from` on disk and fails without overwriting if `to` already exists.
+/// `expected_from` on disk. When `expected_to` is `None`, fails without
+/// overwriting if `to` exists; when `Some`, verifies `to` matches on disk and
+/// atomically replaces it with one POSIX rename.
 pub(crate) fn mutate_rename(
     root: &Path,
     from: &CanonicalPath,
     to: &CanonicalPath,
     expected_from: ExpectedEntry,
+    expected_to: Option<ExpectedEntry>,
     to_new: &FileMetadata,
 ) -> Result<RenameMutationResult, ApplyError> {
     let from_host = host_in_root(root, from)?;
     let to_host = host_in_root(root, to)?;
 
-    let pre_obs = meta::observe_path(&from_host).map_err(at(&from_host))?;
-    let Observation::Present(pre_verified) = pre_obs else {
-        return Ok(RenameMutationResult::DivergedFrom(
-            ObservedEntry::from_observation(pre_obs),
-        ));
-    };
-    if !expected_from.matches(&from_host, &pre_verified) {
-        return Ok(RenameMutationResult::DivergedFrom(ObservedEntry::Present(
-            pre_verified,
-        )));
+    if let Err(obs) = verify_expected(&from_host, &expected_from, false)? {
+        return Ok(RenameMutationResult::DivergedFrom(obs));
+    }
+    if let Some(ref exp_to) = expected_to {
+        if let Err(obs) = verify_expected(&to_host, exp_to, true)? {
+            return Ok(RenameMutationResult::DivergedTo(obs));
+        }
     }
     if let Some(parent) = to_host.parent() {
         if !ensure_parents(parent)? {
@@ -1462,9 +1455,10 @@ pub(crate) fn mutate_rename(
     let _widen_from = widen_parent(&from_host)?;
     let _widen_to = widen_parent(&to_host)?;
     let is_dir = expected_from.expects_dir();
-    match rename_noreplace_with_dir_widen(&from_host, &to_host, is_dir) {
+    let replace = expected_to.is_some();
+    match rename_entry_with_dir_widen(&from_host, &to_host, Some(is_dir), replace) {
         Ok(_) => {
-            if !is_dir {
+            if !is_dir && !replace {
                 let post_obs = meta::observe_path(&to_host).map_err(at(&to_host))?;
                 let matched = matches!(
                     &post_obs,
@@ -1490,9 +1484,15 @@ pub(crate) fn mutate_rename(
         Err(err) if meta::is_absent_err(&err) => {
             Ok(RenameMutationResult::DivergedFrom(ObservedEntry::Absent))
         }
-        Err(err) if is_not_dir_err(&err) => Ok(RenameMutationResult::DivergedTo(
-            ObservedEntry::NonDirAncestor,
-        )),
+        Err(err) if is_not_dir_err(&err) || err.raw_os_error() == Some(libc::EISDIR) => {
+            Ok(RenameMutationResult::DivergedTo(
+                if is_not_dir_err(&err) && !replace {
+                    ObservedEntry::NonDirAncestor
+                } else {
+                    observe_for_divergence(&to_host)?
+                },
+            ))
+        }
         Err(err) => Err(at(&to_host)(err)),
     }
 }

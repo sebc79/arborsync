@@ -177,7 +177,11 @@ Each `LAST_SYNCED` row on slave records `(node: FileNode, content_hash, meta: Op
   - Concurrent update (`base_seq.is_some() && current.is_some()` with `base_seq != live_seq`): delegates to pure `merge_cas(base, live, new)`, which performs a three-way merge over content and metadata (yielding `new` when `live == base`, and resolving disjoint content/metadata edits; see §5.1).
   - Any other mismatch returns `TransferOutcome::Rejected(current)`.
 - **Delete**: Idempotent `Accepted` if already absent; otherwise requires `base_seq.is_some() && base_seq == ENTRY_SEQ[path]` (and no children for directories), else `Rejected(Some(current))`.
-- **Rename**: Idempotent `Accepted` if `from` is already absent and `to == Some(&to_new)`; otherwise requires `from_seq == ENTRY_SEQ[from]`, `to` absent (`current_to == None`, `to_seq == None`, `to_base == None`), and unchanged kind and content, else `Rejected`.
+- **Rename**: Idempotent `Accepted` if `from` is already absent and `to == Some(&to_new)`; otherwise requires `from_seq == ENTRY_SEQ[from]` with unchanged kind and content, plus a target CAS check on `to`:
+  - If `to` is absent on master: requires `to_seq == None && to_base == None`, applied with a no-replace rename (`RENAME_EXCL` / `RENAME_NOREPLACE`).
+  - If `to` exists on master (e.g., atomic save renaming a synced temp file over an existing target): requires `to_seq == ENTRY_SEQ[to]` and compatible replacement kind (non-dir over non-dir, or dir over an empty dir), applied with one atomic replacing filesystem rename after verifying both `from` and `to` on disk.
+  - Both cases commit in a single master redb write transaction that tombstones `from` (and any replaced subtree) and records `to` at the new seq. Any seq mismatch or incompatible target returns `TransferOutcome::Rejected(current)`.
+  - On the slave, renaming a locally created path that was never synced to master (`from` has no `base_seq`) drops local index state for `from` and commits `to` as a normal `Put` with `to`'s `LAST_SYNCED` `base_seq`.
 
 Master replies to every `Commit` with `TransferResult { id, checkout_id, path, outcome: Accepted(Option<FileNode>) | Rejected(Option<FileMetadata>) | Failed(TransferFailure), master_seq }`.
 

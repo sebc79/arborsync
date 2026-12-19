@@ -1652,59 +1652,132 @@ fn review3_dir_move_case(by_alice: bool, truncate: bool) {
 #[test] fn review3_probe_offline_edit_in_slave_moved_dir() { review3_dir_move_case(true, false); }
 #[test] fn review3_probe_offline_edit_in_moved_dir_truncated() { review3_dir_move_case(false, true); }
 
-#[test]
-#[ignore = "fixed in S2: atomic save rename onto existing target"]
-fn review3_probe_atomic_save_over_existing_file() {
-    // Editor/agent "safe save": write temp file, rename over the existing target.
+fn run_atomic_save_over_existing_file(sync_tmp: bool) {
     let mut c = review_cluster();
     c.local_write(Target::Master, &p("/src/notes.md"), WriteKind::File(b"v1"));
     c.quiesce_and_assert_converged(40);
     let bob_src = c.slave_checkout_paths(BOB, "src").1;
+    let alice_src = c.slave_checkout_paths(ALICE, "src").1;
     for round in 0..3 {
         let body = format!("v{} from bob", round + 2);
         c.local_write(Target::Slave(BOB, "src"), &p("/src/.notes.md.tmp"), WriteKind::File(body.as_bytes()));
-        if std::env::var("PROBE_SYNC_TMP").is_ok() { c.quiesce_and_assert_converged(60); }
+        if sync_tmp {
+            c.quiesce_and_assert_converged(60);
+        }
         let t0 = c.trace.len();
         fs::rename(bob_src.join(".notes.md.tmp"), bob_src.join("notes.md")).unwrap();
         c.notify_local(Target::Slave(BOB, "src"), LocalEvent::Renamed { from: p("/src/.notes.md.tmp"), to: p("/src/notes.md") });
-        c.quiesce_online(10);
-        for l in c.trace[t0..].iter().take(40) { eprintln!("  T {l}"); }
         c.quiesce_and_assert_converged(60);
-        let central = fs::read(c.central_root.join("src/notes.md")).ok().map(|b| String::from_utf8_lossy(&b).into_owned());
-        let alice = fs::read(c.slave_checkout_paths(ALICE, "src").1.join("notes.md")).ok().map(|b| String::from_utf8_lossy(&b).into_owned());
-        let conflicts = bob_src.join(".arborsync-conflicts").exists() || c.central_root.join(".arborsync-conflicts").exists();
-        let tmp_left = c.central_root.join("src/.notes.md.tmp").exists();
+        if sync_tmp {
+            let rename_trace = &c.trace[t0..];
+            assert!(
+                rename_trace.iter().any(|l| l.starts_with("M<-S(b2): Commit")),
+                "synced-tmp atomic save must commit directly: {rename_trace:?}"
+            );
+            assert!(
+                !rename_trace.iter().any(|l| l.contains("BlobOffer")),
+                "synced-tmp atomic save should not re-upload blob: {rename_trace:?}"
+            );
+        }
         let rd = |p: PathBuf| fs::read(p).ok().map(|b| String::from_utf8_lossy(&b).into_owned());
-        let mut cf = vec![]; fn walk2(d: &Path, out: &mut Vec<String>) { if let Ok(rd) = fs::read_dir(d) { for e in rd.flatten() { let p = e.path(); if p.is_dir() { walk2(&p, out) } else { out.push(format!("{}={}", p.display(), String::from_utf8_lossy(&fs::read(&p).unwrap_or_default()))) } } } }
-        walk2(&bob_src.join(".arborsync-conflicts"), &mut cf);
-        eprintln!("PROBE3 detail: central tmp {:?}, bob notes {:?}, bob tmp {:?}, bob conflicts {cf:?}", rd(c.central_root.join("src/.notes.md.tmp")), rd(bob_src.join("notes.md")), rd(bob_src.join(".notes.md.tmp")));
-        eprintln!("PROBE3 atomic-save round {round}: central {central:?}, alice {alice:?}, conflicts {conflicts}, tmp on central {tmp_left}");
-        assert_eq!(central.as_deref(), Some(body.as_str()));
-        assert!(!conflicts, "atomic save produced a conflict");
+        assert_eq!(rd(c.central_root.join("src/notes.md")).as_deref(), Some(body.as_str()));
+        assert_eq!(rd(alice_src.join("notes.md")).as_deref(), Some(body.as_str()));
+        assert_eq!(rd(bob_src.join("notes.md")).as_deref(), Some(body.as_str()));
+        assert!(!c.central_root.join("src/.notes.md.tmp").exists(), "tmp left on central");
+        assert!(!alice_src.join(".notes.md.tmp").exists(), "tmp left on alice");
+        assert!(!bob_src.join(".notes.md.tmp").exists(), "tmp left on bob");
+        assert!(collect_sidecar_hashes(&bob_src).is_empty(), "atomic save produced a conflict on bob");
+        assert!(collect_sidecar_hashes(&alice_src).is_empty(), "atomic save produced a conflict on alice");
+        assert!(collect_sidecar_hashes(&c.central_root).is_empty(), "atomic save produced a conflict on central");
     }
 }
 
 #[test]
-#[ignore = "fixed in S2: atomic save rename onto existing target"]
+fn review3_probe_atomic_save_over_existing_file() {
+    // Editor/agent "safe save": write temp file, rename over the existing target.
+    run_atomic_save_over_existing_file(false);
+    run_atomic_save_over_existing_file(true);
+}
+
+#[test]
 fn review3_probe_atomic_save_real_mtime() {
     let mut c = review_cluster();
     c.local_write(Target::Master, &p("/src/notes.md"), WriteKind::File(b"v1"));
     c.quiesce_and_assert_converged(40);
     let bob_src = c.slave_checkout_paths(BOB, "src").1;
+    let alice_src = c.slave_checkout_paths(ALICE, "src").1;
     fs::write(bob_src.join(".notes.md.tmp"), b"v2 from bob").unwrap();
     c.notify_local(Target::Slave(BOB, "src"), LocalEvent::Changed(p("/src/.notes.md.tmp")));
     fs::rename(bob_src.join(".notes.md.tmp"), bob_src.join("notes.md")).unwrap();
     c.notify_local(Target::Slave(BOB, "src"), LocalEvent::Renamed { from: p("/src/.notes.md.tmp"), to: p("/src/notes.md") });
     c.quiesce_online(60);
     let rd = |p: PathBuf| fs::read(p).ok().map(|b| String::from_utf8_lossy(&b).into_owned());
-    let net = c.network.len();
-    eprintln!("PROBE3 real-mtime: network {net}, central notes {:?} tmp {:?}; bob notes {:?} tmp {:?}; consistency {:?}",
-        rd(c.central_root.join("src/notes.md")), rd(c.central_root.join("src/.notes.md.tmp")),
-        rd(bob_src.join("notes.md")), rd(bob_src.join(".notes.md.tmp")), c.check_consistency(false).err());
+    let assert_state = |c: &ChaosCluster, phase: &str| {
+        assert!(c.network.is_empty(), "{phase}: network not drained ({} frames)", c.network.len());
+        assert_eq!(rd(c.central_root.join("src/notes.md")).as_deref(), Some("v2 from bob"), "{phase}");
+        assert_eq!(rd(alice_src.join("notes.md")).as_deref(), Some("v2 from bob"), "{phase}");
+        assert_eq!(rd(bob_src.join("notes.md")).as_deref(), Some("v2 from bob"), "{phase}");
+        assert!(!c.central_root.join("src/.notes.md.tmp").exists(), "{phase}: tmp on central");
+        assert!(!alice_src.join(".notes.md.tmp").exists(), "{phase}: tmp on alice");
+        assert!(!bob_src.join(".notes.md.tmp").exists(), "{phase}: tmp on bob");
+        assert!(collect_sidecar_hashes(&bob_src).is_empty(), "{phase}: bob conflict");
+        assert!(collect_sidecar_hashes(&alice_src).is_empty(), "{phase}: alice conflict");
+        assert!(collect_sidecar_hashes(&c.central_root).is_empty(), "{phase}: central conflict");
+        c.check_consistency(false).unwrap_or_else(|e| panic!("{phase}: {e}"));
+    };
+    assert_state(&c, "initial");
     std::thread::sleep(Duration::from_millis(1500));
     c.tick_rescans(true);
     c.quiesce_online(60);
-    eprintln!("PROBE3 real-mtime after 1.5s + rescan: central notes {:?} tmp {:?}; bob notes {:?} tmp {:?}; consistency {:?}",
-        rd(c.central_root.join("src/notes.md")), rd(c.central_root.join("src/.notes.md.tmp")),
-        rd(bob_src.join("notes.md")), rd(bob_src.join(".notes.md.tmp")), c.check_consistency(false).err());
+    assert_state(&c, "after 1.5s + rescan");
+}
+
+#[test]
+fn review3_probe_atomic_save_concurrent_master_edit_conflict() {
+    for sync_tmp in [false, true] {
+        let mut c = review_cluster();
+        c.local_write(Target::Master, &p("/src/notes.md"), WriteKind::File(b"v1"));
+        c.quiesce_and_assert_converged(40);
+        let bob_src = c.slave_checkout_paths(BOB, "src").1;
+        let alice_src = c.slave_checkout_paths(ALICE, "src").1;
+
+        // Bob prepares his atomic save (either synced or unsynced tmp).
+        c.local_write(Target::Slave(BOB, "src"), &p("/src/.notes.md.tmp"), WriteKind::File(b"v2 from bob"));
+        if sync_tmp {
+            c.quiesce_and_assert_converged(60);
+        }
+
+        // Master edits notes.md concurrently; hold Bob's inbound notifications so Bob's
+        // rename/put hits Master first and exercises CAS rejection directly.
+        c.local_write(Target::Master, &p("/src/notes.md"), WriteKind::File(b"v2 from master"));
+        let mut held = Vec::new();
+        let mut kept = Vec::new();
+        for f in c.network.drain(..) {
+            if f.peer == BOB && matches!(f.frame, Frame::CtrlToSlave(_)) {
+                held.push(f);
+            } else {
+                kept.push(f);
+            }
+        }
+        c.network = kept;
+
+        fs::rename(bob_src.join(".notes.md.tmp"), bob_src.join("notes.md")).unwrap();
+        c.notify_local(Target::Slave(BOB, "src"), LocalEvent::Renamed { from: p("/src/.notes.md.tmp"), to: p("/src/notes.md") });
+        // Drive Bob's outbound upload/commit to Master before releasing Master's ChangesAvailable.
+        c.quiesce_online(20);
+        c.network.extend(held);
+        c.quiesce_and_assert_converged(60);
+
+        let rd = |p: PathBuf| fs::read(p).ok().map(|b| String::from_utf8_lossy(&b).into_owned());
+        assert_eq!(rd(c.central_root.join("src/notes.md")).as_deref(), Some("v2 from master"), "sync_tmp={sync_tmp}");
+        assert_eq!(rd(alice_src.join("notes.md")).as_deref(), Some("v2 from master"), "sync_tmp={sync_tmp}");
+        assert_eq!(rd(bob_src.join("notes.md")).as_deref(), Some("v2 from master"), "sync_tmp={sync_tmp}");
+        assert!(!c.central_root.join("src/.notes.md.tmp").exists(), "sync_tmp={sync_tmp}: tmp on central");
+        assert!(!alice_src.join(".notes.md.tmp").exists(), "sync_tmp={sync_tmp}: tmp on alice");
+        assert!(!bob_src.join(".notes.md.tmp").exists(), "sync_tmp={sync_tmp}: tmp on bob");
+        assert!(
+            collect_sidecar_hashes(&bob_src).contains(&hash_bytes(b"v2 from bob")),
+            "sync_tmp={sync_tmp}: Bob's atomic save must be preserved in .arborsync-conflicts/"
+        );
+    }
 }

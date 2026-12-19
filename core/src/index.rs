@@ -97,7 +97,7 @@ pub fn rename_subtree(
 ) -> Result<(), RedbStoreError> {
     store.write_batch(|batch| {
         let purge_to = to != from
-            && (batch.get_meta(ck, to)?.is_some()
+            && (batch.entry_kind(ck, to)? == Some(EntryKind::Dir)
                 || (to_new.is_dir() && last_synced == LastSynced::AdoptLeaf));
         let (descendant_meta, descendant_last_synced) = if to_new.is_dir() {
             let metas: Vec<(CanonicalPath, FileMetadata)> = batch
