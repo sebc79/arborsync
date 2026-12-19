@@ -1,4 +1,5 @@
-use std::collections::HashSet;
+use std::collections::HashMap;
+use std::fs;
 
 use arborsync_core::hash::{ContentHash, DirNode, FileNode};
 use arborsync_core::meta::FileMetadata;
@@ -11,6 +12,7 @@ use redb::{Database, ReadableTable, ReadableTableMetadata, TableDefinition};
 
 const META: TableDefinition<&[u8], &[u8]> = TableDefinition::new("meta");
 const TOMBSTONES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("tombstones");
+const TOMBSTONES_BY_SEQ: TableDefinition<&[u8], &[u8]> = TableDefinition::new("tombstones_by_seq");
 const CHANGE_LOG: TableDefinition<&[u8], &[u8]> = TableDefinition::new("change_log");
 const SLAVE_SYNCED_SEQ: TableDefinition<&[u8], &[u8]> = TableDefinition::new("slave_synced_seq");
 
@@ -353,7 +355,7 @@ fn a_meta_row_from_a_different_schema_clears_and_rebuilds_cache_on_open() {
     let path = dir.path().join("index.redb");
     let ck = CheckoutId::master();
 
-    for unsupported in [1u16, 2u16, 3u16, 4u16, 5u16, 99u16] {
+    for unsupported in [1u16, 2u16, 3u16, 4u16, 5u16, 6u16, 99u16] {
         {
             let store = RedbStorage::open(&path).unwrap();
             store
@@ -507,6 +509,7 @@ fn change_log_compacts_to_one_row_per_path_across_overwrites_and_recreates() {
         "CHANGE_LOG must hold exactly 1 row for 1 live path after 105 overwrites + delete/recreate"
     );
     assert_eq!(txn.open_table(TOMBSTONES).unwrap().len().unwrap(), 0);
+    assert_eq!(txn.open_table(TOMBSTONES_BY_SEQ).unwrap().len().unwrap(), 0);
 }
 
 #[test]
@@ -516,6 +519,7 @@ fn tombstone_gc_preserves_live_change_log_rows_and_snapshot_from_zero() {
     let master = CheckoutId::master();
     let keep = p("/src/keep.txt");
     let doomed = p("/src/doomed.txt");
+    let later = p("/src/later.txt");
 
     {
         let store = RedbStorage::open(&db_path).unwrap();
@@ -524,15 +528,27 @@ fn tombstone_gc_preserves_live_change_log_rows_and_snapshot_from_zero() {
                 batch.put_meta(&master, &keep, &meta(1))?; // seq 1
                 batch.put_meta(&master, &doomed, &meta(2))?; // seq 2
                 batch.del_meta(&master, &doomed)?; // seq 3 (tombstone)
+                batch.put_meta(&master, &later, &meta(3))?; // seq 4
+                batch.del_meta(&master, &later)?; // seq 5 (tombstone)
                 Ok(())
             })
             .unwrap();
 
-        let removed = store.gc_tombstones(3, TOMBSTONE_MAX_AGE_SECS, 0).unwrap();
-        assert_eq!(removed, 1);
-        assert_eq!(store.tombstone_seq(&doomed).unwrap(), None);
+        // Fast path: cutoff below oldest tombstone performs zero write transactions.
+        let bytes_before = fs::read(&db_path).unwrap();
+        assert_eq!(store.gc_tombstones(2, TOMBSTONE_MAX_AGE_SECS, 0).unwrap(), 0);
+        assert_eq!(fs::read(&db_path).unwrap(), bytes_before);
 
-        // Full re-snapshot from seq 0 MUST NOT be truncated and MUST still contain live file A.
+        // Seq-ordered scan reclaims seq 3 and stops at unexpired seq 5.
+        assert_eq!(store.gc_tombstones(3, TOMBSTONE_MAX_AGE_SECS, 0).unwrap(), 1);
+        assert_eq!(store.tombstone_seq(&doomed).unwrap(), None);
+        assert_eq!(store.tombstone_seq(&later).unwrap(), Some(5));
+
+        // Reclaim the remaining tombstone at seq 5.
+        assert_eq!(store.gc_tombstones(5, TOMBSTONE_MAX_AGE_SECS, 0).unwrap(), 1);
+        assert_eq!(store.tombstone_seq(&later).unwrap(), None);
+
+        // Full re-snapshot from seq 0 MUST NOT be truncated and MUST still contain live file keep.
         let snap = store
             .read_changes_since(
                 &p("/"),
@@ -546,7 +562,7 @@ fn tombstone_gc_preserves_live_change_log_rows_and_snapshot_from_zero() {
         assert_eq!(snap.entries[0].path, keep);
         assert_eq!(snap.entries[0].kind, ChangeKind::Present(meta(1)));
 
-        // Incremental sync from 1 (< oldest_retained = 3) MUST be truncated; from 3 is not.
+        // Incremental sync from 1 (< oldest_retained = 5) MUST be truncated; from 5 is not.
         assert!(
             store
                 .read_changes_since(
@@ -562,7 +578,7 @@ fn tombstone_gc_preserves_live_change_log_rows_and_snapshot_from_zero() {
             !store
                 .read_changes_since(
                     &p("/"),
-                    3,
+                    5,
                     None,
                     arborsync_core::protocol::CHANGES_PAGE_MAX_BYTES,
                 )
@@ -574,31 +590,57 @@ fn tombstone_gc_preserves_live_change_log_rows_and_snapshot_from_zero() {
     let db = Database::open(&db_path).unwrap();
     let txn = db.begin_read().unwrap();
     assert_eq!(txn.open_table(TOMBSTONES).unwrap().len().unwrap(), 0);
+    assert_eq!(txn.open_table(TOMBSTONES_BY_SEQ).unwrap().len().unwrap(), 0);
     assert_eq!(txn.open_table(CHANGE_LOG).unwrap().len().unwrap(), 1);
 }
 
 #[test]
-fn slave_synced_seq_monotonic_min_and_prune_lifecycle() {
+fn slave_synced_seq_bulk_load_flush_and_delete_lifecycle() {
     let dir = tempfile::tempdir().expect("tempdir");
     let db_path = dir.path().join("index.redb");
     {
         let store = RedbStorage::open(&db_path).unwrap();
-        assert_eq!(store.min_slave_synced_seq().unwrap(), None);
+        assert!(store.load_slave_synced_seqs().unwrap().is_empty());
 
-        store.record_slave_synced_seq("alice", "src", 5).unwrap();
-        store.record_slave_synced_seq("alice", "src", 3).unwrap();
-        store.record_slave_synced_seq("bob", "bak", 10).unwrap();
-        assert_eq!(store.min_slave_synced_seq().unwrap(), Some(5));
+        // Empty flush is a no-op (zero write transactions).
+        let bytes_before = fs::read(&db_path).unwrap();
+        store.flush_slave_synced_seqs(&[], &[]).unwrap();
+        assert_eq!(fs::read(&db_path).unwrap(), bytes_before);
 
-        store.record_slave_synced_seq("alice", "src", 12).unwrap();
-        assert_eq!(store.min_slave_synced_seq().unwrap(), Some(10));
+        store
+            .flush_slave_synced_seqs(
+                &[
+                    (("alice".into(), "src".into()), 5),
+                    (("bob".into(), "bak".into()), 10),
+                ],
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            store.load_slave_synced_seqs().unwrap(),
+            HashMap::from([
+                (("alice".into(), "src".into()), 5),
+                (("bob".into(), "bak".into()), 10),
+            ])
+        );
 
-        let valid: HashSet<String> = ["alice".to_string()].into_iter().collect();
-        assert_eq!(store.prune_slave_synced_seqs(&valid).unwrap(), 1);
-        assert_eq!(store.min_slave_synced_seq().unwrap(), Some(12));
+        // Update alice and remove bob in a single bulk flush.
+        store
+            .flush_slave_synced_seqs(
+                &[(("alice".into(), "src".into()), 12)],
+                &[("bob".into(), "bak".into())],
+            )
+            .unwrap();
+        assert_eq!(
+            store.load_slave_synced_seqs().unwrap(),
+            HashMap::from([(("alice".into(), "src".into()), 12)])
+        );
 
-        assert_eq!(store.prune_slave_synced_seqs(&HashSet::new()).unwrap(), 1);
-        assert_eq!(store.min_slave_synced_seq().unwrap(), None);
+        // Remove alice so the table drains completely.
+        store
+            .flush_slave_synced_seqs(&[], &[("alice".into(), "src".into())])
+            .unwrap();
+        assert!(store.load_slave_synced_seqs().unwrap().is_empty());
     }
 
     let db = Database::open(&db_path).unwrap();

@@ -192,6 +192,8 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
     let preauth_sem = Arc::new(Semaphore::new(MAX_PREAUTH_ACCEPTS));
     let mut reload = ReloadTrigger::new(config_path.clone())?;
     let mut status_clock = crate::status::Clock::new(status_every);
+    let mut flush_tick = delayed_interval(Duration::from_secs(60));
+    let mut gc_tick = delayed_interval(Duration::from_secs(3600));
 
     loop {
         tokio::select! {
@@ -223,6 +225,12 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
                 ).await;
             }
             _ = status_clock.tick() => emit_master_status(&master).await,
+            _ = flush_tick.tick() => if let Err(err) = master.call(Master::flush_synced_seqs).await {
+                log::warn!("periodic slave_synced_seq flush failed: {err}");
+            },
+            _ = gc_tick.tick() => if let Err(err) = master.call(Master::run_tombstone_gc).await {
+                log::warn!("periodic tombstone GC failed: {err}");
+            },
         }
     }
 
@@ -236,8 +244,17 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
         log::warn!("master watch thread panicked: {err:?}");
     }
     let _ = tokio::time::timeout(Duration::from_secs(2), hash_pump).await;
+    if let Err(err) = master.call(Master::flush_synced_seqs).await {
+        log::warn!("shutdown slave_synced_seq flush failed: {err}");
+    }
     drop(master);
     Ok(())
+}
+
+fn delayed_interval(period: Duration) -> tokio::time::Interval {
+    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tick
 }
 
 async fn handle_master_control(master: MasterHandle, req: MasterControlReq) -> MasterControlResp {

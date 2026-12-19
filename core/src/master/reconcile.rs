@@ -72,10 +72,7 @@ impl Master {
             );
         }
         let active_checkouts: HashSet<&str> = checkouts.iter().map(|c| c.id.as_str()).collect();
-        self.store
-            .prune_slave_checkouts(slave.as_str(), &active_checkouts)
-            .map_err(MasterError::index)?;
-        self.maybe_gc_tombstones()?;
+        self.prune_synced_seqs(|peer, ck| peer != slave.as_str() || active_checkouts.contains(ck));
         let mut acks = Vec::with_capacity(checkouts.len());
         for checkout in checkouts {
             acks.push(CheckoutAck {
@@ -97,7 +94,7 @@ impl Master {
     }
 
     pub(super) fn on_root_report(
-        &self,
+        &mut self,
         peer: [u8; 32],
         checkout_id: String,
         path: CanonicalPath,
@@ -117,10 +114,7 @@ impl Master {
             false
         };
         if matched && path == session.central {
-            self.store
-                .record_slave_synced_seq(session.slave.as_str(), &checkout_id, master_seq)
-                .map_err(MasterError::index)?;
-            self.maybe_gc_tombstones()?;
+            self.record_synced_seq(session.slave.as_str(), &checkout_id, master_seq);
         }
         Ok(ProtocolMessage::RootAck {
             checkout_id,
@@ -131,7 +125,7 @@ impl Master {
     }
 
     pub(super) fn on_get_changes(
-        &self,
+        &mut self,
         peer: [u8; 32],
         checkout_id: String,
         since_seq: u64,
@@ -157,10 +151,7 @@ impl Master {
         } else {
             since_seq.min(page.master_seq)
         };
-        self.store
-            .record_slave_synced_seq(session.slave.as_str(), &checkout_id, confirmed_seq)
-            .map_err(MasterError::index)?;
-        self.maybe_gc_tombstones()?;
+        self.record_synced_seq(session.slave.as_str(), &checkout_id, confirmed_seq);
         Ok(ProtocolMessage::ChangesResponse {
             checkout_id,
             entries: page.entries,

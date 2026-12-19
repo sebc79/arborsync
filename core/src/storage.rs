@@ -1,5 +1,5 @@
 use std::cell::OnceCell;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::ops::{Bound, ControlFlow};
 use std::path::Path;
 use std::sync::Arc;
@@ -16,7 +16,7 @@ use crate::protocol::{ChangeEntry, ChangeKind};
 
 /// Layout of stored index rows. Bumped when any row encoding or table invariant changes.
 /// On mismatch, `RedbStorage::open` drops and recreates all tables cleanly.
-pub const META_SCHEMA_VERSION: u16 = 6;
+pub const META_SCHEMA_VERSION: u16 = 7;
 
 /// Maximum time (7 days) a tombstone is retained for offline/lagging slaves before
 /// age-cap GC reclaims it and advances `oldest_retained_seq`.
@@ -105,6 +105,7 @@ const FSEVENTS_CURSORS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("fs
 const MASTER_SEQ: TableDefinition<&[u8], &[u8]> = TableDefinition::new("master_seq");
 const ENTRY_SEQ: TableDefinition<&[u8], &[u8]> = TableDefinition::new("entry_seq");
 const TOMBSTONES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("tombstones");
+const TOMBSTONES_BY_SEQ: TableDefinition<&[u8], &[u8]> = TableDefinition::new("tombstones_by_seq");
 const CHANGE_LOG: TableDefinition<&[u8], &[u8]> = TableDefinition::new("change_log");
 const SYNCED_SEQ: TableDefinition<&[u8], &[u8]> = TableDefinition::new("synced_seq");
 const SLAVE_SYNCED_SEQ: TableDefinition<&[u8], &[u8]> = TableDefinition::new("slave_synced_seq");
@@ -192,7 +193,7 @@ impl RedbStorage {
     }
 
     fn ensure_tables(db: &Database) -> Result<(), RedbStoreError> {
-        const ALL_TABLES: [TableDefinition<&[u8], &[u8]>; 13] = [
+        const ALL_TABLES: [TableDefinition<&[u8], &[u8]>; 14] = [
             META,
             DIR_NODES,
             CHILDREN,
@@ -201,6 +202,7 @@ impl RedbStorage {
             MASTER_SEQ,
             ENTRY_SEQ,
             TOMBSTONES,
+            TOMBSTONES_BY_SEQ,
             CHANGE_LOG,
             SYNCED_SEQ,
             SLAVE_SYNCED_SEQ,
@@ -405,14 +407,7 @@ impl RedbStorage {
     }
 
     pub fn tombstone_seq(&self, path: &CanonicalPath) -> Result<Option<u64>, RedbStoreError> {
-        let txn = self.db.begin_read()?;
-        let Some(table) = open_opt_table(&txn, TOMBSTONES)? else {
-            return Ok(None);
-        };
-        table
-            .get(path.as_str().as_bytes())?
-            .map(|guard| decode_tombstone(guard.value()).map(|(seq, _)| seq))
-            .transpose()
+        self.read_opt_u64_table(TOMBSTONES, path.as_str().as_bytes())
     }
 
     /// Read a consistent MVCC byte-capped page of changes under `prefix`.
@@ -483,9 +478,7 @@ impl RedbStorage {
             let end = master_seq.to_be_bytes();
             for row in change_log.range(start.as_slice()..=end.as_slice())? {
                 let (k, v) = row?;
-                let seq = u64::from_be_bytes(k.value().try_into().map_err(|_| {
-                    RedbStoreError::Bincode("change_log key is not 8 bytes".into())
-                })?);
+                let seq = decode_u64_be(k.value())?;
                 let path = CanonicalPath::from_stored(
                     std::str::from_utf8(v.value())
                         .map_err(|e| RedbStoreError::Bincode(e.to_string()))?,
@@ -525,26 +518,40 @@ impl RedbStorage {
         })
     }
 
-    /// Record a slave checkout's confirmed `synced_seq` monotonically in `SLAVE_SYNCED_SEQ`.
-    pub fn record_slave_synced_seq(
-        &self,
-        peer: &str,
-        checkout_id: &str,
-        seq: u64,
-    ) -> Result<(), RedbStoreError> {
-        let key = slave_synced_seq_key(peer, checkout_id);
-        {
-            let txn = self.db.begin_read()?;
-            if let Ok(table) = txn.open_table(SLAVE_SYNCED_SEQ) {
-                if read_opt_u64(&table, key.as_slice())?.is_some_and(|prev| seq <= prev) {
-                    return Ok(());
-                }
+    /// Load all persisted `(peer, checkout_id) -> synced_seq` entries once at startup.
+    pub fn load_slave_synced_seqs(&self) -> Result<HashMap<(String, String), u64>, RedbStoreError> {
+        let txn = self.db.begin_read()?;
+        let Some(table) = open_opt_table(&txn, SLAVE_SYNCED_SEQ)? else {
+            return Ok(HashMap::new());
+        };
+        let mut out = HashMap::new();
+        for row in table.iter()? {
+            let (k, v) = row?;
+            if let Some((peer, ck)) = split_slave_synced_seq_key(k.value()) {
+                out.insert((peer.to_owned(), ck.to_owned()), decode_u64_le(v.value())?);
             }
+        }
+        Ok(out)
+    }
+
+    /// Persist dirty `SLAVE_SYNCED_SEQ` updates and removals in one write transaction.
+    pub fn flush_slave_synced_seqs(
+        &self,
+        updates: &[((String, String), u64)],
+        removals: &[(String, String)],
+    ) -> Result<(), RedbStoreError> {
+        if updates.is_empty() && removals.is_empty() {
+            return Ok(());
         }
         let txn = self.db.begin_write()?;
         {
             let mut table = txn.open_table(SLAVE_SYNCED_SEQ)?;
-            if read_opt_u64(&table, key.as_slice())?.is_none_or(|prev| seq > prev) {
+            for (peer, ck) in removals {
+                let key = slave_synced_seq_key(peer, ck);
+                table.remove(key.as_slice())?;
+            }
+            for ((peer, ck), seq) in updates {
+                let key = slave_synced_seq_key(peer, ck);
                 table.insert(key.as_slice(), seq.to_le_bytes().as_slice())?;
             }
         }
@@ -552,137 +559,66 @@ impl RedbStorage {
         Ok(())
     }
 
-    /// Return the minimum confirmed `synced_seq` across all tracked `(peer, checkout)` rows.
-    pub fn min_slave_synced_seq(&self) -> Result<Option<u64>, RedbStoreError> {
-        let txn = self.db.begin_read()?;
-        let Some(table) = open_opt_table(&txn, SLAVE_SYNCED_SEQ)? else {
-            return Ok(None);
-        };
-        let mut min: Option<u64> = None;
-        for row in table.iter()? {
-            let seq = decode_u64_le(row?.1.value())?;
-            min = Some(min.map_or(seq, |m| m.min(seq)));
-        }
-        Ok(min)
-    }
-
-    /// Remove `SLAVE_SYNCED_SEQ` rows for any peer no longer in `valid_peers`.
-    pub fn prune_slave_synced_seqs(
-        &self,
-        valid_peers: &HashSet<String>,
-    ) -> Result<u64, RedbStoreError> {
-        self.prune_slave_synced_where(|peer, _| !valid_peers.contains(peer))
-    }
-
-    pub(crate) fn prune_slave_checkouts(
-        &self,
-        peer: &str,
-        active_checkouts: &HashSet<&str>,
-    ) -> Result<u64, RedbStoreError> {
-        self.prune_slave_synced_where(|p, ck| p == peer && !active_checkouts.contains(ck))
-    }
-
-    fn prune_slave_synced_where(
-        &self,
-        should_remove: impl Fn(&str, &str) -> bool,
-    ) -> Result<u64, RedbStoreError> {
-        let stale: Vec<Vec<u8>> = {
-            let txn = self.db.begin_read()?;
-            let Some(table) = open_opt_table(&txn, SLAVE_SYNCED_SEQ)? else {
-                return Ok(0);
-            };
-            let mut out = Vec::new();
-            for row in table.iter()? {
-                let (k, _) = row?;
-                let drop = match split_slave_synced_seq_key(k.value()) {
-                    Some((peer, ck)) => should_remove(peer, ck),
-                    None => true,
-                };
-                if drop {
-                    out.push(k.value().to_vec());
-                }
-            }
-            out
-        };
-        if stale.is_empty() {
-            return Ok(0);
-        }
-        let removed = stale.len() as u64;
-        let txn = self.db.begin_write()?;
-        {
-            let mut table = txn.open_table(SLAVE_SYNCED_SEQ)?;
-            for k in stale {
-                table.remove(k.as_slice())?;
-            }
-        }
-        txn.commit()?;
-        Ok(removed)
-    }
-
-    /// Garbage-collect expired tombstones (and their matching `CHANGE_LOG` rows)
-    /// where `tomb_seq <= cutoff_seq` or `now_secs - deleted_at >= max_age_secs`.
-    /// Never removes live `CHANGE_LOG` rows. Advances `oldest_retained_seq` to
-    /// at least the highest deleted tombstone sequence number.
+    /// Garbage-collect expired tombstones in seq order (O(removed)), stopping at the first
+    /// unexpired entry. Never removes live `CHANGE_LOG` rows.
     pub fn gc_tombstones(
         &self,
         cutoff_seq: u64,
         max_age_secs: u64,
         now_secs: u64,
-    ) -> Result<u64, RedbStoreError> {
-        let is_expired = |tomb_seq: u64, deleted_at: u64| {
-            tomb_seq <= cutoff_seq || now_secs.saturating_sub(deleted_at) >= max_age_secs
+    ) -> Result<usize, RedbStoreError> {
+        let is_expired = |seq: u64, deleted_at: u64| {
+            seq <= cutoff_seq || now_secs.saturating_sub(deleted_at) >= max_age_secs
         };
-        let has_candidates = {
+        {
             let txn = self.db.begin_read()?;
-            let Some(tombstones) = open_opt_table(&txn, TOMBSTONES)? else {
+            let Some(by_seq) = open_opt_table(&txn, TOMBSTONES_BY_SEQ)? else {
                 return Ok(0);
             };
-            let mut found = false;
-            for row in tombstones.iter()? {
-                let (_, v) = row?;
-                let (tomb_seq, deleted_at) = decode_tombstone(v.value())?;
-                if is_expired(tomb_seq, deleted_at) {
-                    found = true;
-                    break;
-                }
+            let Some((k, v)) = by_seq.first()? else {
+                return Ok(0);
+            };
+            let (deleted_at, _) = decode_tombstone_by_seq(v.value())?;
+            if !is_expired(decode_u64_be(k.value())?, deleted_at) {
+                return Ok(0);
             }
-            found
-        };
-        if !has_candidates {
-            return Ok(0);
         }
         let txn = self.db.begin_write()?;
         let removed = {
             let mut seq_table = txn.open_table(MASTER_SEQ)?;
             let mut tombstones = txn.open_table(TOMBSTONES)?;
+            let mut by_seq = txn.open_table(TOMBSTONES_BY_SEQ)?;
             let mut change_log = txn.open_table(CHANGE_LOG)?;
-            let mut expired: Vec<(Vec<u8>, u64)> = Vec::new();
-            for row in tombstones.iter()? {
+            let mut expired: Vec<(u64, Vec<u8>)> = Vec::new();
+            for row in by_seq.iter()? {
                 let (k, v) = row?;
-                let (tomb_seq, deleted_at) = decode_tombstone(v.value())?;
-                if is_expired(tomb_seq, deleted_at) {
-                    expired.push((k.value().to_vec(), tomb_seq));
+                let seq = decode_u64_be(k.value())?;
+                let (deleted_at, path) = decode_tombstone_by_seq(v.value())?;
+                if !is_expired(seq, deleted_at) {
+                    break;
                 }
+                expired.push((seq, path.to_vec()));
             }
-            let mut max_deleted_seq = 0u64;
-            for (path_key, tomb_seq) in &expired {
-                tombstones.remove(path_key.as_slice())?;
-                change_log.remove(tomb_seq.to_be_bytes().as_slice())?;
-                max_deleted_seq = max_deleted_seq.max(*tomb_seq);
-            }
-            if max_deleted_seq > 0 {
+            if let Some(&(max_deleted_seq, _)) = expired.last() {
+                for (seq, path) in &expired {
+                    let seq_be = seq.to_be_bytes();
+                    by_seq.remove(seq_be.as_slice())?;
+                    tombstones.remove(path.as_slice())?;
+                    change_log.remove(seq_be.as_slice())?;
+                }
                 let current_oldest = read_u64_key(&seq_table, OLDEST_RETAINED_SEQ_KEY)?;
-                let next_oldest = current_oldest.max(max_deleted_seq);
-                if next_oldest > current_oldest {
+                if max_deleted_seq > current_oldest {
                     seq_table.insert(
                         OLDEST_RETAINED_SEQ_KEY,
-                        next_oldest.to_le_bytes().as_slice(),
+                        max_deleted_seq.to_le_bytes().as_slice(),
                     )?;
                 }
             }
-            expired.len() as u64
+            expired.len()
         };
-        txn.commit()?;
+        if removed > 0 {
+            txn.commit()?;
+        }
         Ok(removed)
     }
 
@@ -988,6 +924,7 @@ pub struct RedbWriteBatch<'txn> {
     master_seq: Option<BytesWriteTable<'txn>>,
     entry_seq: Option<BytesWriteTable<'txn>>,
     tombstones: Option<BytesWriteTable<'txn>>,
+    tombstones_by_seq: Option<BytesWriteTable<'txn>>,
     change_log: Option<BytesWriteTable<'txn>>,
     content_index: Option<BytesWriteTable<'txn>>,
 }
@@ -1003,6 +940,7 @@ impl<'txn> RedbWriteBatch<'txn> {
             master_seq: None,
             entry_seq: None,
             tombstones: None,
+            tombstones_by_seq: None,
             change_log: None,
             content_index: None,
         }
@@ -1029,6 +967,9 @@ impl<'txn> RedbWriteBatch<'txn> {
     fn tombstones_table(&mut self) -> Result<&mut BytesWriteTable<'txn>, RedbStoreError> {
         open_write_table(self.txn, &mut self.tombstones, TOMBSTONES)
     }
+    fn tombstones_by_seq_table(&mut self) -> Result<&mut BytesWriteTable<'txn>, RedbStoreError> {
+        open_write_table(self.txn, &mut self.tombstones_by_seq, TOMBSTONES_BY_SEQ)
+    }
     fn change_log_table(&mut self) -> Result<&mut BytesWriteTable<'txn>, RedbStoreError> {
         open_write_table(self.txn, &mut self.change_log, CHANGE_LOG)
     }
@@ -1051,14 +992,22 @@ impl<'txn> RedbWriteBatch<'txn> {
         }
         .map(|g| decode_u64_le(g.value()))
         .transpose()?;
-        let tomb = encode_tombstone(seq, now_wall_secs());
         let prev_tomb = if live {
             self.tombstones_table()?.remove(p)?
         } else {
-            self.tombstones_table()?.insert(p, tomb.as_slice())?
+            self.tombstones_table()?.insert(p, seq.to_le_bytes().as_slice())?
         }
-        .map(|g| decode_tombstone(g.value()).map(|(s, _)| s))
+        .map(|g| decode_u64_le(g.value()))
         .transpose()?;
+        if let Some(old_tomb) = prev_tomb {
+            self.tombstones_by_seq_table()?
+                .remove(old_tomb.to_be_bytes().as_slice())?;
+        }
+        if !live {
+            let val = encode_tombstone_by_seq(now_wall_secs(), p);
+            self.tombstones_by_seq_table()?
+                .insert(seq.to_be_bytes().as_slice(), val.as_slice())?;
+        }
         let change_log = self.change_log_table()?;
         for old_seq in prev_live.into_iter().chain(prev_tomb) {
             change_log.remove(old_seq.to_be_bytes().as_slice())?;
@@ -1391,26 +1340,31 @@ fn decode_u64_le(bytes: &[u8]) -> Result<u64, RedbStoreError> {
     Ok(u64::from_le_bytes(arr))
 }
 
+fn decode_u64_be(bytes: &[u8]) -> Result<u64, RedbStoreError> {
+    let arr: [u8; 8] = bytes
+        .try_into()
+        .map_err(|_| RedbStoreError::Bincode("u64 key is not 8 bytes".into()))?;
+    Ok(u64::from_be_bytes(arr))
+}
+
 pub(crate) fn now_wall_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
 }
 
-fn encode_tombstone(seq: u64, deleted_at_secs: u64) -> [u8; 16] {
-    let mut out = [0u8; 16];
-    out[..8].copy_from_slice(&seq.to_le_bytes());
-    out[8..].copy_from_slice(&deleted_at_secs.to_le_bytes());
+fn encode_tombstone_by_seq(deleted_at_secs: u64, path: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + path.len());
+    out.extend_from_slice(&deleted_at_secs.to_le_bytes());
+    out.extend_from_slice(path);
     out
 }
 
-fn decode_tombstone(bytes: &[u8]) -> Result<(u64, u64), RedbStoreError> {
-    let arr: [u8; 16] = bytes
-        .try_into()
-        .map_err(|_| RedbStoreError::Bincode("tombstone row is not 16 bytes".into()))?;
-    let seq = u64::from_le_bytes(arr[..8].try_into().expect("8 bytes"));
-    let deleted_at = u64::from_le_bytes(arr[8..].try_into().expect("8 bytes"));
-    Ok((seq, deleted_at))
+fn decode_tombstone_by_seq(bytes: &[u8]) -> Result<(u64, &[u8]), RedbStoreError> {
+    let (ts, path) = bytes
+        .split_at_checked(8)
+        .ok_or_else(|| RedbStoreError::Bincode("tombstone_by_seq row < 8 bytes".into()))?;
+    Ok((decode_u64_le(ts)?, path))
 }
 
 fn slave_synced_seq_key(peer: &str, checkout_id: &str) -> Vec<u8> {

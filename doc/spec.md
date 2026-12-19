@@ -95,7 +95,7 @@ All hashes are 32-byte BLAKE3 digests, strongly typed in memory (`ContentHash`, 
   - Empty directory hash is `BLAKE3("")`.
 
 ### 3.3 `StatFingerprint` & Racy-Clean Rule
-Each `META` row (`MetaRow`, schema v6) stores `FileMetadata`, an optional POSIX `StatFingerprint { dev, ino, size, mtime_ns, ctime_ns }`, and `observed_at_ns: i64`.
+Each `META` row (`MetaRow`, schema v7) stores `FileMetadata`, an optional POSIX `StatFingerprint { dev, ino, size, mtime_ns, ctime_ns }`, and `observed_at_ns: i64`.
 
 During rescans and event inspection, ArborSync skips re-hashing a regular file only when:
 1. All five `StatFingerprint` fields match the cached row, **and**
@@ -103,13 +103,13 @@ During rescans and event inspection, ArborSync skips re-hashing a regular file o
 
 Symlinks are always re-read (`readlink`) because target strings are tiny and fast.
 
-### 3.4 Storage & Schema v6
+### 3.4 Storage & Schema v7
 State is stored in an embedded **redb** database (`index.redb` on master, `cache.redb` on slave), partitioned by `CheckoutId` (`""` on master, checkout id on slave):
 
 - **Index tables**: `META`, `DIR_NODES`, `CHILDREN`, `CONTENT_INDEX` (maps `(checkout_id, content_hash, path)` directly to live installed files on disk).
-- **Sync-state tables**: `LAST_SYNCED`, `FSEVENTS_CURSORS`, `SYNCED_SEQ`, `SAVED_PLAN` (slave); `MASTER_SEQ` (stores `seq` and `oldest_retained_seq`), `ENTRY_SEQ`, `TOMBSTONES`, `CHANGE_LOG`, `SLAVE_SYNCED_SEQ` (master).
+- **Sync-state tables**: `LAST_SYNCED`, `FSEVENTS_CURSORS`, `SYNCED_SEQ`, `SAVED_PLAN` (slave); `MASTER_SEQ` (stores `seq` and `oldest_retained_seq`), `ENTRY_SEQ`, `TOMBSTONES`, `TOMBSTONES_BY_SEQ`, `CHANGE_LOG`, `SLAVE_SYNCED_SEQ` (master).
 
-If `RedbStorage::open` detects a `META_SCHEMA_VERSION = 6` mismatch, it drops and recreates all database tables cleanly and rebuilds the index from disk without migrations.
+If `RedbStorage::open` detects a `META_SCHEMA_VERSION = 7` mismatch, it drops and recreates all database tables cleanly and rebuilds the index from disk without migrations.
 
 ---
 
@@ -119,13 +119,13 @@ If `RedbStorage::open` detects a `META_SCHEMA_VERSION = 6` mismatch, it drops an
 Every committed mutation on master (from a slave `Commit`, local watcher, or rescan) advances the monotonic 64-bit `MASTER_SEQ` counter in the same redb write transaction as the index update:
 
 - **Live entries**: `ENTRY_SEQ` maps `path -> seq` for every present entry.
-- **Tombstones**: Deleting (or renaming away) a path writes `TOMBSTONES[path] = (seq, deleted_at_secs)`. Recreating a path deletes its tombstone.
+- **Tombstones**: Deleting (or renaming away) a path writes `TOMBSTONES[path] = seq` (for O(log N) lookup by path) and `TOMBSTONES_BY_SEQ[seq (u64be)] = (deleted_at_secs || path)` (for seq-ordered GC). Recreating a path deletes its rows from both tables.
 - **1:1 compacted change log**: `CHANGE_LOG` maps `seq (u64be) -> path` with strict 1:1 compaction — writing or deleting a path removes any prior `CHANGE_LOG` row for that path before inserting the new `seq`, so each path has at most one row in `CHANGE_LOG` (its current live `ENTRY_SEQ` or active tombstone seq).
-- **Persisted `SLAVE_SYNCED_SEQ` & tombstone-only GC**:
-  - Master persists per-`(peer, checkout_id)` confirmed progress monotonically in `SLAVE_SYNCED_SEQ` (updated on converged `RootReport` and sequential `GetChanges` pulls).
-  - At startup and on config reload, master prunes `SLAVE_SYNCED_SEQ` entries for peers removed from `master.toml`; on `Subscribe`, master prunes entries for checkouts no longer subscribed by that peer.
-  - Master runs tombstone GC at startup, on config reload, on `Subscribe`, and as slaves advance `SLAVE_SYNCED_SEQ`. A tombstone is reclaimed when `tomb_seq <= min_slave_synced_seq` **or** `now_secs - deleted_at_secs >= TOMBSTONE_MAX_AGE_SECS` (7 days).
-  - GC deletes **only** expired tombstones (from `TOMBSTONES` and their matching `CHANGE_LOG` rows) — **never** live `CHANGE_LOG` rows — and advances `oldest_retained_seq` to at least the highest reclaimed tombstone seq.
+- **Cached `SLAVE_SYNCED_SEQ` & off-path tombstone GC**:
+  - Master maintains per-`(peer, checkout_id)` confirmed progress monotonically in memory (updated on converged `RootReport` and sequential `GetChanges` pulls — **zero** durable writes on `GetChanges` or `RootReport`) and flushes dirty/removed entries to `SLAVE_SYNCED_SEQ` on peer disconnect, on a 60 s timer, and at shutdown.
+  - At startup (`Master::open`) and on config reload, master prunes entries for peers removed from `master.toml` (startup flushes pruned rows to disk); on `Subscribe`, master prunes entries for checkouts no longer subscribed by that peer.
+  - Master runs tombstone GC **only** at startup (`Master::open`) and on an hourly timer (3600 s) — never on the request path. GC checks the first entry of `TOMBSTONES_BY_SEQ` in O(1) (returning with zero write transaction if unexpired), then scans `TOMBSTONES_BY_SEQ` in ascending `seq` order and stops at the first unexpired tombstone (O(removed)). A tombstone is reclaimed when `tomb_seq <= min_slave_synced_seq` **or** `now_secs - deleted_at_secs >= TOMBSTONE_MAX_AGE_SECS` (7 days).
+  - GC deletes **only** expired tombstones (from `TOMBSTONES`, `TOMBSTONES_BY_SEQ`, and their matching `CHANGE_LOG` rows) — **never** live `CHANGE_LOG` rows — and advances `oldest_retained_seq` to at least the highest reclaimed tombstone seq.
 
 ### 4.2 Serial, Byte-Capped Pull-Based Change Feed
 Master never pushes unbounded per-file queues to slaves. Instead:
@@ -143,7 +143,7 @@ Master never pushes unbounded per-file queues to slaves. Instead:
    where each `ChangeEntry` is `{ path, seq, kind: Present(FileMetadata) | Deleted }`:
    - **Incremental (`since_seq > 0`, `after_path: None`)**: Master scans `CHANGE_LOG` for `since_seq < seq <= master_seq` filtered to `checkout.central`, returning `next_after_path: None` and `truncated: since_seq < oldest_retained_seq`.
    - **Path-ordered prefix snapshot (`since_seq == 0`)**: Master ranges live `META` strictly under `checkout.central` (never scanning `CHANGE_LOG` or paths outside `checkout.central`) starting strictly after `after_path` (if `Some`), looking up each path's `ENTRY_SEQ` in the same read transaction. If capped by `max_bytes`, master returns `next_seq: 0, next_after_path: Some(last_path)`; once the prefix is exhausted, master returns `next_seq: master_seq, next_after_path: None`.
-   - Master confirms `SLAVE_SYNCED_SEQ[(peer, checkout_id)]` monotonically (`next_seq` when `entries` is empty, `!truncated`, and `after_path.is_none()`; otherwise `since_seq.min(master_seq)`) and runs tombstone GC.
+   - Master confirms `SLAVE_SYNCED_SEQ[(peer, checkout_id)]` monotonically in memory (`next_seq` when `entries` is empty, `!truncated`, and `after_path.is_none()`; otherwise `since_seq.min(master_seq)`) with zero durable writes on `GetChanges`.
 4. Pages are applied strictly in arrival order. When another page is needed (`next_after_path.is_some()` during a snapshot, or `next_seq < known_master_seq` during incremental catch-up), the slave emits the next `GetChanges` **before** applying the received page so the next round trip overlaps local apply while preserving the at-most-one-in-flight invariant.
 5. While catch-up or a snapshot is in flight (including initial reconnect catch-up), outbound local commits and initial rescans for that checkout wait until catch-up settles so offline local changes under deleted folders never race ahead of master deletes.
 
@@ -159,7 +159,7 @@ A slave initiates a **Path-Ordered Re-Snapshot (`since_seq = 0`)** in four cases
 2. **Lagging past tombstone GC**: If `0 < since_seq < oldest_retained_seq`, master replies `ChangesResponse { truncated: true, .. }`, and the slave immediately starts a snapshot from `since_seq = 0, after_path: None`.
 3. **Genuine local drift**: Slaves send seq-tagged `RootReport { checkout_id, path, root, seq: synced_seq }`. Master checks `matched = (seq == master_seq && roots_match(root, master_root))` (skipping subtree root lookup when `seq != master_seq`) and replies `RootAck { checkout_id, path, matched, seq: master_seq }`.
    - `ack.seq > checkout.synced_seq`: master is ahead; pull incrementally from `synced_seq` (no snapshot).
-   - `matched && ack.seq == checkout.synced_seq`: converged; master records `SLAVE_SYNCED_SEQ[(peer, checkout_id)] = master_seq` and runs tombstone GC.
+   - `matched && ack.seq == checkout.synced_seq`: converged; master records `SLAVE_SYNCED_SEQ[(peer, checkout_id)] = master_seq` in memory.
    - `!matched && ack.seq == checkout.synced_seq` while the checkout is idle: initiate a snapshot from `since_seq = 0, after_path: None` (at most once per `seq`).
 4. **`--safe` preview/verification**: Builds the `SyncPlan` from incremental feed pages or a path-ordered snapshot (`since_seq = 0`) without mutating disk or sending commits.
 

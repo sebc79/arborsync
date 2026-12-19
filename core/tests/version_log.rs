@@ -29,6 +29,8 @@ use arborsync_core::LoadedMaster;
 use redb::{Database, ReadableTableMetadata, TableDefinition};
 
 const TOMBSTONES_TBL: TableDefinition<&[u8], &[u8]> = TableDefinition::new("tombstones");
+const TOMBSTONES_BY_SEQ_TBL: TableDefinition<&[u8], &[u8]> =
+    TableDefinition::new("tombstones_by_seq");
 const CHANGE_LOG_TBL: TableDefinition<&[u8], &[u8]> = TableDefinition::new("change_log");
 const META_TBL: TableDefinition<&[u8], &[u8]> = TableDefinition::new("meta");
 const SLAVE_SYNCED_SEQ_TBL: TableDefinition<&[u8], &[u8]> =
@@ -973,12 +975,23 @@ fn tombstone_and_change_log_lifecycle_empties_after_slaves_catch_up() {
         assert!(!local_alice.join("one.txt").exists());
         assert!(!local_backup.join("src/two.txt").exists());
 
-        // Periodic rescan RootReport confirms both checkouts converged to master_seq,
-        // allowing production maybe_gc_tombstones() to reclaim every tombstone.
+        // Periodic rescan RootReport confirms both checkouts converged to master_seq in memory;
+        // GC runs off the request path via run_tombstone_gc() and SLAVE_SYNCED_SEQ persists on flush.
         let a_rescan = alice.run_rescan_stats("src");
         pump_pair(&sandbox, &mut master, ALICE, &mut alice, a_rescan);
         let b_rescan = backup.run_rescan_stats("bak");
         pump_pair(&sandbox, &mut master, BACKUP, &mut backup, b_rescan);
+
+        assert!(
+            master
+                .storage_handle()
+                .tombstone_seq(&p("/src/one.txt"))
+                .unwrap()
+                .is_some(),
+            "request-path GetChanges/RootReport must not run tombstone GC inline"
+        );
+        assert_eq!(master.run_tombstone_gc().unwrap(), 2);
+        master.flush_synced_seqs().unwrap();
 
         assert_eq!(
             master
@@ -1022,6 +1035,11 @@ fn tombstone_and_change_log_lifecycle_empties_after_slaves_catch_up() {
         txn.open_table(TOMBSTONES_TBL).unwrap().len().unwrap(),
         0,
         "TOMBSTONES must be completely empty (0 rows)"
+    );
+    assert_eq!(
+        txn.open_table(TOMBSTONES_BY_SEQ_TBL).unwrap().len().unwrap(),
+        0,
+        "TOMBSTONES_BY_SEQ must be completely empty (0 rows)"
     );
     assert_eq!(
         txn.open_table(CHANGE_LOG_TBL).unwrap().len().unwrap(),
@@ -1085,8 +1103,10 @@ fn master_open_prunes_removed_peers_and_enforces_tombstone_age_cap() {
         s_tomb1 = master.master_seq().unwrap();
         assert!(s_tomb1 > s_base);
         let (_, _, _, _) = get_changes(&mut master, ALICE, "src", s_tomb1, CHANGES_PAGE_MAX_BYTES);
+        master.flush_synced_seqs().unwrap();
 
         // Tombstone MUST still be retained because backup-1 is pinned at s_base.
+        assert_eq!(master.run_tombstone_gc().unwrap(), 0);
         assert_eq!(
             master
                 .storage_handle()
@@ -1119,6 +1139,10 @@ fn master_open_prunes_removed_peers_and_enforces_tombstone_age_cap() {
         let db = Database::open(&master_db).unwrap();
         let txn = db.begin_read().unwrap();
         assert_eq!(txn.open_table(TOMBSTONES_TBL).unwrap().len().unwrap(), 0);
+        assert_eq!(
+            txn.open_table(TOMBSTONES_BY_SEQ_TBL).unwrap().len().unwrap(),
+            0
+        );
         assert_eq!(
             txn.open_table(SLAVE_SYNCED_SEQ_TBL).unwrap().len().unwrap(),
             1
@@ -1161,6 +1185,7 @@ fn master_open_prunes_removed_peers_and_enforces_tombstone_age_cap() {
             .unwrap();
         s_tomb2 = master.master_seq().unwrap();
         let _ = get_changes(&mut master, ALICE, "src", s_tomb2, CHANGES_PAGE_MAX_BYTES);
+        master.flush_synced_seqs().unwrap();
         assert_eq!(
             master
                 .storage_handle()
@@ -1175,11 +1200,12 @@ fn master_open_prunes_removed_peers_and_enforces_tombstone_age_cap() {
         let db = Database::open(&master_db).unwrap();
         let txn = db.begin_write().unwrap();
         {
-            let mut table = txn.open_table(TOMBSTONES_TBL).unwrap();
-            let mut aged = [0u8; 16];
-            aged[..8].copy_from_slice(&s_tomb2.to_le_bytes());
-            aged[8..].copy_from_slice(&0u64.to_le_bytes());
-            table.insert(b"/src/aged.txt".as_slice(), aged.as_slice()).unwrap();
+            let mut table = txn.open_table(TOMBSTONES_BY_SEQ_TBL).unwrap();
+            let mut aged = 0u64.to_le_bytes().to_vec();
+            aged.extend_from_slice(b"/src/aged.txt");
+            table
+                .insert(s_tomb2.to_be_bytes().as_slice(), aged.as_slice())
+                .unwrap();
         }
         txn.commit().unwrap();
     }
@@ -1230,6 +1256,10 @@ fn master_open_prunes_removed_peers_and_enforces_tombstone_age_cap() {
     let db = Database::open(&master_db).unwrap();
     let txn = db.begin_read().unwrap();
     assert_eq!(txn.open_table(TOMBSTONES_TBL).unwrap().len().unwrap(), 0);
+    assert_eq!(
+        txn.open_table(TOMBSTONES_BY_SEQ_TBL).unwrap().len().unwrap(),
+        0
+    );
 }
 
 // =========================================================================
@@ -1493,8 +1523,15 @@ fn serial_get_changes_prefetches_next_page_before_apply_and_converges_root() {
     assert_eq!(fs::read(local_alice.join("init.txt")).unwrap(), b"initial");
     let s_init = alice.synced_seq("src").unwrap();
     assert!(s_init > 0);
+    master.flush_synced_seqs().unwrap();
     assert_eq!(
-        master.storage_handle().min_slave_synced_seq().unwrap(),
+        master
+            .storage_handle()
+            .load_slave_synced_seqs()
+            .unwrap()
+            .values()
+            .copied()
+            .min(),
         Some(s_init)
     );
 
@@ -1599,9 +1636,15 @@ fn serial_get_changes_prefetches_next_page_before_apply_and_converges_root() {
         };
         encode_control(&resp).expect("ChangesResponse must fit MAX_CONTROL_FRAME");
         assert_eq!(
-            master.storage_handle().min_slave_synced_seq().unwrap(),
-            Some(expected_since),
-            "every sequential GetChanges confirms since_seq in SLAVE_SYNCED_SEQ"
+            master
+                .storage_handle()
+                .load_slave_synced_seqs()
+                .unwrap()
+                .values()
+                .copied()
+                .min(),
+            Some(s_init),
+            "GetChanges must not write SLAVE_SYNCED_SEQ to redb inline"
         );
         let ProtocolMessage::ChangesResponse {
             next_seq,
@@ -1708,18 +1751,26 @@ fn serial_get_changes_prefetches_next_page_before_apply_and_converges_root() {
         master.handle(ALICE, final_report).unwrap(),
         MasterReply::Send(ProtocolMessage::RootAck { matched: true, seq, .. }) if seq == target_seq
     ));
+    master.flush_synced_seqs().unwrap();
     assert_eq!(
-        master.storage_handle().min_slave_synced_seq().unwrap(),
+        master
+            .storage_handle()
+            .load_slave_synced_seqs()
+            .unwrap()
+            .values()
+            .copied()
+            .min(),
         Some(target_seq),
-        "RootReport after serial catch-up must advance SLAVE_SYNCED_SEQ"
+        "RootReport after serial catch-up must advance SLAVE_SYNCED_SEQ on flush"
     );
+    assert_eq!(master.run_tombstone_gc().unwrap(), 1);
     assert_eq!(
         master
             .storage_handle()
             .tombstone_seq(&p("/src/init.txt"))
             .unwrap(),
         None,
-        "tombstone must be GC'd once RootReport confirms catch-up"
+        "tombstone must be GC'd once run_tombstone_gc runs after catch-up"
     );
 }
 
@@ -1919,4 +1970,151 @@ fn safe_mode_ignores_outside_checkout_writes_and_holds_on_planned_seq_or_in_chec
             "local delete must be pushed to master after plan matches"
         );
     }
+}
+
+// =========================================================================
+// Test 11 (Slice S7): GetChanges/RootReport perform ZERO durable redb writes;
+//         disconnect flushes dirty SLAVE_SYNCED_SEQ; GC runs off request path
+// =========================================================================
+
+#[test]
+fn get_changes_performs_zero_durable_writes_and_disconnect_flushes_synced_seq() {
+    let sandbox = SyncSandbox::new();
+    let master_db = sandbox.master_db();
+    let master_cfg = sandbox.write_master_config(vec![slave_acl("dev-alice", ALICE, &["/src"])]);
+
+    let mseq = {
+        let mut master = TestMaster::new(
+            Master::open(
+                LoadedMaster::load(&master_cfg).unwrap(),
+                RedbStorage::open(&master_db).unwrap(),
+            )
+            .unwrap(),
+            MemoryContent::new(),
+        );
+        master.sub_alice();
+
+        // Seed live entries and a tombstone, then settle all initial writes on disk.
+        let (_, s_live) =
+            commit_file_with(&mut master, ALICE, "src", "/src/keep.txt", b"keep", None, None);
+        let (_, s_del) =
+            commit_file_with(&mut master, ALICE, "src", "/src/gone.txt", b"gone", None, None);
+        let _ = master
+            .handle(ALICE, commit_delete("src", "/src/gone.txt", Some(s_del)))
+            .unwrap();
+        let mseq = master.master_seq().unwrap();
+        assert!(mseq > s_live);
+
+        // Snapshot exact raw redb bytes before read-only request-path traffic.
+        let db_bytes_before = fs::read(&master_db).unwrap();
+        assert!(
+            master
+                .storage_handle()
+                .load_slave_synced_seqs()
+                .unwrap()
+                .is_empty()
+        );
+
+        // Drive snapshot, incremental, and caught-up GetChanges plus a converged RootReport.
+        let _ = get_changes(&mut master, ALICE, "src", 0, CHANGES_PAGE_MAX_BYTES);
+        let _ = get_changes(&mut master, ALICE, "src", s_live, CHANGES_PAGE_MAX_BYTES);
+        let _ = get_changes(&mut master, ALICE, "src", mseq, CHANGES_PAGE_MAX_BYTES);
+        let src_root = master
+            .storage_handle()
+            .get_dir_node(&CheckoutId::master(), &p("/src"))
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            master
+                .handle(
+                    ALICE,
+                    ProtocolMessage::RootReport {
+                        checkout_id: "src".into(),
+                        path: p("/src"),
+                        root: arborsync_core::hash::SubtreeRoot::from(src_root),
+                        seq: mseq,
+                    },
+                )
+                .unwrap(),
+            MasterReply::Send(ProtocolMessage::RootAck { matched: true, seq, .. }) if seq == mseq
+        ));
+
+        // ZERO durable write transactions may have committed during GetChanges / RootReport.
+        assert_eq!(
+            fs::read(&master_db).unwrap(),
+            db_bytes_before,
+            "GetChanges and RootReport must perform ZERO redb write commits"
+        );
+        assert!(
+            master
+                .storage_handle()
+                .load_slave_synced_seqs()
+                .unwrap()
+                .is_empty(),
+            "SLAVE_SYNCED_SEQ must stay unflushed on disk until disconnect/timer/shutdown"
+        );
+        assert!(
+            master
+                .storage_handle()
+                .tombstone_seq(&p("/src/gone.txt"))
+                .unwrap()
+                .is_some(),
+            "tombstone GC must not run inline during GetChanges or RootReport"
+        );
+
+        // Disconnecting Alice must flush dirty SLAVE_SYNCED_SEQ durably to disk.
+        master.disconnect(ALICE);
+        let persisted = master.storage_handle().load_slave_synced_seqs().unwrap();
+        assert_eq!(
+            persisted.get(&("dev-alice".to_string(), "src".to_string())),
+            Some(&mseq)
+        );
+        let db_bytes_after_disconnect = fs::read(&master_db).unwrap();
+        assert_ne!(
+            db_bytes_after_disconnect, db_bytes_before,
+            "disconnect flush must commit a real redb write transaction"
+        );
+
+        // Calling flush_synced_seqs again when clean must be a zero-write no-op.
+        master.flush_synced_seqs().unwrap();
+        assert_eq!(
+            fs::read(&master_db).unwrap(),
+            db_bytes_after_disconnect,
+            "clean flush_synced_seqs must perform zero redb writes"
+        );
+
+        // Explicit off-path tombstone GC reclaims the expired tombstone.
+        assert_eq!(master.run_tombstone_gc().unwrap(), 1);
+        assert_eq!(
+            master
+                .storage_handle()
+                .tombstone_seq(&p("/src/gone.txt"))
+                .unwrap(),
+            None
+        );
+        mseq
+    };
+
+    // Reopen raw redb database to confirm persisted SLAVE_SYNCED_SEQ and empty tombstone tables.
+    let db = Database::open(&master_db).unwrap();
+    let txn = db.begin_read().unwrap();
+    assert_eq!(txn.open_table(TOMBSTONES_TBL).unwrap().len().unwrap(), 0);
+    assert_eq!(
+        txn.open_table(TOMBSTONES_BY_SEQ_TBL).unwrap().len().unwrap(),
+        0
+    );
+    assert_eq!(
+        txn.open_table(SLAVE_SYNCED_SEQ_TBL).unwrap().len().unwrap(),
+        1
+    );
+    drop(txn);
+    drop(db);
+    let reopened = RedbStorage::open(&master_db).unwrap();
+    assert_eq!(
+        reopened
+            .load_slave_synced_seqs()
+            .unwrap()
+            .get(&("dev-alice".to_string(), "src".to_string())),
+        Some(&mseq)
+    );
 }

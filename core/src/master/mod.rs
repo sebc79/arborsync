@@ -129,11 +129,15 @@ pub struct Master {
     active_hash_gen: HashMap<HashKey, u64>,
     status: StatusLedger,
     pending_notifies: HashMap<u64, Arc<Notify>>,
+    synced_seqs: HashMap<(String, String), u64>,
+    dirty_synced_seqs: HashSet<(String, String)>,
+    removed_synced_seqs: HashSet<(String, String)>,
 }
 
 impl Master {
     pub fn open(cfg: LoadedMaster, store: RedbStorage) -> Result<Self, MasterError> {
         let central_root = apply::prepare_root(cfg.central_root())?;
+        let synced_seqs = store.load_slave_synced_seqs().map_err(MasterError::index)?;
 
         let mut master = Self {
             cfg,
@@ -149,12 +153,16 @@ impl Master {
             active_hash_gen: HashMap::new(),
             status: StatusLedger::default(),
             pending_notifies: HashMap::new(),
+            synced_seqs,
+            dirty_synced_seqs: HashSet::new(),
+            removed_synced_seqs: HashSet::new(),
         };
-        master.prune_unknown_peers()?;
+        master.prune_unknown_peers();
+        master.flush_synced_seqs()?;
         // A clean directory hash still names files the disk has lost. Surveying
         // on open drops those rows so the next reconcile can copy them back.
         master.rescan()?;
-        master.maybe_gc_tombstones()?;
+        master.run_tombstone_gc()?;
         Ok(master)
     }
 
@@ -367,6 +375,9 @@ impl Master {
     pub fn disconnect(&mut self, peer: [u8; 32]) {
         self.drop_peer_uploads(&peer);
         self.roster.disconnect_peer(&peer);
+        if let Err(err) = self.flush_synced_seqs() {
+            log::warn!("flush slave_synced_seq on disconnect failed: {err}");
+        }
     }
 
     /// Detach a session by its unique connection `session_id`.
@@ -395,28 +406,55 @@ impl Master {
         self.store.master_seq().map_err(MasterError::index)
     }
 
-    pub(super) fn maybe_gc_tombstones(&self) -> Result<u64, MasterError> {
-        let cutoff = self
-            .store
-            .min_slave_synced_seq()
-            .map_err(MasterError::index)?
-            .unwrap_or(0);
+    pub(super) fn record_synced_seq(&mut self, peer: &str, checkout_id: &str, seq: u64) {
+        let key = (peer.to_owned(), checkout_id.to_owned());
+        if self.synced_seqs.get(&key).is_some_and(|&prev| seq <= prev) {
+            return;
+        }
+        self.synced_seqs.insert(key.clone(), seq);
+        self.removed_synced_seqs.remove(&key);
+        self.dirty_synced_seqs.insert(key);
+    }
+
+    pub(super) fn prune_synced_seqs(&mut self, keep: impl Fn(&str, &str) -> bool) {
+        let (dirty, removed) = (&mut self.dirty_synced_seqs, &mut self.removed_synced_seqs);
+        self.synced_seqs.retain(|k, _| {
+            keep(&k.0, &k.1) || {
+                dirty.remove(k);
+                removed.insert(k.clone());
+                false
+            }
+        });
+    }
+
+    pub fn flush_synced_seqs(&mut self) -> Result<(), MasterError> {
+        if self.dirty_synced_seqs.is_empty() && self.removed_synced_seqs.is_empty() {
+            return Ok(());
+        }
+        let updates: Vec<_> = self
+            .dirty_synced_seqs
+            .iter()
+            .filter_map(|k| self.synced_seqs.get(k).map(|&seq| (k.clone(), seq)))
+            .collect();
+        let removals: Vec<_> = self.removed_synced_seqs.iter().cloned().collect();
+        self.store
+            .flush_slave_synced_seqs(&updates, &removals)
+            .map_err(MasterError::index)?;
+        self.dirty_synced_seqs.clear();
+        self.removed_synced_seqs.clear();
+        Ok(())
+    }
+
+    pub fn run_tombstone_gc(&mut self) -> Result<usize, MasterError> {
+        let cutoff = self.synced_seqs.values().copied().min().unwrap_or(0);
         self.store
             .gc_tombstones(cutoff, TOMBSTONE_MAX_AGE_SECS, now_wall_secs())
             .map_err(MasterError::index)
     }
 
-    fn prune_unknown_peers(&self) -> Result<(), MasterError> {
-        let valid_peers: HashSet<String> = self
-            .cfg
-            .slaves()
-            .iter()
-            .map(|acl| acl.id().to_string())
-            .collect();
-        self.store
-            .prune_slave_synced_seqs(&valid_peers)
-            .map_err(MasterError::index)?;
-        Ok(())
+    fn prune_unknown_peers(&mut self) {
+        let valid: HashSet<String> = self.cfg.slaves().iter().map(|a| a.id().to_owned()).collect();
+        self.prune_synced_seqs(|peer, _| valid.contains(peer));
     }
 
     pub fn central_root(&self) -> &std::path::Path {
@@ -568,12 +606,7 @@ impl Master {
         plan.drop_peers = drop_peers;
         plan.drop_slave_ids.sort();
         plan.drop_slave_ids.dedup();
-        if let Err(err) = self
-            .prune_unknown_peers()
-            .and_then(|()| self.maybe_gc_tombstones().map(|_| ()))
-        {
-            log::warn!("tombstone GC after reload failed: {err}");
-        }
+        self.prune_unknown_peers();
         Ok(plan)
     }
 
