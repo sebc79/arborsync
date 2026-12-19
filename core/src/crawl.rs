@@ -4,13 +4,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::hashing::{HashKey, HashNeed};
-use crate::merkle::DirChild;
 use crate::meta::{self, FileMetadata, Inspected};
 use crate::path::{
-    CanonicalPath, EntryName, PathError, canonical_to_host, is_reserved_root_entry, join_central,
+    CanonicalPath, PathError, canonical_to_host, is_reserved_root_entry, join_central,
     strip_central,
 };
-use crate::protocol::ProtocolMessage;
 use crate::storage::{CheckoutId, MetaRow};
 
 pub(crate) enum Walked {
@@ -35,7 +33,6 @@ pub(crate) enum WalkError<E> {
 pub(crate) struct Crawl {
     next_walk_id: u64,
     rescans: VecDeque<RescanWalk>,
-    pages: VecDeque<DirListPage>,
 }
 
 pub(crate) struct RescanWalk {
@@ -97,26 +94,12 @@ impl RescanStated {
     }
 }
 
-pub(crate) type DiffEntry = (String, (Option<DirChild>, Option<DirChild>));
-
-pub(crate) struct DirListPage {
-    pub checkout_id: String,
-    pub path: CanonicalPath,
-    pub after: Option<EntryName>,
-    pub more: bool,
-    pub page_end: Option<String>,
-    pub remaining: VecDeque<DiffEntry>,
-}
-
 impl Crawl {
     pub(crate) fn pending(&self) -> bool {
-        !self.rescans.is_empty() || !self.pages.is_empty()
+        !self.rescans.is_empty()
     }
 
     pub(crate) fn runnable(&self) -> bool {
-        if self.has_pages() {
-            return true;
-        }
         let Some(walk) = self.rescans.front() else {
             return false;
         };
@@ -125,10 +108,6 @@ impl Crawl {
 
     pub(crate) fn has_rescan(&self) -> bool {
         !self.rescans.is_empty()
-    }
-
-    pub(crate) fn has_pages(&self) -> bool {
-        !self.pages.is_empty()
     }
 
     pub(crate) fn rescanning(&self, checkout_id: &str) -> bool {
@@ -148,7 +127,6 @@ impl Crawl {
 
     pub(crate) fn clear(&mut self) {
         self.rescans.clear();
-        self.pages.clear();
     }
 
     pub(crate) fn drop_rescan(&mut self, checkout_id: &str) {
@@ -163,13 +141,8 @@ impl Crawl {
         }
     }
 
-    pub(crate) fn push_page(&mut self, page: DirListPage) {
-        self.pages.push_back(page);
-    }
-
     pub(crate) fn drop_checkout(&mut self, checkout_id: &str) {
         self.rescans.retain(|walk| walk.checkout_id != checkout_id);
-        self.pages.retain(|page| page.checkout_id != checkout_id);
     }
 
     pub(crate) fn front_rescan(&self) -> Option<&RescanWalk> {
@@ -186,20 +159,6 @@ impl Crawl {
             .front()
             .is_some_and(|walk| walk.collect_done() && walk.awaiting_hash.is_empty());
         if done { self.rescans.pop_front() } else { None }
-    }
-
-    pub(crate) fn front_page_mut(&mut self) -> Option<&mut DirListPage> {
-        self.pages.front_mut()
-    }
-
-    pub(crate) fn pop_page_if_empty(&mut self) {
-        if self
-            .pages
-            .front()
-            .is_some_and(|page| page.remaining.is_empty())
-        {
-            self.pages.pop_front();
-        }
     }
 }
 
@@ -443,36 +402,4 @@ fn read_dir_names(
         names.push((name.to_string(), entry.path()));
     }
     Ok(names)
-}
-
-impl DirListPage {
-    pub(crate) fn from_merge(
-        checkout_id: String,
-        path: CanonicalPath,
-        after: Option<EntryName>,
-        more: bool,
-        page_end: Option<String>,
-        by_name: BTreeMap<String, (Option<DirChild>, Option<DirChild>)>,
-    ) -> Self {
-        Self {
-            checkout_id,
-            path,
-            after,
-            more,
-            page_end,
-            remaining: by_name.into_iter().collect(),
-        }
-    }
-
-    pub(crate) fn next_page_request(&self) -> Option<ProtocolMessage> {
-        if !self.more {
-            return None;
-        }
-        let last = self.page_end.as_ref()?;
-        Some(ProtocolMessage::DirListRequest {
-            checkout_id: self.checkout_id.clone(),
-            path: self.path.clone(),
-            after: EntryName::parse(last).ok(),
-        })
-    }
 }

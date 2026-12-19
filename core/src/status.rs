@@ -35,7 +35,7 @@ pub struct Flow {
     pub bytes_in: u64,
     pub bytes_out: u64,
     pub root: u64,
-    pub dir_list: u64,
+    pub changes: u64,
     pub local: u64,
     pub rescan: u64,
     pub flushed: u64,
@@ -48,7 +48,7 @@ impl Flow {
             + self.apply_ok
             + self.bulk_in
             + self.bulk_out
-            + self.dir_list
+            + self.changes
             + self.root
             + self.local
             + self.rescan
@@ -60,7 +60,6 @@ impl Flow {
 pub struct Queues {
     pub outbox: usize,
     pub pending: usize,
-    pub pending_pulls: usize,
     pub pending_renames: usize,
     pub parked: usize,
     pub sending: usize,
@@ -74,7 +73,6 @@ impl Default for Queues {
         Self {
             outbox: 0,
             pending: 0,
-            pending_pulls: 0,
             pending_renames: 0,
             parked: 0,
             sending: 0,
@@ -89,14 +87,12 @@ impl Queues {
     pub fn stalled(&self, flow: &Flow) -> bool {
         (self.outbox > 0 && flow.flushed == 0)
             || (self.pending > 0 && flow.bulk_in == 0 && flow.apply_ok == 0)
-            || (self.pending_pulls > 0 && flow.dir_list == 0 && flow.in_msgs == 0)
             || (self.pending_renames > 0 && flow.cas_accept == 0 && flow.cas_reject == 0)
     }
 
     fn add_assign(&mut self, other: &Self) {
         self.outbox += other.outbox;
         self.pending += other.pending;
-        self.pending_pulls += other.pending_pulls;
         self.pending_renames += other.pending_renames;
         self.writable = self.writable && other.writable;
         self.fanout_dropped += other.fanout_dropped;
@@ -422,7 +418,7 @@ fn flow_since(current: &Flow, mark: &Flow) -> Flow {
     }
     delta!(
         in_msgs, out_msgs, cas_accept, cas_reject, apply_ok, apply_fail, bulk_in, bulk_out,
-        bytes_in, bytes_out, root, dir_list, local, rescan, flushed, fanout_dropped,
+        bytes_in, bytes_out, root, changes, local, rescan, flushed, fanout_dropped,
     )
 }
 
@@ -449,8 +445,8 @@ fn note_kind(flow: &mut Flow, msg: &ProtocolMessage) {
             TransferOutcome::Failed(_) => {}
         },
         ProtocolMessage::RootReport { .. } | ProtocolMessage::RootAck { .. } => flow.root += 1,
-        ProtocolMessage::DirListRequest { .. } | ProtocolMessage::DirListResponse { .. } => {
-            flow.dir_list += 1
+        ProtocolMessage::GetChanges { .. } | ProtocolMessage::ChangesResponse { .. } => {
+            flow.changes += 1
         }
         _ => {}
     }
@@ -522,7 +518,7 @@ fn status_tail(flow: &Flow, queues: &Queues, master: bool, error: &Option<LastEr
     let mut s = String::new();
     let _ = write!(
         s,
-        "in={} out={} cas_ok={} cas_rej={} apply_ok={} apply_fail={} bulk_in={} bulk_out={} bytes_in={} bytes_out={} dir_list={} root={} local={} rescan={} flushed={} ",
+        "in={} out={} cas_ok={} cas_rej={} apply_ok={} apply_fail={} bulk_in={} bulk_out={} bytes_in={} bytes_out={} changes={} root={} local={} rescan={} flushed={} ",
         flow.in_msgs,
         flow.out_msgs,
         flow.cas_accept,
@@ -533,7 +529,7 @@ fn status_tail(flow: &Flow, queues: &Queues, master: bool, error: &Option<LastEr
         flow.bulk_out,
         flow.bytes_in,
         flow.bytes_out,
-        flow.dir_list,
+        flow.changes,
         flow.root,
         flow.local,
         flow.rescan,
@@ -548,9 +544,8 @@ fn status_tail(flow: &Flow, queues: &Queues, master: bool, error: &Option<LastEr
     } else {
         let _ = write!(
             s,
-            "pending={} pending_pulls={} pending_renames={} parked={} sending={} work={} ",
+            "pending={} pending_renames={} parked={} sending={} work={} ",
             queues.pending,
-            queues.pending_pulls,
             queues.pending_renames,
             queues.parked,
             queues.sending,

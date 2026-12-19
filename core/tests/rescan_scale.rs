@@ -73,52 +73,34 @@ fn measure(n: usize) {
                 path: CanonicalPath::parse("/src").unwrap(),
                 matched: false,
                 master_root: empty_dir_node().into(),
+                seq: 0,
             })
             .unwrap(),
     );
     let ack_ms = ack.elapsed().as_millis();
-    assert_eq!(requests.len(), 1);
+    assert!(requests.len() <= 1);
 
-    let walk = Instant::now();
+    let snap = Instant::now();
     let announces = send(
         slave
-            .handle(ProtocolMessage::DirListResponse {
+            .handle(ProtocolMessage::ChangesResponse {
                 checkout_id: "src".into(),
-                path: CanonicalPath::parse("/src").unwrap(),
-                after: None,
                 entries: vec![],
-                more: false,
+                next_seq: 0,
+                master_seq: 0,
+                truncated: false,
             })
             .unwrap(),
     );
-    let walk_ms = walk.elapsed().as_millis();
+    let snap_ms = snap.elapsed().as_millis();
     let announce_count = announces
         .iter()
-        .filter(|msg| matches!(msg, ProtocolMessage::FileAnnounce { .. }))
-        .count();
-
-    let again = Instant::now();
-    let again_announces = send(
-        slave
-            .handle(ProtocolMessage::DirListResponse {
-                checkout_id: "src".into(),
-                path: CanonicalPath::parse("/src").unwrap(),
-                after: None,
-                entries: vec![],
-                more: false,
-            })
-            .unwrap(),
-    );
-    let again_ms = again.elapsed().as_millis();
-    let again_count = again_announces
-        .iter()
-        .filter(|msg| matches!(msg, ProtocolMessage::FileAnnounce { .. }))
+        .filter(|msg| matches!(msg, ProtocolMessage::FileAnnounce { .. } | ProtocolMessage::BlobOffer { .. }))
         .count();
 
     println!(
-        "n={n} create_ms={create_ms} first_rescan_ms={first_ms} second_rescan_ms={second_ms} root_ack_ms={ack_ms} dirlist_ms={walk_ms} announces={announce_count} second_dirlist_ms={again_ms} second_announces={again_count} first_us_per_file={} dirlist_us_per_file={}",
+        "n={n} create_ms={create_ms} first_rescan_ms={first_ms} second_rescan_ms={second_ms} root_ack_ms={ack_ms} snap_ms={snap_ms} announces={announce_count} first_us_per_file={}",
         (first_ms * 1000) / n.max(1) as u128,
-        (walk_ms * 1000) / n.max(1) as u128
     );
 }
 

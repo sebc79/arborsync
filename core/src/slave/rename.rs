@@ -105,7 +105,13 @@ impl Slave {
                     &from,
                     SidecarPolicy::IfChangedFrom(last_synced_from_content),
                 )?;
-                return self.apply_new(&checkout_id, to, to_new, SidecarPolicy::AlwaysIfDiffers);
+                return self.apply_new(
+                    &checkout_id,
+                    to,
+                    to_new,
+                    SidecarPolicy::AlwaysIfDiffers,
+                    None,
+                );
             }
         }
 
@@ -147,7 +153,13 @@ impl Slave {
                     self.write_last_synced(&checkout_id, &from, None, None, None)?;
                     self.invalidate_hash_prefix(&checkout_id, &from);
                 }
-                self.apply_new(&checkout_id, to, to_new, SidecarPolicy::AlwaysIfDiffers)
+                self.apply_new(
+                    &checkout_id,
+                    to,
+                    to_new,
+                    SidecarPolicy::AlwaysIfDiffers,
+                    None,
+                )
             }
             action @ (RenameAction::SidecarThenApply | RenameAction::Apply) => {
                 if can_move_local {
@@ -168,7 +180,13 @@ impl Slave {
                     SidecarPolicy::IfChangedFrom(last_synced_from_content)
                 };
                 self.remove_path_with_policy(&checkout_id, &from, from_policy)?;
-                self.apply_new(&checkout_id, to, to_new, SidecarPolicy::AlwaysIfDiffers)
+                self.apply_new(
+                    &checkout_id,
+                    to,
+                    to_new,
+                    SidecarPolicy::AlwaysIfDiffers,
+                    None,
+                )
             }
         }
     }

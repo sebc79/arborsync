@@ -6,9 +6,8 @@ use arborsync_core::path::{RESERVED_CONFLICTS, RESERVED_TMP, conflict_sidecar_pa
 use arborsync_core::protocol::{ChangeEntry, ChangeKind, ProtocolMessage};
 use arborsync_core::test_support::{
     ALICE, BACKUP, MTIME, MemoryContent, SyncSandbox, TestMaster, TestPair, TestSlave, alice_slave,
-    announce, backup_slave, cas_accept, cas_reject, dir_list_resp, file_meta,
-    master_send as master_msg, msg_transfer_id, p, root_ack, slave_send as slave_msgs, subscribe,
-    two_slave_master,
+    announce, backup_slave, cas_accept, cas_reject, file_meta, master_send as master_msg,
+    msg_transfer_id, p, root_ack, slave_send as slave_msgs, subscribe, two_slave_master,
 };
 use arborsync_core::watch::{WatchEvent, WatchKind, to_local_events};
 
@@ -337,16 +336,27 @@ fn slave_rescan_then_reconcile_announces_a_file_the_watcher_never_saw() {
     assert_eq!(slave.meta("src", &p("/src/leftover.txt")).unwrap().unwrap().content_hash(), hash_bytes(b"mine"));
     assert_eq!(slave.last_synced("src", &p("/src/leftover.txt")).unwrap(), None);
 
+    // Clear session in-flight state (as on reconnect) and verify a RootAck mismatch at seq=0
+    // triggers a Feed Snapshot from seq=0 whose sweep re-announces the unsynced local file.
+    slave.reset_session_state();
     assert!(matches!(
-        &slave.send(root_ack("src", "/src", false, empty_dir_node().into()))[..],
-        [ProtocolMessage::DirListRequest { checkout_id, path, .. }] if checkout_id == "src" && path == &p("/src")
+        &slave.send(root_ack("src", "/src", false, empty_dir_node().into(), 0))[..],
+        [ProtocolMessage::GetChanges { checkout_id, since_seq: 0, .. }] if checkout_id == "src"
     ));
-    let dir_reply = slave.send(dir_list_resp("src", "/src", None, vec![], false));
-    assert!(matches!(
-        &slave.settle_offers(dir_reply)[..],
-        [ProtocolMessage::FileAnnounce { checkout_id, path, new, basis: None, .. }]
-            if checkout_id == "src" && path == &p("/src/leftover.txt") && new.content_hash() == hash_bytes(b"mine")
-    ));
+    let snap_reply = slave.send_and_drain(ProtocolMessage::ChangesResponse {
+        checkout_id: "src".into(),
+        entries: vec![],
+        next_seq: 0,
+        master_seq: 0,
+        truncated: false,
+    });
+    assert!(
+        slave.settle_offers(snap_reply).iter().any(|m| matches!(
+            m,
+            ProtocolMessage::FileAnnounce { checkout_id, path, new, basis: None, .. }
+                if checkout_id == "src" && path == &p("/src/leftover.txt") && new.content_hash() == hash_bytes(b"mine")
+        ))
+    );
 }
 
 #[test]

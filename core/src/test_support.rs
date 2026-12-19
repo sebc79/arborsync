@@ -922,44 +922,28 @@ pub fn transfer_failed(
     ProtocolMessage::transfer_failed(id, ck, p(path), failure)
 }
 
-pub fn root_report(ck: &str, path: &str, root: SubtreeRoot) -> ProtocolMessage {
+pub fn root_report(ck: &str, path: &str, root: SubtreeRoot, seq: u64) -> ProtocolMessage {
     ProtocolMessage::RootReport {
         checkout_id: ck.into(),
         path: p(path),
         root,
+        seq,
     }
 }
 
-pub fn root_ack(ck: &str, path: &str, matched: bool, master_root: SubtreeRoot) -> ProtocolMessage {
+pub fn root_ack(
+    ck: &str,
+    path: &str,
+    matched: bool,
+    master_root: SubtreeRoot,
+    seq: u64,
+) -> ProtocolMessage {
     ProtocolMessage::RootAck {
         checkout_id: ck.into(),
         path: p(path),
         matched,
         master_root,
-    }
-}
-
-pub fn dir_list_req(ck: &str, path: &str, after: Option<&str>) -> ProtocolMessage {
-    ProtocolMessage::DirListRequest {
-        checkout_id: ck.into(),
-        path: p(path),
-        after: after.map(name),
-    }
-}
-
-pub fn dir_list_resp(
-    ck: &str,
-    path: &str,
-    after: Option<&str>,
-    entries: Vec<DirChild>,
-    more: bool,
-) -> ProtocolMessage {
-    ProtocolMessage::DirListResponse {
-        checkout_id: ck.into(),
-        path: p(path),
-        after: after.map(name),
-        entries,
-        more,
+        seq,
     }
 }
 

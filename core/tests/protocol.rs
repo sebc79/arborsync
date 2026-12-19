@@ -1,18 +1,18 @@
 use arborsync_core::cdc::FastCdc;
-use arborsync_core::hash::{ContentHash, DirNode, FileNode};
+use arborsync_core::hash::{ContentHash, FileNode, SubtreeRoot};
 use arborsync_core::meta::FileMetadata;
 use arborsync_core::path::{CanonicalPath, EntryName};
 use arborsync_core::protocol::{
-    BulkHeader, DirEntry, Envelope, FrameError, MAX_CONTROL_FRAME, PROTOCOL_PREAMBLE,
-    PROTOCOL_VERSION, ProtocolMessage, TransferFailure, TransferId, TransferOutcome,
-    TransferResult, decode_bulk, decode_bulk_header, decode_control, encode_bulk,
-    encode_bulk_chunks, encode_bulk_owned, encode_control, page_dir_list,
+    BulkHeader, Envelope, FrameError, MAX_CONTROL_FRAME, PROTOCOL_PREAMBLE, PROTOCOL_VERSION,
+    ProtocolMessage, TransferFailure, TransferId, TransferOutcome, TransferResult, decode_bulk,
+    decode_bulk_header, decode_control, encode_bulk, encode_bulk_chunks, encode_bulk_owned,
+    encode_control,
 };
-use arborsync_core::test_support::{name, p};
+use arborsync_core::test_support::p;
 
 #[test]
-fn preamble_is_ascii_arborsync_v5() {
-    assert_eq!(PROTOCOL_PREAMBLE, b"arborsync-v5");
+fn preamble_is_ascii_arborsync_v6() {
+    assert_eq!(PROTOCOL_PREAMBLE, b"arborsync-v6");
 }
 
 #[test]
@@ -94,130 +94,28 @@ fn transfer_result_variants_round_trip_through_the_frame() {
     }
 }
 
-fn wide_dir_entries(n: usize) -> Vec<DirEntry> {
-    (0..n)
-        .map(|i| DirEntry::File {
-            name: name(&format!("f{i:05}")),
-            node: FileNode::from_bytes([1; 32]),
-        })
-        .collect()
-}
-
-fn wide_dir_list(n: usize) -> ProtocolMessage {
-    ProtocolMessage::DirListResponse {
-        checkout_id: "src".into(),
-        path: p("/src"),
-        after: None,
-        entries: wide_dir_entries(n),
-        more: false,
-    }
-}
-
 #[test]
-fn dir_list_response_for_long_names_fits_a_control_frame() {
-    let pad = "x".repeat(236);
-    let all: Vec<DirEntry> = (0..4000)
-        .map(|i| DirEntry::File {
-            name: name(&format!("f{i:04}{pad}")),
-            node: FileNode::from_bytes([1; 32]),
-        })
-        .collect();
-    assert_eq!(
-        encode_control(&ProtocolMessage::DirListResponse {
+fn root_report_and_root_ack_round_trip_with_seq() {
+    for msg in [
+        ProtocolMessage::RootReport {
             checkout_id: "src".into(),
             path: p("/src"),
-            after: None,
-            entries: all.clone(),
-            more: false,
-        })
-        .unwrap_err(),
-        FrameError::TooLarge
-    );
-    let page = page_dir_list("src".into(), p("/src"), None, all);
-    encode_control(&page).expect("first long-name page must fit");
-    match page {
-        ProtocolMessage::DirListResponse { more, entries, .. } => {
-            assert!(more, "4000 long names must need another page");
-            assert!(!entries.is_empty());
-        }
-        other => panic!("expected DirListResponse, got {other:?}"),
-    }
-}
-
-#[test]
-fn dir_list_response_for_a_wide_directory_fits_a_control_frame() {
-    assert_eq!(
-        encode_control(&wide_dir_list(50_000)).unwrap_err(),
-        FrameError::TooLarge
-    );
-
-    let mut after = None;
-    let mut seen = Vec::new();
-    let all = wide_dir_entries(50_000);
-    loop {
-        let page = page_dir_list("src".into(), p("/src"), after.clone(), all.clone());
-        let ProtocolMessage::DirListResponse {
-            entries,
-            more,
-            after: echoed,
-            ..
-        } = page
-        else {
-            panic!("expected DirListResponse, got {page:?}");
-        };
-        assert_eq!(echoed, after);
-        encode_control(&ProtocolMessage::DirListResponse {
+            root: SubtreeRoot::ZERO,
+            seq: 42,
+        },
+        ProtocolMessage::RootAck {
             checkout_id: "src".into(),
             path: p("/src"),
-            after: echoed.clone(),
-            entries: entries.clone(),
-            more,
-        })
-        .expect("each DirList page must fit a control frame");
-        assert!(!entries.is_empty());
-        seen.extend(
-            entries
-                .iter()
-                .map(|entry| entry.name().as_str().to_string()),
-        );
-        if !more {
-            break;
-        }
-        after = Some(entries.last().unwrap().name().clone());
+            matched: true,
+            master_root: SubtreeRoot::ZERO,
+            seq: 42,
+        },
+    ] {
+        let frame = encode_control(&msg).unwrap();
+        let (decoded, consumed) = decode_control(&frame).unwrap();
+        assert_eq!(consumed, frame.len());
+        assert_eq!(decoded, msg);
     }
-    let expected: Vec<String> = all
-        .iter()
-        .map(|entry| entry.name().as_str().to_string())
-        .collect();
-    assert_eq!(seen, expected);
-}
-
-#[test]
-fn dir_list_response_round_trips_each_child_brand() {
-    let msg = ProtocolMessage::DirListResponse {
-        checkout_id: "src".into(),
-        path: p("/src"),
-        after: None,
-        entries: vec![
-            DirEntry::File {
-                name: name("foo.rs"),
-                node: FileNode::from_bytes([1; 32]),
-            },
-            DirEntry::Directory {
-                name: name("nested"),
-                mode: 0o040755,
-                node: DirNode::from_bytes([2; 32]),
-            },
-            DirEntry::Symlink {
-                name: name("link"),
-                node: FileNode::from_bytes([3; 32]),
-            },
-        ],
-        more: false,
-    };
-    let frame = encode_control(&msg).unwrap();
-    let (decoded, _) = decode_control(&frame).unwrap();
-    assert_eq!(decoded, msg);
 }
 
 #[test]
@@ -243,7 +141,7 @@ fn wire_paths_and_names_are_parsed_not_trusted() {
 }
 
 #[test]
-fn envelope_version_constant_is_four() {
+fn envelope_version_constant_is_six() {
     let env = Envelope {
         version: PROTOCOL_VERSION,
         msg: ProtocolMessage::Error {
@@ -251,7 +149,7 @@ fn envelope_version_constant_is_four() {
             message: "y".into(),
         },
     };
-    assert_eq!(env.version, 5);
+    assert_eq!(env.version, 6);
 }
 
 #[test]

@@ -34,7 +34,7 @@ use arborsync_core::rules::roots_match_for_checkout;
 use arborsync_core::slave::{Reply as SlaveReply, RescanStat, Slave};
 use arborsync_core::storage::{CheckoutId, RedbStorage};
 use arborsync_core::test_support::{
-    ALICE, SyncSandbox, announce, delete_msg, dir_list_req, file_meta, p, rename_msg, root_report,
+    ALICE, SyncSandbox, announce, delete_msg, file_meta, p, rename_msg, root_report,
     slave_acl,
 };
 use arborsync_core::watch::LocalEvent;
@@ -207,7 +207,6 @@ impl ChaosCluster {
         match msg {
             ProtocolMessage::FileAnnounce { path, .. }
             | ProtocolMessage::Delete { path, .. }
-            | ProtocolMessage::DirListResponse { path, .. }
             | ProtocolMessage::RootAck { path, .. } => self.assert_acl_path(peer, path, "ctrl"),
             ProtocolMessage::TransferResult(res) => {
                 if !matches!(
@@ -337,7 +336,7 @@ impl ChaosCluster {
                     progressed = true;
                 }
             }
-            if slave.should_step_crawl(false) {
+            if slave.should_step_crawl() {
                 outbound.extend(slave.crawl_step().unwrap());
                 progressed = true;
             }
@@ -442,7 +441,7 @@ impl ChaosCluster {
                             outcome: TransferOutcome::Rejected(_),
                             ..
                         })
-                        | ProtocolMessage::DirListResponse { .. }
+                        | ProtocolMessage::ChangesResponse { .. }
                         | ProtocolMessage::RootAck { .. }
                 );
                 let unsynced = if mutates { self.snapshot_unsynced_local(peer) } else { Vec::new() };
@@ -926,8 +925,7 @@ fn acl_confinement_blocks_every_unauthorized_operation() {
         announce("src", "/secret/key.txt", file_meta(bogus), None),
         delete_msg("src", "/secret/key.txt", file_node(&secret_meta)),
         rename_msg("src", "/secret/key.txt", "/src/stolen.txt", file_node(&secret_meta), secret_meta),
-        dir_list_req("src", "/secret", None),
-        root_report("src", "/secret", empty_dir_node().into()),
+        root_report("src", "/secret", empty_dir_node().into(), 0),
     ];
     let is_outside_central = |reply: &MasterReply| {
         matches!(

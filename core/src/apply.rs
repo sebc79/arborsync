@@ -473,13 +473,6 @@ impl ObservedEntry {
         }
     }
 
-    pub fn as_meta(&self) -> Option<&FileMetadata> {
-        match self {
-            Self::Present(meta) | Self::NonEmptyDir(meta) => Some(meta.as_meta()),
-            Self::Absent | Self::NonDirAncestor | Self::Unreadable => None,
-        }
-    }
-
     pub fn into_meta(self) -> Option<FileMetadata> {
         match self {
             Self::Present(meta) | Self::NonEmptyDir(meta) => Some(meta.into_inner()),

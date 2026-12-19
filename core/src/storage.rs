@@ -907,13 +907,12 @@ impl RedbReadTxn {
         &self,
         ck: &CheckoutId,
         dir: &CanonicalPath,
-        after: Option<&EntryName>,
         mut visit: impl FnMut(DirChild) -> Result<ControlFlow<()>, RedbStoreError>,
     ) -> Result<(), RedbStoreError> {
         let children = self.children_table()?;
         #[cfg(test)]
         DIRECT_CHILD_RANGE_STEPS.with(|steps| steps.set(steps.get() + 1));
-        let (start, end) = children_range(ck, dir, after);
+        let (start, end) = children_range(ck, dir);
         for item in children.range(start.as_slice()..end.as_slice())? {
             let (key, val) = item?;
             let Some(name_str) = child_name_from_key(ck, dir, key.value()) else {
@@ -923,7 +922,7 @@ impl RedbReadTxn {
                 continue;
             };
             let (kind, mode, node) = decode_child_value(val.value())?;
-            if visit(DirChild::from_wire(kind, name, mode, node))?.is_break() {
+            if visit(DirChild::from_stored(kind, name, mode, node))?.is_break() {
                 return Ok(());
             }
         }
@@ -1220,7 +1219,7 @@ impl<'txn> RedbWriteBatch<'txn> {
         dir: &CanonicalPath,
     ) -> Result<DirNode, RedbStoreError> {
         let children = self.children_table()?;
-        let (start, end) = children_range(ck, dir, None);
+        let (start, end) = children_range(ck, dir);
         let mut hasher = blake3::Hasher::new();
         for item in children.range(start.as_slice()..end.as_slice())? {
             let (key, val) = item?;
@@ -1714,28 +1713,15 @@ fn child_key_for_path(ck: &CheckoutId, path: &CanonicalPath) -> Option<Vec<u8>> 
     Some(child_key(ck, &parent, path.name()))
 }
 
-fn children_range(
-    ck: &CheckoutId,
-    dir: &CanonicalPath,
-    after: Option<&EntryName>,
-) -> (Vec<u8>, Vec<u8>) {
+fn children_range(ck: &CheckoutId, dir: &CanonicalPath) -> (Vec<u8>, Vec<u8>) {
     let p = dir.as_str();
-    let mut start = Vec::with_capacity(
-        ck.0.len() + 1 + p.len() + 1 + after.map_or(0, |a| a.as_str().len() + 1),
-    );
+    let mut start = Vec::with_capacity(ck.0.len() + 1 + p.len() + 1);
     start.extend_from_slice(ck.0.as_bytes());
     start.push(0);
     start.extend_from_slice(p.as_bytes());
     start.push(0);
-    if let Some(after) = after {
-        start.extend_from_slice(after.as_str().as_bytes());
-        start.push(0);
-    }
-    let mut end = Vec::with_capacity(ck.0.len() + 1 + p.len() + 1);
-    end.extend_from_slice(ck.0.as_bytes());
-    end.push(0);
-    end.extend_from_slice(p.as_bytes());
-    end.push(1);
+    let mut end = start.clone();
+    *end.last_mut().expect("non-empty") = 1;
     (start, end)
 }
 
@@ -1806,7 +1792,7 @@ fn table_dir_has_children<R>(
 where
     R: ReadableTable<&'static [u8], &'static [u8]>,
 {
-    let (start, end) = children_range(ck, dir, None);
+    let (start, end) = children_range(ck, dir);
     let mut range = table.range(start.as_slice()..end.as_slice())?;
     Ok(range.next().transpose()?.is_some())
 }
@@ -1825,7 +1811,7 @@ fn delete_children_prefix(
     if let Some(ckey) = child_key_for_path(ck, prefix) {
         table.remove(ckey.as_slice())?;
     }
-    let (direct_start, direct_end) = children_range(ck, prefix, None);
+    let (direct_start, direct_end) = children_range(ck, prefix);
     table.retain_in(direct_start.as_slice()..direct_end.as_slice(), |_, _| false)?;
     let (desc_start, desc_end) = descendant_range(ck, prefix);
     table.retain_in(desc_start.as_slice()..desc_end.as_slice(), |_, _| false)?;
@@ -1940,10 +1926,9 @@ mod prefix_keys {
         txn: &RedbReadTxn,
         ck: &CheckoutId,
         dir: &CanonicalPath,
-        after: Option<&EntryName>,
     ) -> Vec<String> {
         let mut names = Vec::new();
-        txn.visit_dir_children(ck, dir, after, |child| {
+        txn.visit_dir_children(ck, dir, |child| {
             names.push(child.name().as_str().to_string());
             Ok(ControlFlow::Continue(()))
         })
@@ -1969,7 +1954,7 @@ mod prefix_keys {
 
         let txn = store.begin_read().unwrap();
         assert_eq!(
-            collect_dir_child_names(&txn, &ck, &p("/src"), None),
+            collect_dir_child_names(&txn, &ck, &p("/src")),
             ["a", "b.txt"]
         );
     }
@@ -1994,7 +1979,7 @@ mod prefix_keys {
 
         let txn = store.begin_read().unwrap();
         let _ = take_direct_child_range_steps();
-        let kids = collect_dir_child_names(&txn, &ck, &p("/wide"), None);
+        let kids = collect_dir_child_names(&txn, &ck, &p("/wide"));
         let steps = take_direct_child_range_steps();
         assert_eq!(kids.len(), 8);
         assert!(
@@ -2033,95 +2018,8 @@ mod prefix_keys {
 
         let txn = store.begin_read().unwrap();
         assert_eq!(
-            collect_dir_child_names(&txn, &ck, &p("/course"), None),
+            collect_dir_child_names(&txn, &ck, &p("/course")),
             ["ice", "ice-car", "pages", "pages-v2", "readme", "readme.md"]
-        );
-    }
-
-    #[test]
-    fn visit_dir_children_after_cursor_paginates_without_scanning_prior_rows() {
-        let (_dir, store) = open_tmp();
-        let ck = CheckoutId::master();
-        store
-            .write_batch(|batch| {
-                for path in [
-                    "/course",
-                    "/course/ice",
-                    "/course/ice/deep.txt",
-                    "/course/ice-car",
-                    "/course/pages",
-                    "/course/pages/index.md",
-                    "/course/pages/nested/more.md",
-                    "/course/pages-v2",
-                    "/course/pages-v2/brief.md",
-                    "/course/pages_extra.md",
-                    "/course/readme",
-                    "/course/readme.md",
-                ] {
-                    let m = if path.ends_with(".md") || path.ends_with(".txt") {
-                        meta(1)
-                    } else {
-                        FileMetadata::directory(0, 0o040755)
-                    };
-                    batch.put_meta(&ck, &p(path), &m)?;
-                }
-                Ok(())
-            })
-            .unwrap();
-
-        let txn = store.begin_read().unwrap();
-        let after_pages = EntryName::parse("pages").unwrap();
-        assert_eq!(
-            collect_dir_child_names(&txn, &ck, &p("/course"), Some(&after_pages)),
-            ["pages-v2", "pages_extra.md", "readme", "readme.md"]
-        );
-
-        let after_readme = EntryName::parse("readme").unwrap();
-        assert_eq!(
-            collect_dir_child_names(&txn, &ck, &p("/course"), Some(&after_readme)),
-            ["readme.md"]
-        );
-
-        let after_end = EntryName::parse("zzz").unwrap();
-        assert!(collect_dir_child_names(&txn, &ck, &p("/course"), Some(&after_end)).is_empty());
-
-        // Also test cursor pagination at root `/`.
-        let root_after = EntryName::parse("course").unwrap();
-        assert!(collect_dir_child_names(&txn, &ck, &p("/"), Some(&root_after)).is_empty());
-        let root_before = EntryName::parse("aaa").unwrap();
-        assert_eq!(
-            collect_dir_child_names(&txn, &ck, &p("/"), Some(&root_before)),
-            ["course"]
-        );
-
-        // Verify starting after a late cursor does not scan prior siblings or their subtrees.
-        drop(txn);
-        store
-            .write_batch(|batch| {
-                batch.put_meta(&ck, &p("/big"), &FileMetadata::directory(0, 0o040755))?;
-                for i in 0..50 {
-                    batch.put_meta(
-                        &ck,
-                        &p(&format!("/big/d{i:03}")),
-                        &FileMetadata::directory(0, 0o040755),
-                    )?;
-                    for j in 0..20 {
-                        batch.put_meta(&ck, &p(&format!("/big/d{i:03}/f{j:02}")), &meta(1))?;
-                    }
-                }
-                Ok(())
-            })
-            .unwrap();
-
-        let txn = store.begin_read().unwrap();
-        let _ = take_direct_child_range_steps();
-        let after_48 = EntryName::parse("d048").unwrap();
-        let last = collect_dir_child_names(&txn, &ck, &p("/big"), Some(&after_48));
-        let steps = take_direct_child_range_steps();
-        assert_eq!(last, ["d049"]);
-        assert!(
-            steps <= 4,
-            "cursor pagination after d048 touched {steps} range steps; expected direct seek"
         );
     }
 

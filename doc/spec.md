@@ -1,4 +1,4 @@
-# ArborSync Protocol & Data Specification (v5)
+# ArborSync Protocol & Data Specification (v6)
 
 This document is the normative specification for ArborSync's architecture, data model, wire protocol, merge semantics, content-addressed transfer layer, apply safety, and preview mode.
 
@@ -27,7 +27,7 @@ Master and slave communicate over **QUIC** (default) or **TCP with yamux stream 
 ### 1.3 Prefix ACLs & Control Socket
 - Each slave entry in `master.toml` lists one or more `public_keys` and `allowed_prefixes` (canonical paths).
 - On `Subscribe`, master verifies every requested checkout `central` is covered by at least one `allowed_prefixes` entry for the authenticated peer key. If any checkout is denied, master replies `SubscribeReject { reason, denied_centrals }`; the slave filters out denied checkouts and re-subscribes.
-- Every subsequent mutating or read request (`FileAnnounce`, `Delete`, `Rename`, `RootReport`, `DirListRequest`, `GetChanges`) is verified against the subscribed checkout's `central` prefix.
+- Every subsequent mutating or read request (`FileAnnounce`, `Delete`, `Rename`, `RootReport`, `GetChanges`) is verified against the subscribed checkout's `central` prefix.
 - Both master and slave optionally expose a local Unix domain **control socket** (`control_socket`, `control_socket_mode`) for out-of-band `arborsync status` and `arborsync path` queries.
 
 ---
@@ -136,15 +136,19 @@ Master never pushes unbounded per-file queues to slaves. Instead:
    where each `ChangeEntry` is `{ path, seq, kind: Present(FileMetadata) | Deleted }`.
 4. Within each page, the slave applies directories shallowest-first, files/symlinks next, and deletes deepest-first, then advances and persists `SYNCED_SEQ[checkout_id] = next_seq`. If `known_master_seq > synced_seq`, the slave immediately requests the next page.
 
-### 4.3 Tombstone GC Horizon & Merkle Walk Fallback
-Master retains `OLDEST_RETAINED_SEQ` as its tombstone garbage-collection horizon. When tombstones older than the horizon are pruned:
+### 4.3 Tombstone GC Horizon, Seq-Tagged `RootReport`/`RootAck`, & Feed Snapshots
+The pull-based change feed (`GetChanges` / `ChangesResponse`) is the **sole** reconciliation mechanism. Because `CHANGE_LOG` is strictly 1:1 compacted per path, reading from `since_seq = 0` yields a complete, bounded, paginated snapshot of every live entry under `checkout.central`.
 
-- If a slave requests `GetChanges` with `since_seq < oldest_retained_seq` (and `since_seq > 0`), master replies `ChangesResponse { truncated: true, master_seq, .. }`.
-- Upon receiving `truncated: true`, the slave falls back to a **Merkle walk**:
-  - Sends `RootReport { checkout_id, path: central, root }`.
-  - Master replies `RootAck { checkout_id, path, matched, master_root }`.
-  - On mismatch, the slave walks differing subtrees via paginated `DirListRequest { checkout_id, path, after }` / `DirListResponse { checkout_id, path, after, entries, more }` (`MAX_DIR_LIST_PAYLOAD = 256 KiB`), reconciling present entries and deleting previously-synced entries absent from master (`DropLocal`).
-  - Once the walk completes, the slave advances `synced_seq` to the `master_seq` observed at truncation.
+A slave initiates a **Feed Snapshot from `seq = 0`** in four cases:
+1. **Initial sync** (`synced_seq == 0`).
+2. **Lagging past tombstone GC**: Master retains `OLDEST_RETAINED_SEQ` as its tombstone garbage-collection horizon. If a slave requests `GetChanges` with `0 < since_seq < oldest_retained_seq`, master replies `ChangesResponse { truncated: true, master_seq, .. }`, and the slave restarts a feed snapshot from `since_seq = 0`.
+3. **Genuine local drift**: Slaves periodically send `RootReport { checkout_id, path, root, seq: synced_seq }`. Master checks `matched = (seq == master_seq && roots_match(root, master_root))` and replies `RootAck { checkout_id, path, matched, master_root, seq: master_seq }`.
+   - If `ack.seq > checkout.synced_seq`, master simply has newer changes; the slave pulls incrementally from `checkout.synced_seq` (no snapshot).
+   - If `matched && ack.seq == checkout.synced_seq`, the checkout is converged and master records `SLAVE_SYNCED_SEQ[(peer, checkout_id)] = master_seq` and runs tombstone GC.
+   - If `!matched && ack.seq == checkout.synced_seq` while the checkout is idle, the slave initiates a feed snapshot from `since_seq = 0`.
+4. **`--safe` preview/verification**: Builds the `SyncPlan` from incremental feed pages or a `safe_only` feed snapshot from `since_seq = 0` (including on `truncated: true`) without mutating disk or sending commits.
+
+During a live feed snapshot, the slave tracks all `Present` paths in `seen`, preserves local edits/deletes when master is still at `last_synced`, and on completion sweeps local indexed paths absent from `seen` (dropping unchanged synced entries `DropLocal` child-before-parent, marking new/modified entries dirty to push), advances `synced_seq = master_seq`, and confirms convergence via `RootReport`.
 
 ### 4.4 Per-Entry `base_seq`, `synced_seq`, and `authoritative`
 - Each `LAST_SYNCED` row records `(node: FileNode, content_hash, meta, base_seq: Option<u64>)`.
@@ -165,7 +169,7 @@ When both `local` and `remote` are present and have the same `EntryKind`:
 - **Mtime**: For regular files/symlinks, if only one side changed `mtime_ns`, take the changed `mtime_ns`; if both changed `mtime_ns` concurrently, take `max(local.mtime_ns, remote.mtime_ns)`. For directories, `mtime_ns` is ignored.
 
 ### 5.2 Delete Semantics (`DropLocal` & Unindexed Preservation)
-- **`DropLocal`**: When master deleted a path (`ChangeKind::Deleted` or absent in Merkle walk) and `local` matches `base` (`last_synced` node or `last_synced_content`), the slave removes the local entry cleanly without creating a sidecar.
+- **`DropLocal`**: When master deleted a path (`ChangeKind::Deleted` or absent in a feed snapshot) and `local` matches `base` (`last_synced` node or `last_synced_content`), the slave removes the local entry cleanly without creating a sidecar.
 - **Concurrent edit vs. delete**: When master deleted a path that was previously synced (`last_synced.is_some()`), and `local` was modified to different content, the slave preserves the local content as a conflict sidecar and removes the live path (master wins).
 - **Never delete unindexed entries**: If `last_synced` is `None` (a newly created local file/directory, or a path recreated locally right after a local rename/delete), a remote tombstone `ChangeKind::Deleted` **never** deletes the unindexed local entry; the local entry remains on disk to be pushed to master.
 
@@ -179,11 +183,11 @@ When both `local` and `remote` are present and have the same `EntryKind`:
 
 ---
 
-## 6. Content-Addressed FastCDC Transfers (Protocol v5)
+## 6. Content-Addressed FastCDC Transfers (Protocol v6)
 
 ### 6.1 Wire Framing & Limits
-- `PROTOCOL_VERSION = 5`, `PROTOCOL_PREAMBLE = b"arborsync-v5"`.
-- Control stream: `u32be length || bincode(Envelope { version: 5, msg: ProtocolMessage })`. Maximum frame size: `MAX_CONTROL_FRAME = 1 MiB`. Oversized frames or trailing bytes terminate the connection.
+- `PROTOCOL_VERSION = 6`, `PROTOCOL_PREAMBLE = b"arborsync-v6"`.
+- Control stream: `u32be length || bincode(Envelope { version: 6, msg: ProtocolMessage })`. Maximum frame size: `MAX_CONTROL_FRAME = 1 MiB`. Oversized frames or trailing bytes terminate the connection.
 - Bulk stream: `u32be header_len || bincode(BulkHeader { content_hash, chunk_count, size }) || chunk_records...`.
   - Each chunk record is `ChunkHash[32] || u32be chunk_len || chunk_bytes[chunk_len]` (`CHUNK_RECORD_HEADER_LEN = 36`).
   - Maximum single chunk size: `MAX_BULK_CHUNK = 16 MiB`.

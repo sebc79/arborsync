@@ -376,22 +376,15 @@ pub async fn read_bulk(recv: &mut RecvStream) -> Result<(BulkHeader, Vec<u8>), T
 
 fn control_summary(msg: &ProtocolMessage) -> String {
     match msg {
-        ProtocolMessage::DirListResponse {
-            path,
+        ProtocolMessage::ChangesResponse {
+            checkout_id,
             entries,
-            more,
-            after,
-            ..
+            next_seq,
+            master_seq,
+            truncated,
         } => format!(
-            "DirListResponse path={} entries={} more={more} after={}",
-            path.as_str(),
-            entries.len(),
-            after.as_ref().map(|name| name.as_str()).unwrap_or("-")
-        ),
-        ProtocolMessage::DirListRequest { path, after, .. } => format!(
-            "DirListRequest path={} after={}",
-            path.as_str(),
-            after.as_ref().map(|name| name.as_str()).unwrap_or("-")
+            "ChangesResponse checkout={checkout_id} entries={} next_seq={next_seq} master_seq={master_seq} truncated={truncated}",
+            entries.len()
         ),
         ProtocolMessage::FileAnnounce { path, .. } => {
             format!("FileAnnounce path={}", path.as_str())

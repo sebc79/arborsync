@@ -17,14 +17,14 @@ use arborsync_core::protocol::{
     TransferResult,
 };
 use arborsync_core::test_support::{
-    ALICE, BACKUP, MTIME, MemoryContent, SyncSandbox, announce, delete_msg, dir_file, dir_list_req,
-    dir_meta, dir_meta_at, fake_file, file_meta, file_meta_at, mem_store, p, rename_msg,
+    ALICE, BACKUP, MTIME, MemoryContent, SyncSandbox, announce, delete_msg, dir_file, dir_meta,
+    dir_meta_at, fake_file, file_meta, file_meta_at, mem_store, p, rename_msg,
     root_report as mk_root_report, slave_acl, subscribe, symlink_meta, two_slave_master,
 };
 use arborsync_core::{LoadedMaster, LocalEvent, RedbStorage};
 
 fn empty_report(id: &str, central: &str) -> ProtocolMessage {
-    mk_root_report(id, central, merkle::empty_dir_node().into())
+    mk_root_report(id, central, merkle::empty_dir_node().into(), 0)
 }
 
 fn ready_with(master: &Master, extra: &[(&str, FileMetadata)]) -> CentralWalk {
@@ -514,7 +514,6 @@ fn a_reserved_name_on_the_wire_is_rejected_and_not_indexed() {
     for msg in [
         delete_msg("bak", "/.arborsync-tmp", file_node(&dir_meta())),
         rename_msg("bak", "/keep.txt", "/.arborsync-conflicts/keep.txt", file_node(&fake_file(1)), fake_file(1)),
-        dir_list_req("bak", "/.arborsync-tmp", None),
     ] {
         master.expect_error(BACKUP, msg, "reserved_name");
     }
@@ -736,7 +735,7 @@ fn rescan_reuses_content_hash_when_only_mode_changes() {
 }
 
 #[test]
-fn git_object_fanout_dir_is_indexed_as_dir_and_dir_list_does_not_read_it() {
+fn git_object_fanout_dir_is_indexed_as_dir_and_changes_feed_returns_it() {
     let sandbox = SyncSandbox::new();
     sandbox.tree(&sandbox.central_root()).file("src/arborsync/.git/objects/39/deadbeef", b"blob");
     let mut master = two_slave_master(&sandbox, MemoryContent::new());
@@ -745,10 +744,8 @@ fn git_object_fanout_dir_is_indexed_as_dir_and_dir_list_does_not_read_it() {
 
     let path = "/src/arborsync/.git/objects/39";
     assert_eq!(master.meta(&p(path)).unwrap().unwrap().kind(), EntryKind::Dir);
-    assert!(matches!(
-        master.handle(ALICE, dir_list_req("src", path, None)).unwrap(),
-        Reply::Send(ProtocolMessage::DirListResponse { entries, .. }) if entries.iter().any(|c| c.name().as_str() == "deadbeef")
-    ));
+    let (entries, _) = pull_changes(&mut master, ALICE, "src", 0);
+    assert!(entries.iter().any(|e| e.path == p("/src/arborsync/.git/objects/39/deadbeef")));
 }
 
 #[test]

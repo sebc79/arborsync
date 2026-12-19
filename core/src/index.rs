@@ -408,7 +408,13 @@ pub(crate) fn list_children(
     ck: &CheckoutId,
     dir: &CanonicalPath,
 ) -> Result<Vec<DirChild>, RedbStoreError> {
-    list_children_range(store, ck, dir, None, None)
+    let txn = store.begin_read()?;
+    let mut entries = Vec::new();
+    txn.visit_dir_children(ck, dir, |child| {
+        entries.push(child);
+        Ok(ControlFlow::Continue(()))
+    })?;
+    Ok(entries)
 }
 
 pub(crate) fn dir_has_children(
@@ -417,58 +423,6 @@ pub(crate) fn dir_has_children(
     dir: &CanonicalPath,
 ) -> Result<bool, RedbStoreError> {
     store.begin_read()?.dir_has_children(ck, dir)
-}
-
-/// Cursor-based page of direct children strictly after `after`, stopping as
-/// soon as the next entry would exceed `max_payload` (setting `more = true`
-/// via 1-entry lookahead). Reads directly from the parent-indexed `CHILDREN` table.
-pub(crate) fn list_children_page(
-    store: &RedbStorage,
-    ck: &CheckoutId,
-    dir: &CanonicalPath,
-    after: Option<&EntryName>,
-    base_payload_len: usize,
-    max_payload: usize,
-) -> Result<(Vec<DirChild>, bool), RedbStoreError> {
-    let txn = store.begin_read()?;
-    let mut entries = Vec::new();
-    let mut entries_bytes = 0usize;
-    let mut more = false;
-    txn.visit_dir_children(ck, dir, after, |child| {
-        let child_len = crate::protocol::dir_entry_wire_len(&child);
-        let next_bytes = entries_bytes + child_len;
-        let next_n = entries.len() + 1;
-        let total = base_payload_len + crate::protocol::bincode_varint_len(next_n) + next_bytes;
-        if total > max_payload && !entries.is_empty() {
-            more = true;
-            return Ok(ControlFlow::Break(()));
-        }
-        entries_bytes = next_bytes;
-        entries.push(child);
-        Ok(ControlFlow::Continue(()))
-    })?;
-    Ok((entries, more))
-}
-
-/// Direct children strictly after `after` and (when set) at or before
-/// `until_inclusive` in UTF-8 byte order.
-pub(crate) fn list_children_range(
-    store: &RedbStorage,
-    ck: &CheckoutId,
-    dir: &CanonicalPath,
-    after: Option<&EntryName>,
-    until_inclusive: Option<&str>,
-) -> Result<Vec<DirChild>, RedbStoreError> {
-    let txn = store.begin_read()?;
-    let mut entries = Vec::new();
-    txn.visit_dir_children(ck, dir, after, |child| {
-        if until_inclusive.is_some_and(|end| child.name().as_str().as_bytes() > end.as_bytes()) {
-            return Ok(ControlFlow::Break(()));
-        }
-        entries.push(child);
-        Ok(ControlFlow::Continue(()))
-    })?;
-    Ok(entries)
 }
 
 #[cfg(test)]

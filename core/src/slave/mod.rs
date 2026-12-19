@@ -140,6 +140,13 @@ impl PlanGate {
     }
 }
 
+pub(super) struct SnapshotState {
+    pub(super) seen: HashSet<CanonicalPath>,
+    pub(super) absent_synced: Vec<(CanonicalPath, FileNode, Option<u64>)>,
+    pub(super) target_seq: u64,
+    pub(super) safe_only: bool,
+}
+
 struct Checkout {
     id: CheckoutId,
     central: CanonicalPath,
@@ -148,7 +155,9 @@ struct Checkout {
     synced_seq: u64,
     known_master_seq: u64,
     changes_in_flight: bool,
-    pending_merkle_seq: Option<u64>,
+    snapshot: Option<SnapshotState>,
+    pending_root_report: bool,
+    last_snapshot_seq: Option<u64>,
     plan_gate: PlanGate,
     cycle: CheckoutCycle,
 }
@@ -164,7 +173,9 @@ impl Checkout {
             synced_seq,
             known_master_seq: 0,
             changes_in_flight: false,
-            pending_merkle_seq: None,
+            snapshot: None,
+            pending_root_report: false,
+            last_snapshot_seq: None,
             plan_gate: PlanGate::Live,
             cycle: CheckoutCycle::default(),
         }
@@ -211,7 +222,6 @@ pub struct Slave {
     pending_downloads: HashMap<ContentHash, PendingDownload>,
     pending_uploads: HashMap<ContentHash, Vec<PendingUpload>>,
     master_has_blobs: HashSet<ContentHash>,
-    pending_pulls: HashSet<(String, CanonicalPath)>,
     next_transfer_id: u64,
     denied_centrals: HashSet<CanonicalPath>,
     crawl: Crawl,
@@ -256,7 +266,6 @@ impl Slave {
             pending_downloads: HashMap::new(),
             pending_uploads: HashMap::new(),
             master_has_blobs: HashSet::new(),
-            pending_pulls: HashSet::new(),
             next_transfer_id: 1,
             denied_centrals: HashSet::new(),
             crawl: Crawl::default(),
@@ -341,11 +350,12 @@ impl Slave {
 
     /// Compute an exact, read-only [`SyncPlan`] for `checkout_id` by diffing
     /// live local disk state, `last_synced` / `base_seq`, and `master_changes`.
-    pub fn compute_plan(
+    fn compute_plan(
         &self,
         checkout_id: &str,
         master_changes: &[ChangeEntry],
         master_seq: u64,
+        is_snapshot: bool,
     ) -> Result<SyncPlan, SlaveError> {
         let (ck, local, central) = self.checkout_info(checkout_id)?;
         let read_txn = self.store.begin_read().map_err(SlaveError::index)?;
@@ -434,7 +444,18 @@ impl Slave {
                         }
                     },
                     ChangeKind::Present(m) => {
-                        if live == Some(m) {
+                        let master_unchanged = is_snapshot
+                            && base.is_some_and(|b| {
+                                b.node == file_node(m)
+                                    && b.base_seq.is_none_or(|bs| entry.seq <= bs)
+                            });
+                        if master_unchanged {
+                            match live {
+                                None => Some(PlanAction::PushDelete),
+                                Some(l) if file_node(l) == file_node(m) => None,
+                                Some(_) => Some(PlanAction::PushEdit),
+                            }
+                        } else if live == Some(m) {
                             None
                         } else if let Some(l) = live {
                             match decide_incoming_with_base(
@@ -454,6 +475,11 @@ impl Slave {
                             Some(PlanAction::Pull)
                         }
                     }
+                },
+                None if is_snapshot => match (live, base) {
+                    (Some(l), Some(b)) if b.node == file_node(l) => Some(PlanAction::DeleteLocal),
+                    (Some(_), _) => Some(PlanAction::PushEdit),
+                    (None, _) => None,
                 },
                 None => match (live, base) {
                     (Some(_), None) => Some(PlanAction::PushEdit),
@@ -586,7 +612,9 @@ impl Slave {
         for checkout in self.checkouts.values_mut() {
             checkout.changes_in_flight = false;
             checkout.known_master_seq = 0;
-            checkout.pending_merkle_seq = None;
+            checkout.snapshot = None;
+            checkout.pending_root_report = false;
+            checkout.last_snapshot_seq = None;
         }
     }
 
@@ -705,7 +733,6 @@ impl Slave {
         let pending_uploads: usize = self.pending_uploads.values().map(Vec::len).sum();
         Queues {
             pending: pending_downloads + pending_uploads,
-            pending_pulls: self.pending_pulls.len(),
             pending_renames: self
                 .checkouts
                 .values()
@@ -944,24 +971,13 @@ impl Slave {
                 path,
                 matched,
                 master_root,
+                seq,
             } => Ok(SlaveStep::Reply(self.on_root_ack(
                 &checkout_id,
                 path,
                 matched,
                 master_root,
-            )?)),
-            ProtocolMessage::DirListResponse {
-                checkout_id,
-                path,
-                after,
-                entries,
-                more,
-            } => Ok(SlaveStep::Reply(self.on_dir_list(
-                checkout_id,
-                path,
-                after,
-                entries,
-                more,
+                seq,
             )?)),
             ProtocolMessage::FileAnnounce {
                 transfer_id: _,
@@ -1078,19 +1094,25 @@ impl Slave {
             .map_err(SlaveError::index)
     }
 
+    pub(super) fn last_synced_row(
+        &self,
+        checkout_id: &str,
+        path: &CanonicalPath,
+    ) -> Result<Option<LastSyncedRow>, SlaveError> {
+        let checkout = self.checkout(checkout_id)?;
+        self.store
+            .begin_read()
+            .map_err(SlaveError::index)?
+            .get_last_synced_row(&checkout.id, path)
+            .map_err(SlaveError::index)
+    }
+
     pub(super) fn last_synced_base_seq(
         &self,
         checkout_id: &str,
         path: &CanonicalPath,
     ) -> Result<Option<u64>, SlaveError> {
-        let checkout = self.checkout(checkout_id)?;
-        Ok(self
-            .store
-            .begin_read()
-            .map_err(SlaveError::index)?
-            .get_last_synced_row(&checkout.id, path)
-            .map_err(SlaveError::index)?
-            .and_then(|row| row.base_seq))
+        Ok(self.last_synced_row(checkout_id, path)?.and_then(|r| r.base_seq))
     }
 
     pub fn synced_seq(&self, checkout_id: &str) -> Result<u64, SlaveError> {
@@ -1100,20 +1122,11 @@ impl Slave {
     fn on_changes_available(&mut self, master_seq: u64) -> Result<Reply, SlaveError> {
         let mut out = Vec::new();
         for id in self.sorted_checkout_ids() {
-            let Some(ck) = self.checkouts.get_mut(&id) else {
-                continue;
-            };
-            ck.known_master_seq = ck.known_master_seq.max(master_seq);
-            if !ck.plan_gate.is_live() {
-                continue;
+            if let Some(ck) = self.checkouts.get_mut(&id) {
+                ck.known_master_seq = ck.known_master_seq.max(master_seq);
             }
-            if ck.known_master_seq > ck.synced_seq && !ck.changes_in_flight {
-                ck.changes_in_flight = true;
-                out.push(ProtocolMessage::GetChanges {
-                    checkout_id: id,
-                    since_seq: ck.synced_seq,
-                    limit: CHANGE_FEED_PAGE_SIZE,
-                });
+            if let Some(msg) = self.maybe_request_changes(&id) {
+                out.push(msg);
             }
         }
         Ok(Reply::Send(out))
@@ -1137,36 +1150,53 @@ impl Slave {
         }
 
         // Handle `--safe` previewing and saved-plan verification before applying anything.
-        let gate_kind = match &self.checkouts.get(&checkout_id).unwrap().plan_gate {
-            PlanGate::Live => 0u8,
-            PlanGate::Previewing { .. } => 1,
-            PlanGate::VerifyingSaved { .. } => 2,
-            PlanGate::Held { .. } => 3,
-        };
-        if gate_kind == 3 {
-            return Ok(SlaveStep::Reply(Reply::Send(Vec::new())));
-        }
-        if gate_kind == 1 || gate_kind == 2 {
-            let more_pages = !truncated && next_seq < master_seq;
-            {
-                let ck = self.checkouts.get_mut(&checkout_id).unwrap();
-                match &mut ck.plan_gate {
-                    PlanGate::Previewing {
-                        collected,
-                        master_seq: ms,
+        match &self.checkouts.get(&checkout_id).unwrap().plan_gate {
+            PlanGate::Held { .. } => return Ok(SlaveStep::Reply(Reply::Send(Vec::new()))),
+            PlanGate::Previewing { .. } | PlanGate::VerifyingSaved { .. } => {
+                if truncated {
+                    let ck = self.checkouts.get_mut(&checkout_id).unwrap();
+                    if let PlanGate::Previewing { collected, master_seq: ms }
+                    | PlanGate::VerifyingSaved { collected, master_seq: ms, .. } = &mut ck.plan_gate
+                    {
+                        collected.clear();
+                        *ms = master_seq;
                     }
-                    | PlanGate::VerifyingSaved {
-                        collected,
-                        master_seq: ms,
-                        ..
-                    } => {
+                    return Ok(SlaveStep::Reply(Reply::Send(vec![self.start_snapshot(
+                        &checkout_id,
+                        master_seq,
+                        true,
+                    )])));
+                }
+                let more_pages = {
+                    let ck = self.checkouts.get_mut(&checkout_id).unwrap();
+                    if let Some(snap) = ck.snapshot.as_mut() {
+                        debug_assert!(snap.safe_only);
+                        snap.target_seq = snap.target_seq.max(master_seq);
+                        for entry in &entries {
+                            match &entry.kind {
+                                ChangeKind::Present(_) => {
+                                    snap.seen.insert(entry.path.clone());
+                                }
+                                ChangeKind::Deleted => {
+                                    snap.seen.remove(&entry.path);
+                                }
+                            }
+                        }
+                    }
+                    if let PlanGate::Previewing { collected, master_seq: ms }
+                    | PlanGate::VerifyingSaved { collected, master_seq: ms, .. } = &mut ck.plan_gate
+                    {
                         collected.extend(entries);
                         *ms = master_seq;
                     }
-                    _ => {}
-                }
+                    let more = next_seq < master_seq
+                        || ck.snapshot.as_ref().is_some_and(|s| next_seq < s.target_seq);
+                    if more {
+                        ck.changes_in_flight = true;
+                    }
+                    more
+                };
                 if more_pages {
-                    ck.changes_in_flight = true;
                     return Ok(SlaveStep::Reply(Reply::Send(vec![
                         ProtocolMessage::GetChanges {
                             checkout_id,
@@ -1175,18 +1205,22 @@ impl Slave {
                         },
                     ])));
                 }
+                return self.finish_plan_gate(&checkout_id, next_seq, master_seq);
             }
-            return self.finish_plan_gate(&checkout_id, next_seq, master_seq, truncated);
+            PlanGate::Live => {}
         }
 
         if truncated {
-            let (ck_id, central) = {
-                let ck = self.checkouts.get_mut(&checkout_id).unwrap();
-                ck.pending_merkle_seq = Some(master_seq);
-                (ck.id.clone(), ck.central.clone())
-            };
-            let report = self.root_report(&checkout_id, &ck_id, &central)?;
-            return Ok(SlaveStep::Reply(Reply::Send(vec![report])));
+            let msg = self.start_snapshot(&checkout_id, master_seq, false);
+            return Ok(SlaveStep::Reply(Reply::Send(vec![msg])));
+        }
+
+        if self
+            .checkouts
+            .get(&checkout_id)
+            .is_some_and(|ck| ck.snapshot.as_ref().is_some_and(|s| !s.safe_only))
+        {
+            return self.apply_snapshot_page(checkout_id, entries, next_seq, master_seq);
         }
 
         self.apply_change_entries(checkout_id, entries, next_seq)
@@ -1197,8 +1231,12 @@ impl Slave {
         checkout_id: &str,
         next_seq: u64,
         master_seq: u64,
-        truncated: bool,
     ) -> Result<SlaveStep, SlaveError> {
+        let snapshot = self
+            .checkouts
+            .get_mut(checkout_id)
+            .and_then(|ck| ck.snapshot.take());
+        let is_snapshot = snapshot.is_some();
         let prev = std::mem::replace(
             &mut self.checkouts.get_mut(checkout_id).unwrap().plan_gate,
             PlanGate::Live,
@@ -1208,7 +1246,8 @@ impl Slave {
                 collected,
                 master_seq: ms,
             } => {
-                let plan = self.compute_plan(checkout_id, &collected, ms.max(master_seq))?;
+                let plan =
+                    self.compute_plan(checkout_id, &collected, ms.max(master_seq), is_snapshot)?;
                 let ck_id = self.checkout(checkout_id)?.id.clone();
                 self.store
                     .set_saved_plan(&ck_id, &plan.to_saved())
@@ -1222,36 +1261,42 @@ impl Slave {
                 master_seq: ms,
             } => {
                 let eff_seq = ms.max(master_seq);
-                let fresh = self.compute_plan(checkout_id, &collected, eff_seq)?;
+                let fresh = self.compute_plan(checkout_id, &collected, eff_seq, is_snapshot)?;
                 let ck_id = self.checkout(checkout_id)?.id.clone();
                 if saved.matches(&fresh) {
                     self.store
                         .clear_saved_plan(&ck_id)
                         .map_err(SlaveError::index)?;
                     self.checkouts.get_mut(checkout_id).unwrap().plan_gate = PlanGate::Live;
-                    // Start live sync: rescan + apply collected changes + root report!
                     self.start_rescan(checkout_id)?;
                     let crawl_plan = self.step_crawl(crate::crawl::STEP_BUDGET)?;
                     self.pending_hash.extend(crawl_plan.hash);
                     let mut out = Vec::new();
-                    if truncated {
-                        let central = self.checkout(checkout_id)?.central.clone();
-                        self.checkouts.get_mut(checkout_id).unwrap().pending_merkle_seq =
-                            Some(eff_seq);
-                        out.push(self.root_report(checkout_id, &ck_id, &central)?);
+                    let apply_step = if is_snapshot {
+                        if let Some(ck) = self.checkouts.get_mut(checkout_id) {
+                            ck.snapshot = Some(SnapshotState {
+                                seen: HashSet::new(),
+                                absent_synced: Vec::new(),
+                                target_seq: eff_seq,
+                                safe_only: false,
+                            });
+                        }
+                        self.apply_snapshot_page(
+                            checkout_id.to_string(),
+                            collected,
+                            eff_seq,
+                            eff_seq,
+                        )?
                     } else {
-                        match self.apply_change_entries(
+                        self.apply_change_entries(
                             checkout_id.to_string(),
                             collected,
                             next_seq,
-                        )? {
-                            SlaveStep::Reply(Reply::Send(msgs)) => out.extend(msgs),
-                            other => return Ok(other),
-                        }
-                    }
-                    if self.crawl.rescanning(checkout_id) {
-                        let central = self.checkout(checkout_id)?.central.clone();
-                        out.push(self.root_report(checkout_id, &ck_id, &central)?);
+                        )?
+                    };
+                    match apply_step {
+                        SlaveStep::Reply(Reply::Send(msgs)) => out.extend(msgs),
+                        other => return Ok(other),
                     }
                     out.extend(crawl_plan.send);
                     Ok(SlaveStep::Reply(Reply::Send(out)))
@@ -1278,78 +1323,30 @@ impl Slave {
     fn apply_change_entries(
         &mut self,
         checkout_id: String,
-        mut entries: Vec<ChangeEntry>,
+        entries: Vec<ChangeEntry>,
         next_seq: u64,
     ) -> Result<SlaveStep, SlaveError> {
-        // Apply directories (shallowest first) before files/symlinks so a type-swap
-        // from symlink/file -> dir in the same page clears the ancestor before
-        // zero-transfer dedup installs a child under it; apply deletes deepest-first.
-        entries.sort_by_key(|e| match &e.kind {
-            ChangeKind::Present(m) if m.is_dir() => (0u8, e.path.depth(), e.seq),
-            ChangeKind::Present(_) => (1u8, e.path.depth(), e.seq),
-            ChangeKind::Deleted => (2u8, usize::MAX - e.path.depth(), e.seq),
-        });
-        let mut out = Vec::new();
-        for entry in entries {
-            match entry.kind {
-                ChangeKind::Present(meta) => {
-                    let step = self.on_announce(
-                        checkout_id.clone(),
-                        entry.path,
-                        meta,
-                        None,
-                        Some(entry.seq),
-                    )?;
-                    match step {
-                        SlaveStep::Reply(Reply::Send(msgs)) => out.extend(msgs),
-                        SlaveStep::Reply(Reply::Hangup { reason }) => {
-                            return Ok(SlaveStep::Reply(Reply::Hangup { reason }));
-                        }
-                        SlaveStep::Reply(Reply::Bulk(_)) => {}
-                        SlaveStep::FulfillBulk { .. } => {}
-                    }
-                }
-                ChangeKind::Deleted => {
-                    let Some(basis) = self.last_synced(&checkout_id, &entry.path)? else {
-                        // Never synced (or already moved/deleted by this slave): never
-                        // delete an unindexed local entry on a remote tombstone.
-                        continue;
-                    };
-                    if let Reply::Send(msgs) =
-                        self.on_delete(checkout_id.clone(), entry.path, basis)?
-                    {
-                        out.extend(msgs);
-                    }
-                }
-            }
-        }
-
-        let need_next_page = {
-            let ck = self.checkouts.get_mut(&checkout_id).unwrap();
+        let mut out = match self.apply_change_batch(&checkout_id, entries, false)? {
+            Ok(msgs) => msgs,
+            Err(reason) => return Ok(SlaveStep::Reply(Reply::Hangup { reason })),
+        };
+        if let Some(ck) = self.checkouts.get_mut(&checkout_id) {
             if next_seq > ck.synced_seq {
                 ck.synced_seq = next_seq;
                 self.store
                     .set_synced_seq(&ck.id, next_seq)
                     .map_err(SlaveError::index)?;
             }
-            if ck.known_master_seq > ck.synced_seq && !ck.changes_in_flight {
-                ck.changes_in_flight = true;
-                Some(ck.synced_seq)
-            } else {
-                None
-            }
-        };
-        if let Some(since_seq) = need_next_page {
-            out.push(ProtocolMessage::GetChanges {
-                checkout_id,
-                since_seq,
-                limit: CHANGE_FEED_PAGE_SIZE,
-            });
+        }
+        if let Some(req) = self.maybe_request_changes(&checkout_id) {
+            out.push(req);
+        } else {
+            self.maybe_emit_root_report(&checkout_id, &mut out)?;
         }
         Ok(SlaveStep::Reply(Reply::Send(out)))
     }
 
-    fn on_announce(
+    pub(super) fn on_announce(
         &mut self,
         checkout_id: String,
         path: CanonicalPath,
@@ -1360,7 +1357,6 @@ impl Slave {
         if self.reserved_inbound(&checkout_id, &path)? {
             return Ok(SlaveStep::Reply(Reply::Send(Vec::new())));
         }
-        let was_pending_pull = self.remove_pending_pull(&checkout_id, &path);
         let indexed = self.meta(&checkout_id, &path)?;
         let last_synced_meta = self.last_synced_meta(&checkout_id, &path)?;
         let live_obs = self.observe_live(&checkout_id, &path)?;
@@ -1368,7 +1364,7 @@ impl Slave {
             return Err(self.unreadable_err(&checkout_id, &path)?);
         }
         let current = live_obs.as_meta();
-        let effective_basis = if (was_pending_pull || incoming_seq.is_some()) && basis.is_none() {
+        let effective_basis = if incoming_seq.is_some() && basis.is_none() {
             self.last_synced(&checkout_id, &path)?
         } else {
             basis
@@ -1422,7 +1418,13 @@ impl Slave {
                 } else {
                     // Local entry changed concurrently before metadata could be updated;
                     // fall back to full verified replacement with conflict preservation.
-                    self.apply_new(&checkout_id, path, new, SidecarPolicy::AlwaysIfDiffers)
+                    self.apply_new(
+                        &checkout_id,
+                        path,
+                        new,
+                        SidecarPolicy::AlwaysIfDiffers,
+                        incoming_seq,
+                    )
                 }
             }
             ReplicaAction::DeferToLocalContent => {
@@ -1432,19 +1434,25 @@ impl Slave {
             }
             ReplicaAction::SidecarThenApply => {
                 self.clear_dirty_for_path(&checkout_id, &path, keep_strict_descendants);
-                self.apply_new(&checkout_id, path, new, SidecarPolicy::AlwaysIfDiffers)
+                self.apply_new(
+                    &checkout_id,
+                    path,
+                    new,
+                    SidecarPolicy::AlwaysIfDiffers,
+                    incoming_seq,
+                )
             }
             ReplicaAction::Apply => {
                 self.clear_dirty_for_path(&checkout_id, &path, keep_strict_descendants);
                 let policy = SidecarPolicy::IfChangedFrom(
                     current.and_then(|meta| meta.content().map(|(_, hash)| hash)),
                 );
-                self.apply_new(&checkout_id, path, new, policy)
+                self.apply_new(&checkout_id, path, new, policy, incoming_seq)
             }
         }
     }
 
-    fn on_delete(
+    pub(super) fn on_delete(
         &mut self,
         checkout_id: String,
         path: CanonicalPath,
@@ -1598,29 +1606,25 @@ impl Slave {
                     }
                 };
                 let mut out = self.advance_cycles_to_pending()?;
-                if master_seq > 0 {
-                    if let Some(ck_name) = accepted_ck {
+                if let Some(ck_name) = accepted_ck {
+                    if master_seq > 0 {
                         if let Some(ck) = self.checkouts.get_mut(&ck_name) {
                             ck.known_master_seq = ck.known_master_seq.max(master_seq);
                             if master_seq == ck.synced_seq.saturating_add(1)
                                 && !ck.changes_in_flight
+                                && ck.snapshot.is_none()
                             {
                                 ck.synced_seq = master_seq;
                                 self.store
                                     .set_synced_seq(&ck.id, master_seq)
                                     .map_err(SlaveError::index)?;
-                            } else if master_seq > ck.synced_seq.saturating_add(1)
-                                && !ck.changes_in_flight
-                            {
-                                ck.changes_in_flight = true;
-                                out.push(ProtocolMessage::GetChanges {
-                                    checkout_id: ck_name,
-                                    since_seq: ck.synced_seq,
-                                    limit: CHANGE_FEED_PAGE_SIZE,
-                                });
                             }
                         }
+                        if let Some(req) = self.maybe_request_changes(&ck_name) {
+                            out.push(req);
+                        }
                     }
+                    self.maybe_emit_root_report(&ck_name, &mut out)?;
                 }
                 Ok(SlaveStep::Reply(Reply::Send(out)))
             }
@@ -1716,11 +1720,16 @@ impl Slave {
                         )?;
                         SlaveStep::Reply(Reply::Send(Vec::new()))
                     }
-                    Some(winner) => {
-                        self.apply_new(&checkout_id, path, winner, SidecarPolicy::AlwaysIfDiffers)?
-                    }
+                    Some(winner) => self.apply_new(
+                        &checkout_id,
+                        path,
+                        winner,
+                        SidecarPolicy::AlwaysIfDiffers,
+                        None,
+                    )?,
                 };
-                let pumped = self.advance_cycles_to_pending()?;
+                let mut pumped = self.advance_cycles_to_pending()?;
+                self.maybe_emit_root_report(&checkout_id, &mut pumped)?;
                 if pumped.is_empty() {
                     return Ok(step);
                 }
@@ -1737,7 +1746,8 @@ impl Slave {
                     self.master_has_blobs.clear();
                     self.mark_dirty(&checkout_id, path, DirtyMode::CHANGED);
                 }
-                let out = self.advance_cycles_to_pending()?;
+                let mut out = self.advance_cycles_to_pending()?;
+                self.maybe_emit_root_report(&checkout_id, &mut out)?;
                 Ok(SlaveStep::Reply(Reply::Send(out)))
             }
         }
@@ -1749,6 +1759,7 @@ impl Slave {
         path: CanonicalPath,
         new: FileMetadata,
         sidecar_policy: SidecarPolicy,
+        incoming_seq: Option<u64>,
     ) -> Result<SlaveStep, SlaveError> {
         match new.kind() {
             EntryKind::Dir => Ok(SlaveStep::Reply(self.finish_apply(
@@ -1757,6 +1768,7 @@ impl Slave {
                 new,
                 &[],
                 sidecar_policy,
+                incoming_seq,
             )?)),
             EntryKind::File | EntryKind::Symlink => {
                 if new.size() == 0 {
@@ -1766,6 +1778,7 @@ impl Slave {
                         new,
                         &[],
                         sidecar_policy,
+                        incoming_seq,
                     )?));
                 }
                 let want_hash = new.content_hash();
@@ -1782,9 +1795,19 @@ impl Slave {
                         apply::LiveSource::Verified(verified),
                         sidecar_policy,
                     )?;
+                    if incoming_seq.is_some() {
+                        self.write_last_synced_seq(
+                            checkout_id,
+                            &path,
+                            Some(file_node(&new)),
+                            Some(new.content_hash()),
+                            Some(&new),
+                            incoming_seq,
+                        )?;
+                    }
                     self.clear_dirty_for_path(checkout_id, &path, new.is_dir());
                     let mut out = self.advance_cycles_to_pending()?;
-                    self.maybe_confirm_merkle_convergence(checkout_id, &mut out)?;
+                    self.maybe_emit_root_report(checkout_id, &mut out)?;
                     return Ok(SlaveStep::Reply(Reply::Send(out)));
                 }
                 let is_first = self.track_pending_download(
@@ -1792,7 +1815,7 @@ impl Slave {
                     path,
                     new,
                     sidecar_policy,
-                    None,
+                    incoming_seq,
                 )?;
                 let out = if is_first {
                     vec![ProtocolMessage::NeedBlob {
@@ -1813,6 +1836,7 @@ impl Slave {
         new: FileMetadata,
         body: &[u8],
         sidecar_policy: SidecarPolicy,
+        incoming_seq: Option<u64>,
     ) -> Result<Reply, SlaveError> {
         self.drop_pending_checkout_path(checkout_id, &path);
         self.install_to_checkout(
@@ -1822,6 +1846,16 @@ impl Slave {
             apply::LiveSource::Bytes(body),
             sidecar_policy,
         )?;
+        if incoming_seq.is_some() {
+            self.write_last_synced_seq(
+                checkout_id,
+                &path,
+                Some(file_node(&new)),
+                Some(new.content_hash()),
+                Some(&new),
+                incoming_seq,
+            )?;
+        }
         Ok(Reply::Send(self.advance_cycles_to_pending()?))
     }
 

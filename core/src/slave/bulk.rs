@@ -109,8 +109,12 @@ impl Slave {
                     {
                         return self.install_assembled_blob(content_hash, &blob_path);
                     }
-                    self.fail_pending_download(content_hash);
-                    return Ok(Reply::Send(self.advance_cycles_to_pending()?));
+                    let touched = self.fail_pending_download(content_hash);
+                    let mut out = self.advance_cycles_to_pending()?;
+                    for ck in touched {
+                        self.maybe_emit_root_report(&ck, &mut out)?;
+                    }
+                    return Ok(Reply::Send(out));
                 }
                 Ok(Reply::Send(vec![ProtocolMessage::NeedChunks {
                     content_hash,
@@ -118,8 +122,12 @@ impl Slave {
                 }]))
             }
             ReceiveBulkOutcome::Failed { content_hash } => {
-                self.fail_pending_download(content_hash);
-                Ok(Reply::Send(self.advance_cycles_to_pending()?))
+                let touched = self.fail_pending_download(content_hash);
+                let mut out = self.advance_cycles_to_pending()?;
+                for ck in touched {
+                    self.maybe_emit_root_report(&ck, &mut out)?;
+                }
+                Ok(Reply::Send(out))
             }
         }
     }
@@ -177,20 +185,24 @@ impl Slave {
         let mut sorted: Vec<String> = touched_checkouts.into_iter().collect();
         sorted.sort();
         for ck in sorted {
-            self.maybe_confirm_merkle_convergence(&ck, &mut out)?;
+            self.maybe_emit_root_report(&ck, &mut out)?;
         }
         Ok(Reply::Send(out))
     }
 
-    fn fail_pending_download(&mut self, content_hash: ContentHash) {
+    fn fail_pending_download(&mut self, content_hash: ContentHash) -> Vec<String> {
+        let mut touched = HashSet::new();
         if let Some(dl) = self.pending_downloads.remove(&content_hash) {
             for waiter in dl.waiters {
                 if let Some(ck) = self.checkouts.get_mut(&waiter.checkout_id) {
                     ck.cycle.remove_inbound(&waiter.path);
                 }
-                self.remove_pending_pull(&waiter.checkout_id, &waiter.path);
+                touched.insert(waiter.checkout_id);
             }
         }
+        let mut sorted: Vec<String> = touched.into_iter().collect();
+        sorted.sort();
+        sorted
     }
 
     /// Handle `BlobManifest` from master (response to `NeedBlob`): extract any
@@ -306,9 +318,13 @@ impl Slave {
         &mut self,
         content_hash: ContentHash,
     ) -> Result<Reply, SlaveError> {
-        self.fail_pending_download(content_hash);
+        let touched = self.fail_pending_download(content_hash);
         self.abort_pending_uploads(content_hash);
-        Ok(Reply::Send(self.advance_cycles_to_pending()?))
+        let mut out = self.advance_cycles_to_pending()?;
+        for ck in touched {
+            self.maybe_emit_root_report(&ck, &mut out)?;
+        }
+        Ok(Reply::Send(out))
     }
 
     /// Notify the slave that fulfilling a master `NeedChunks` for `content_hash`
@@ -506,18 +522,6 @@ impl Slave {
             });
             !uploads.is_empty()
         });
-        if !self.pending_pulls.is_empty() {
-            self.pending_pulls.retain(|(ck_id, path)| {
-                if ck_id == checkout_id && prefix.covers(path) {
-                    if let Some(ck) = checkouts.get_mut(ck_id) {
-                        ck.cycle.remove_inbound(path);
-                    }
-                    false
-                } else {
-                    true
-                }
-            });
-        }
     }
 
     pub(super) fn drop_pending_checkout(&mut self, checkout_id: &str) {
@@ -548,46 +552,14 @@ impl Slave {
             });
             !uploads.is_empty()
         });
-        if !self.pending_pulls.is_empty() {
-            self.pending_pulls.retain(|(ck_id, path)| {
-                if ck_id == checkout_id {
-                    if let Some(ck) = checkouts.get_mut(ck_id) {
-                        ck.cycle.remove_inbound(path);
-                    }
-                    false
-                } else {
-                    true
-                }
-            });
-        }
     }
 
     pub(super) fn clear_all_inflight(&mut self) {
         self.pending_downloads.clear();
         self.pending_uploads.clear();
         self.master_has_blobs.clear();
-        self.pending_pulls.clear();
         for ck in self.checkouts.values_mut() {
             ck.cycle.clear();
-        }
-    }
-
-    pub(super) fn insert_pending_pull(&mut self, checkout_id: &str, path: CanonicalPath) {
-        if self.pending_pulls.insert((checkout_id.into(), path.clone())) {
-            if let Some(ck) = self.checkouts.get_mut(checkout_id) {
-                ck.cycle.add_inbound(&path);
-            }
-        }
-    }
-
-    pub(super) fn remove_pending_pull(&mut self, checkout_id: &str, path: &CanonicalPath) -> bool {
-        if self.pending_pulls.remove(&(checkout_id.into(), path.clone())) {
-            if let Some(ck) = self.checkouts.get_mut(checkout_id) {
-                ck.cycle.remove_inbound(path);
-            }
-            true
-        } else {
-            false
         }
     }
 }

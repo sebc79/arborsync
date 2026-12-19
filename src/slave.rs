@@ -616,11 +616,11 @@ async fn session(
     let mut bulk_in: JoinSet<anyhow::Result<Reply>> = JoinSet::new();
     loop {
         let work_depth = work.len();
-        let (stat_busy, serving) = (crawl.is_stat_busy(), outbound.serving());
+        let stat_busy = crawl.is_stat_busy();
         let (crawl_ready, hash_needs, hash_cap) = slave
             .call(move |s| {
                 (
-                    crawl_readiness(s, serving, stat_busy).is_some(),
+                    crawl_readiness(s, stat_busy).is_some(),
                     s.take_hash_jobs(),
                     s.tune().hashing_workers().get(),
                 )
@@ -770,14 +770,12 @@ enum CrawlKind {
     Stat,
 }
 
-fn crawl_readiness(slave: &Slave, serving: bool, stat_busy: bool) -> Option<CrawlKind> {
-    if slave.crawl_has_pages() && slave.should_step_crawl(serving) {
-        Some(CrawlKind::Step)
-    } else if stat_busy || (serving && slave.crawl_has_pages()) {
+fn crawl_readiness(slave: &Slave, stat_busy: bool) -> Option<CrawlKind> {
+    if stat_busy {
         None
     } else if slave.rescan_wants_stat() {
         Some(CrawlKind::Stat)
-    } else if slave.should_step_crawl(serving) {
+    } else if slave.should_step_crawl() {
         Some(CrawlKind::Step)
     } else {
         None
@@ -814,9 +812,9 @@ impl CrawlDriver {
     }
 
     async fn kick(&mut self, slave: &SlaveHandle, outbound: &mut Outbound) -> anyhow::Result<()> {
-        let (serving, stat_busy) = (outbound.serving(), self.is_stat_busy());
+        let stat_busy = self.is_stat_busy();
         let action = slave
-            .call(move |s| match crawl_readiness(s, serving, stat_busy) {
+            .call(move |s| match crawl_readiness(s, stat_busy) {
                 None => Ok(CrawlAction::Idle),
                 Some(CrawlKind::Step) => match s.crawl_step() {
                     Ok(outs) => Ok(CrawlAction::Send(outs)),
@@ -996,10 +994,6 @@ impl Outbound {
             sending: HashMap::new(),
             bulk_tx,
         }
-    }
-
-    fn serving(&self) -> bool {
-        !self.sending.is_empty() || !self.parked.is_empty()
     }
 
     async fn ingest(&mut self, slave: &SlaveHandle, conn: &Connection, msg: ProtocolMessage) -> anyhow::Result<()> {
@@ -1190,10 +1184,10 @@ mod tests {
                 .unwrap();
         }
         walk_tx
-            .send(ProtocolMessage::DirListRequest {
+            .send(ProtocolMessage::GetChanges {
                 checkout_id: "knowledge".into(),
-                path: CanonicalPath::parse("/knowledge").unwrap(),
-                after: None,
+                since_seq: 0,
+                limit: 256,
             })
             .unwrap();
 
@@ -1203,7 +1197,7 @@ mod tests {
             let msg = next_outbound(&mut urgent_rx, &mut walk_rx, &mut streak)
                 .await
                 .unwrap();
-            if matches!(msg, ProtocolMessage::DirListRequest { .. }) {
+            if matches!(msg, ProtocolMessage::GetChanges { .. }) {
                 saw_walk_at = Some(step);
                 break;
             }

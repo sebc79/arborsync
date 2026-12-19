@@ -397,21 +397,13 @@ impl Master {
                 checkout_id,
                 path,
                 root,
+                seq,
             } => Ok(MasterStep::Reply(Reply::Send(self.on_root_report(
                 peer,
                 checkout_id,
                 path,
                 root,
-            )?))),
-            ProtocolMessage::DirListRequest {
-                checkout_id,
-                path,
-                after,
-            } => Ok(MasterStep::Reply(Reply::Send(self.on_dir_list(
-                peer,
-                checkout_id,
-                path,
-                after,
+                seq,
             )?))),
             ProtocolMessage::GetChanges {
                 checkout_id,

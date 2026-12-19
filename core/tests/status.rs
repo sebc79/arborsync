@@ -46,11 +46,11 @@ fn fresh_take_after_subscribe_and_idle_is_idle() {
     assert!(status.slaves[0].connected);
     assert_eq!(
         status.lines(5)[0],
-        "status 5s health=idle connected=1 in=0 out=0 cas_ok=0 cas_rej=0 apply_ok=0 apply_fail=0 bulk_in=0 bulk_out=0 bytes_in=0 bytes_out=0 dir_list=0 root=0 local=0 rescan=0 flushed=0 pending=0 outbox=0 writable=true fanout_dropped=0 last_error=-"
+        "status 5s health=idle connected=1 in=0 out=0 cas_ok=0 cas_rej=0 apply_ok=0 apply_fail=0 bulk_in=0 bulk_out=0 bytes_in=0 bytes_out=0 changes=0 root=0 local=0 rescan=0 flushed=0 pending=0 outbox=0 writable=true fanout_dropped=0 last_error=-"
     );
     assert_eq!(
         status.lines(5)[1],
-        "status slave=dev-alice health=idle connected=true checkouts=1 in=0 out=0 cas_ok=0 cas_rej=0 apply_ok=0 apply_fail=0 bulk_in=0 bulk_out=0 bytes_in=0 bytes_out=0 dir_list=0 root=0 local=0 rescan=0 flushed=0 pending=0 outbox=0 writable=true fanout_dropped=0 last_error=-"
+        "status slave=dev-alice health=idle connected=true checkouts=1 in=0 out=0 cas_ok=0 cas_rej=0 apply_ok=0 apply_fail=0 bulk_in=0 bulk_out=0 bytes_in=0 bytes_out=0 changes=0 root=0 local=0 rescan=0 flushed=0 pending=0 outbox=0 writable=true fanout_dropped=0 last_error=-"
     );
 }
 
@@ -95,7 +95,7 @@ fn file_announce_cas_accept_is_busy_then_idle() {
     assert!(status.flow.cas_accept >= 1);
     assert_eq!(
         status.lines(5)[0],
-        "status 5s health=busy connected=1 in=2 out=3 cas_ok=1 cas_rej=0 apply_ok=1 apply_fail=0 bulk_in=1 bulk_out=0 bytes_in=41 bytes_out=0 dir_list=0 root=0 local=0 rescan=0 flushed=0 pending=0 outbox=0 writable=true fanout_dropped=0 last_error=-"
+        "status 5s health=busy connected=1 in=2 out=3 cas_ok=1 cas_rej=0 apply_ok=1 apply_fail=0 bulk_in=1 bulk_out=0 bytes_in=41 bytes_out=0 changes=0 root=0 local=0 rescan=0 flushed=0 pending=0 outbox=0 writable=true fanout_dropped=0 last_error=-"
     );
 
     let idle = master.take_status();
@@ -165,7 +165,7 @@ fn stale_basis_file_announce_records_cas_reject() {
     assert!(error.reason.starts_with("cas_reject:"), "{}", error.reason);
     assert_eq!(
         status.lines(5)[0],
-        "status 5s health=failed connected=1 in=1 out=1 cas_ok=0 cas_rej=1 apply_ok=0 apply_fail=0 bulk_in=0 bulk_out=0 bytes_in=0 bytes_out=0 dir_list=0 root=0 local=0 rescan=0 flushed=0 pending=0 outbox=0 writable=true fanout_dropped=0 last_error=cas_reject:/src/hello.txt"
+        "status 5s health=failed connected=1 in=1 out=1 cas_ok=0 cas_rej=1 apply_ok=0 apply_fail=0 bulk_in=0 bulk_out=0 bytes_in=0 bytes_out=0 changes=0 root=0 local=0 rescan=0 flushed=0 pending=0 outbox=0 writable=true fanout_dropped=0 last_error=cas_reject:/src/hello.txt"
     );
 }
 
@@ -190,7 +190,7 @@ fn unflushed_fanout_is_stuck() {
     assert!(status.queues.outbox > 0);
     assert_eq!(
         status.lines(5)[0],
-        "status 5s health=stuck connected=1 in=0 out=0 cas_ok=0 cas_rej=0 apply_ok=0 apply_fail=0 bulk_in=0 bulk_out=0 bytes_in=0 bytes_out=0 dir_list=0 root=0 local=1 rescan=0 flushed=0 pending=0 outbox=1 writable=true fanout_dropped=0 last_error=-"
+        "status 5s health=stuck connected=1 in=0 out=0 cas_ok=0 cas_rej=0 apply_ok=0 apply_fail=0 bulk_in=0 bulk_out=0 bytes_in=0 bytes_out=0 changes=0 root=0 local=1 rescan=0 flushed=0 pending=0 outbox=1 writable=true fanout_dropped=0 last_error=-"
     );
 }
 
@@ -219,7 +219,7 @@ fn coalesced_change_notification_reports_single_outbox_entry() {
 }
 
 #[test]
-fn slave_dir_list_and_root_report_increment_counters() {
+fn slave_changes_and_root_report_increment_counters() {
     let sandbox = SyncSandbox::new();
     let mut slave = alice_slave(&sandbox, MemoryContent::new());
     let _ = slave.take_status(online());
@@ -230,34 +230,35 @@ fn slave_dir_list_and_root_report_increment_counters() {
             path: p("/src"),
             matched: false,
             master_root: SubtreeRoot::ZERO,
+            seq: 0,
         })
         .unwrap()
     {
         arborsync_core::slave::Reply::Send(msgs) => {
             assert!(
                 msgs.iter()
-                    .any(|msg| matches!(msg, ProtocolMessage::DirListRequest { .. }))
+                    .any(|msg| matches!(msg, ProtocolMessage::GetChanges { since_seq: 0, .. }))
             );
         }
-        other => panic!("expected DirListRequest, got {other:?}"),
+        other => panic!("expected GetChanges, got {other:?}"),
     }
 
     slave
-        .handle(ProtocolMessage::DirListResponse {
+        .handle(ProtocolMessage::ChangesResponse {
             checkout_id: "src".into(),
-            path: p("/src"),
-            after: None,
             entries: Vec::new(),
-            more: false,
+            next_seq: 0,
+            master_seq: 0,
+            truncated: false,
         })
         .unwrap();
 
     let status = slave.take_status(online());
     assert!(status.flow.root >= 1);
-    assert!(status.flow.dir_list >= 1);
+    assert!(status.flow.changes >= 2);
     assert_eq!(
         status.line(5),
-        "status 5s health=busy connected=true in=2 out=1 cas_ok=0 cas_rej=0 apply_ok=0 apply_fail=0 bulk_in=0 bulk_out=0 bytes_in=0 bytes_out=0 dir_list=2 root=1 local=0 rescan=0 flushed=0 pending=0 pending_pulls=0 pending_renames=0 parked=0 sending=0 work=0 last_error=-"
+        "status 5s health=busy connected=true in=2 out=2 cas_ok=0 cas_rej=0 apply_ok=0 apply_fail=0 bulk_in=0 bulk_out=0 bytes_in=0 bytes_out=0 changes=2 root=2 local=0 rescan=0 flushed=0 pending=0 pending_renames=0 parked=0 sending=0 work=0 last_error=-"
     );
 }
 
@@ -289,6 +290,6 @@ fn slave_waiting_on_master_bytes_reports_pending_and_stuck() {
     let status = slave.take_status(online());
     assert_eq!(
         status.line(5),
-        "status 5s health=stuck connected=true in=1 out=1 cas_ok=0 cas_rej=0 apply_ok=0 apply_fail=0 bulk_in=0 bulk_out=0 bytes_in=0 bytes_out=0 dir_list=0 root=0 local=0 rescan=0 flushed=0 pending=1 pending_pulls=0 pending_renames=0 parked=0 sending=0 work=0 last_error=-"
+        "status 5s health=stuck connected=true in=1 out=1 cas_ok=0 cas_rej=0 apply_ok=0 apply_fail=0 bulk_in=0 bulk_out=0 bytes_in=0 bytes_out=0 changes=0 root=0 local=0 rescan=0 flushed=0 pending=1 pending_renames=0 parked=0 sending=0 work=0 last_error=-"
     );
 }

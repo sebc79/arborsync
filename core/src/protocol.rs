@@ -2,16 +2,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::cdc::{ChunkHash, ChunkRef};
 use crate::hash::{ContentHash, FileNode, SubtreeRoot};
-use crate::merkle::DirChild;
 use crate::meta::FileMetadata;
-use crate::path::{CanonicalPath, EntryName};
+use crate::path::CanonicalPath;
 
-pub const PROTOCOL_VERSION: u16 = 5;
+pub const PROTOCOL_VERSION: u16 = 6;
 /// Protocol identifier label (transport sessions negotiate per-transport TLS ALPN).
-pub const PROTOCOL_PREAMBLE: &[u8] = b"arborsync-v5";
+pub const PROTOCOL_PREAMBLE: &[u8] = b"arborsync-v6";
 /// Maximum control frame (header + bincode body). Larger → disconnect.
 pub const MAX_CONTROL_FRAME: usize = 1024 * 1024;
-pub const MAX_DIR_LIST_PAYLOAD: usize = MAX_CONTROL_FRAME / 4;
 /// One bulk chunk. A larger chunk is refused before the receiver allocates it.
 /// The logical body is the concatenation and may exceed this.
 pub const MAX_BULK_CHUNK: usize = 16 * 1024 * 1024;
@@ -54,11 +52,6 @@ pub struct CheckoutAck {
     pub central: CanonicalPath,
     pub master_root: SubtreeRoot,
 }
-
-/// One entry of a `DirListResponse`. The wire form is
-/// `{ name, kind, node_hash }`; the in-memory form is the variant that fixes
-/// which brand of node hash the entry carries.
-pub type DirEntry = DirChild;
 
 #[derive(
     Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Default,
@@ -197,24 +190,14 @@ pub enum ProtocolMessage {
         checkout_id: String,
         path: CanonicalPath,
         root: SubtreeRoot,
+        seq: u64,
     },
     RootAck {
         checkout_id: String,
         path: CanonicalPath,
         matched: bool,
         master_root: SubtreeRoot,
-    },
-    DirListRequest {
-        checkout_id: String,
-        path: CanonicalPath,
-        after: Option<EntryName>,
-    },
-    DirListResponse {
-        checkout_id: String,
-        path: CanonicalPath,
-        after: Option<EntryName>,
-        entries: Vec<DirEntry>,
-        more: bool,
+        seq: u64,
     },
     FileAnnounce {
         transfer_id: TransferId,
@@ -384,93 +367,6 @@ fn decode_wire<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<(T, usize
     bincode::serde::decode_from_slice(bytes, wire_bincode_config()).map_err(|e| e.to_string())
 }
 
-fn dir_entry_name_bytes(entry: &DirEntry) -> &[u8] {
-    entry.name().as_str().as_bytes()
-}
-
-/// Encoded byte length of a `usize` under `bincode::config::standard()` varint encoding.
-pub(crate) fn bincode_varint_len(n: usize) -> usize {
-    if n < 251 {
-        1
-    } else if n <= u16::MAX as usize {
-        3
-    } else if n <= u32::MAX as usize {
-        5
-    } else {
-        9
-    }
-}
-
-/// Exact encoded byte length of one `DirEntry` (`WireDirChild`) on the wire.
-pub(crate) fn dir_entry_wire_len(entry: &DirEntry) -> usize {
-    let name_len = entry.name().as_str().len();
-    let mode = entry.dir_mode().unwrap_or(0) as usize;
-    bincode_varint_len(name_len) + name_len + 1 + 32 + bincode_varint_len(mode)
-}
-
-/// Exact wire payload length of a `DirListResponse` envelope excluding the
-/// `entries` vec length prefix and entry bytes.
-pub(crate) fn dir_list_fixed_payload_len(
-    checkout_id: &str,
-    path: &CanonicalPath,
-    after: Option<&EntryName>,
-) -> usize {
-    let version_len = bincode_varint_len(PROTOCOL_VERSION as usize);
-    let variant_len = 1; // ProtocolMessage::DirListResponse is discriminant 6 (< 251)
-    let checkout_len = bincode_varint_len(checkout_id.len()) + checkout_id.len();
-    let path_bytes = path.as_str().len();
-    let path_len = bincode_varint_len(path_bytes) + path_bytes;
-    let after_len = match after {
-        None => 1,
-        Some(name) => {
-            let n = name.as_str().len();
-            1 + bincode_varint_len(n) + n
-        }
-    };
-    let more_len = 1;
-    version_len + variant_len + checkout_len + path_len + after_len + more_len
-}
-
-/// One `DirListResponse` that `encode_control` can send.
-pub fn page_dir_list(
-    checkout_id: String,
-    path: CanonicalPath,
-    after: Option<EntryName>,
-    mut entries: Vec<DirEntry>,
-) -> ProtocolMessage {
-    entries.sort_by(|a, b| dir_entry_name_bytes(a).cmp(dir_entry_name_bytes(b)));
-    if let Some(cursor) = &after {
-        let cursor = cursor.as_str().as_bytes();
-        entries.retain(|entry| dir_entry_name_bytes(entry) > cursor);
-    }
-
-    let base = dir_list_fixed_payload_len(&checkout_id, &path, after.as_ref());
-    let mut entries_bytes = 0usize;
-    let mut n = 0usize;
-    for entry in &entries {
-        let next_bytes = entries_bytes + dir_entry_wire_len(entry);
-        let next_n = n + 1;
-        let total = base + bincode_varint_len(next_n) + next_bytes;
-        if total > MAX_DIR_LIST_PAYLOAD {
-            break;
-        }
-        entries_bytes = next_bytes;
-        n = next_n;
-    }
-    if n == 0 && !entries.is_empty() {
-        n = 1;
-    }
-    let more = n < entries.len();
-    entries.truncate(n);
-    ProtocolMessage::DirListResponse {
-        checkout_id,
-        path,
-        after,
-        entries,
-        more,
-    }
-}
-
 pub(crate) fn split_frame(buf: &[u8]) -> Result<(&[u8], usize), FrameError> {
     if buf.len() < 4 {
         return Err(FrameError::Truncated);
@@ -634,103 +530,4 @@ fn take_chunks(buf: &[u8], size: u64) -> Result<(Vec<u8>, usize), FrameError> {
         pos = next;
     }
     Ok((body, pos))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::hash::DirNode;
-
-    #[test]
-    fn dir_list_sizing_matches_encoded_wire_length_across_varint_boundaries() {
-        let path = CanonicalPath::parse("/src/sub").unwrap();
-        for (after, count) in [
-            (None, 0usize),
-            (None, 1),
-            (None, 250),
-            (None, 251),
-            (Some(EntryName::parse("cursor.txt").unwrap()), 300),
-            (Some(EntryName::parse(&"k".repeat(251)).unwrap()), 10),
-        ] {
-            let entries: Vec<DirEntry> = (0..count)
-                .map(|i| match i % 3 {
-                    0 => DirEntry::File {
-                        name: EntryName::parse(&format!("f{i:04}")).unwrap(),
-                        node: FileNode::from_bytes([1; 32]),
-                    },
-                    1 => DirEntry::Directory {
-                        name: EntryName::parse(&format!("d{i:04}")).unwrap(),
-                        mode: 0o040755,
-                        node: DirNode::from_bytes([2; 32]),
-                    },
-                    _ => DirEntry::Symlink {
-                        name: EntryName::parse(&format!("s{i:04}")).unwrap(),
-                        node: FileNode::from_bytes([3; 32]),
-                    },
-                })
-                .collect();
-            let computed = dir_list_fixed_payload_len("src", &path, after.as_ref())
-                + bincode_varint_len(entries.len())
-                + entries.iter().map(dir_entry_wire_len).sum::<usize>();
-            let msg = ProtocolMessage::DirListResponse {
-                checkout_id: "src".into(),
-                path: path.clone(),
-                after: after.clone(),
-                entries,
-                more: true,
-            };
-            let encoded = encode_control(&msg).unwrap();
-            assert_eq!(computed, encoded.len() - 4, "count={count}");
-        }
-    }
-
-    #[test]
-    fn page_dir_list_sets_more_accurately_at_exact_boundary_and_single_oversized_entry() {
-        let path = CanonicalPath::parse("/src").unwrap();
-        // Single entry larger than MAX_DIR_LIST_PAYLOAD still makes progress and sets more=false.
-        let huge_name = EntryName::parse(&"z".repeat(MAX_DIR_LIST_PAYLOAD + 100)).unwrap();
-        let single = vec![DirEntry::File {
-            name: huge_name,
-            node: FileNode::from_bytes([7; 32]),
-        }];
-        let page = page_dir_list("src".into(), path.clone(), None, single);
-        match page {
-            ProtocolMessage::DirListResponse { entries, more, .. } => {
-                assert_eq!(entries.len(), 1);
-                assert!(!more, "single remaining entry must set more=false");
-            }
-            other => panic!("expected DirListResponse, got {other:?}"),
-        }
-
-        // Exact fit vs +1 entry triggers more=true cleanly, and payload stays <= MAX_DIR_LIST_PAYLOAD.
-        let entries: Vec<DirEntry> = (0..10_000)
-            .map(|i| DirEntry::File {
-                name: EntryName::parse(&format!("file_{i:05}.txt")).unwrap(),
-                node: FileNode::from_bytes([3; 32]),
-            })
-            .collect();
-        let first = page_dir_list("src".into(), path.clone(), None, entries.clone());
-        let ProtocolMessage::DirListResponse {
-            entries: first_entries,
-            more,
-            ..
-        } = &first
-        else {
-            panic!("expected DirListResponse");
-        };
-        assert!(*more);
-        let first_len = encode_control(&first).unwrap().len() - 4;
-        assert!(first_len <= MAX_DIR_LIST_PAYLOAD);
-        // Adding one more entry would exceed MAX_DIR_LIST_PAYLOAD.
-        let mut plus_one = first_entries.clone();
-        plus_one.push(entries[first_entries.len()].clone());
-        let overflow_msg = ProtocolMessage::DirListResponse {
-            checkout_id: "src".into(),
-            path,
-            after: None,
-            entries: plus_one,
-            more: true,
-        };
-        assert!(encode_control(&overflow_msg).unwrap().len() - 4 > MAX_DIR_LIST_PAYLOAD);
-    }
 }

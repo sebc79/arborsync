@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::crawl::RescanEntry;
 use crate::hashing::{HashDone, HashKey, HashNeed, HashOutcome, HashPlan};
@@ -7,7 +7,7 @@ use crate::merkle::file_node;
 use crate::meta::{self, FileMetadata};
 use crate::path::CanonicalPath;
 use crate::protocol::ProtocolMessage;
-use crate::storage::{CheckoutId, MetaRow};
+use crate::storage::CheckoutId;
 use crate::watch::LocalEvent;
 
 use super::cycle::DirtyMode;
@@ -58,6 +58,7 @@ impl Slave {
         let mut out = Vec::new();
         let mut staged = Vec::new();
         let mut staged_paths: HashMap<(String, CanonicalPath), FileMetadata> = HashMap::new();
+        let mut touched_checkouts = HashSet::new();
         for done in dones {
             if done.generation != 0 {
                 if self.active_hash_gen.get(&done.key) != Some(&done.generation) {
@@ -75,6 +76,7 @@ impl Slave {
             if !self.checkouts.contains_key(&id) {
                 continue;
             }
+            touched_checkouts.insert(id.clone());
             let key = (id.clone(), path.clone());
             match &done.outcome {
                 HashOutcome::File(found) => {
@@ -143,6 +145,11 @@ impl Slave {
         }
         out.extend(self.commit_staged(staged)?);
         out.extend(self.advance_cycles_to_pending()?);
+        let mut sorted: Vec<String> = touched_checkouts.into_iter().collect();
+        sorted.sort();
+        for ck in sorted {
+            self.maybe_emit_root_report(&ck, &mut out)?;
+        }
         Ok(out)
     }
 
@@ -213,41 +220,6 @@ impl Slave {
             walk.found
                 .insert(path.clone(), RescanEntry { meta, expected });
         }
-    }
-
-    pub(super) fn dispatch_path(
-        &mut self,
-        checkout_id: &str,
-        path: CanonicalPath,
-        mode: DirtyMode,
-    ) -> Result<HashPlan, SlaveError> {
-        let central = self.checkout(checkout_id)?.central.clone();
-        if is_reserved(&central, &path) {
-            return Ok(HashPlan::default());
-        }
-        let host = self.host_for(checkout_id, &path)?;
-        let prev_row = self.meta_row(checkout_id, &path)?;
-        let inspected = meta::inspect_for_hash_with_stat(
-            &host,
-            prev_row.as_ref().map(|r| &r.meta),
-            prev_row.as_ref().and_then(MetaRow::stat_pair),
-        )
-        .map_err(SlaveError::io(&host))?;
-        let previous = prev_row.map(|r| r.meta);
-        let mut staged = Vec::new();
-        let (mut plan, walked) = self.apply_inspected_dirty(
-            checkout_id,
-            path,
-            mode,
-            previous,
-            inspected,
-            &mut staged,
-        )?;
-        plan.send.extend(self.commit_staged(staged)?);
-        if walked {
-            plan.append(self.advance_cycles()?);
-        }
-        Ok(plan)
     }
 
     pub(super) fn announce_new_to_index(

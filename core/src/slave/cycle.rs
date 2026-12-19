@@ -91,6 +91,10 @@ impl CheckoutCycle {
         !self.dirty.is_empty() || !self.rename_hints.is_empty()
     }
 
+    pub(super) fn is_active(&self) -> bool {
+        self.has_pending_work() || !self.hashing.is_empty() || !self.in_flight.is_empty()
+    }
+
     pub(super) fn in_flight_renames(&self) -> usize {
         self.in_flight_renames
     }

@@ -384,9 +384,13 @@ fn tombstone_gc_truncation_falls_back_to_merkle_without_resurrecting_delete() {
         "live entry /src/keep.txt must survive tombstone GC in CHANGE_LOG"
     );
 
-    // Reconnect Alice: SubscribeAck -> GetChanges -> truncated: true -> Merkle fallback!
+    // Reconnect Alice: SubscribeAck -> GetChanges -> truncated: true -> feed snapshot from seq=0!
     let sub_again = alice.subscribe();
-    pump_pair(&sandbox, &mut master, ALICE, &mut alice, vec![sub_again]);
+    let sent = pump_pair(&sandbox, &mut master, ALICE, &mut alice, vec![sub_again]);
+    assert!(
+        sent.iter().any(|m| matches!(m, ProtocolMessage::GetChanges { since_seq: 0, .. })),
+        "truncated GetChanges must trigger a feed snapshot from seq=0: {sent:?}"
+    );
 
     assert!(
         !sandbox.central_exists("src/doomed.txt"),
@@ -1098,4 +1102,225 @@ fn master_open_prunes_removed_peers_and_enforces_tombstone_age_cap() {
     let db = Database::open(&master_db).unwrap();
     let txn = db.begin_read().unwrap();
     assert_eq!(txn.open_table(TOMBSTONES_TBL).unwrap().len().unwrap(), 0);
+}
+
+// =========================================================================
+// Test 7 (Slice A2): Seq-tagged RootReport/RootAck — lagging seq pulls
+//         incrementally (no re-snapshot); same-seq drift triggers feed snapshot from 0
+// =========================================================================
+
+#[test]
+fn root_report_lagging_seq_pulls_incrementally_and_same_seq_drift_resnapshots_from_zero() {
+    let sandbox = SyncSandbox::new();
+    let mut master = two_slave_master(&sandbox, MemoryContent::new());
+
+    let local_alice = sandbox.add_checkout("dev-alice", "src");
+    let cfg_alice = sandbox.write_slave_config(
+        "dev-alice",
+        vec![CheckoutConfig {
+            id: "src".into(),
+            central: "/src".into(),
+            local: local_alice.to_string_lossy().into_owned(),
+        }],
+        vec![format_hex_key(&MASTER_PIN)],
+    );
+    let alice_db = local_alice.parent().unwrap().join("alice-a2.redb");
+    let mut alice = TestSlave::new(
+        Slave::open(
+            LoadedSlave::load(&cfg_alice).unwrap(),
+            RedbStorage::open(&alice_db).unwrap(),
+        )
+        .unwrap(),
+        MemoryContent::new(),
+    );
+
+    master.sub_backup(&[("root", "/")]);
+    let sub = alice.subscribe();
+    pump_pair(&sandbox, &mut master, ALICE, &mut alice, vec![sub]);
+
+    let (_, s1) = commit_file_with(&mut master, BACKUP, "root", "/src/a.txt", b"a-v1", None, None, false);
+    pump_pair(&sandbox, &mut master, ALICE, &mut alice, Vec::new());
+    assert_eq!(fs::read(local_alice.join("a.txt")).unwrap(), b"a-v1");
+    let ck_src = CheckoutId::new("src");
+    assert_eq!(alice.synced_seq("src").unwrap(), s1);
+
+    // 1. Lagging RootReport: Backup commits /src/b.txt (advancing master_seq to s2 > s1).
+    //    Drop master's ChangesAvailable notification so Alice still believes synced_seq == s1,
+    //    then trigger a rescan RootReport at seq=s1.
+    let (_, s2) = commit_file_with(&mut master, BACKUP, "root", "/src/b.txt", b"b-v1", None, None, false);
+    assert!(s2 > s1);
+    let _ = master.poll(ALICE); // discard ChangesAvailable wake-up
+
+    let rescan_msgs = alice.rescan("src").unwrap();
+    let report = rescan_msgs
+        .into_iter()
+        .find(|m| matches!(m, ProtocolMessage::RootReport { seq, .. } if *seq == s1))
+        .expect("rescan must emit RootReport tagged with synced_seq");
+    let ack = match master.handle(ALICE, report).unwrap() {
+        MasterReply::Send(
+            ack @ ProtocolMessage::RootAck {
+                matched: false,
+                seq,
+                ..
+            },
+        ) => {
+            assert_eq!(seq, s2, "RootAck must advertise master_seq");
+            ack
+        }
+        other => panic!("expected unmatched RootAck at s2, got {other:?}"),
+    };
+    let reply = alice.send(ack);
+    assert!(
+        matches!(
+            &reply[..],
+            [ProtocolMessage::GetChanges { checkout_id, since_seq, .. }]
+                if checkout_id == "src" && *since_seq == s1
+        ),
+        "lagging RootAck must pull incrementally from synced_seq={s1}, not re-snapshot from 0: {reply:?}"
+    );
+    let sent = pump_pair(&sandbox, &mut master, ALICE, &mut alice, reply);
+    assert!(
+        !sent.iter().any(|m| matches!(m, ProtocolMessage::GetChanges { since_seq: 0, .. })),
+        "incremental catch-up must not re-snapshot from 0: {sent:?}"
+    );
+    assert_eq!(fs::read(local_alice.join("b.txt")).unwrap(), b"b-v1");
+    assert_eq!(alice.synced_seq("src").unwrap(), s2);
+
+    // 2. Genuine same-seq local drift: remove /src/a.txt from disk and clear its
+    //    LAST_SYNCED row while master stays at s2 (and Alice's synced_seq == s2),
+    //    so rescan updates META + DIR_NODES and emits a mismatched RootReport at seq=s2.
+    fs::remove_file(local_alice.join("a.txt")).unwrap();
+    alice
+        .storage()
+        .write_batch(|batch| {
+            batch.del_last_synced(&ck_src, &p("/src/a.txt"))?;
+            Ok(())
+        })
+        .unwrap();
+
+    let drift_report = alice.rescan("src").unwrap();
+    let sent_drift = pump_pair(&sandbox, &mut master, ALICE, &mut alice, drift_report);
+    assert!(
+        sent_drift
+            .iter()
+            .any(|m| matches!(m, ProtocolMessage::GetChanges { checkout_id, since_seq: 0, .. } if checkout_id == "src")),
+        "same-seq RootAck mismatch must trigger full feed re-snapshot from seq=0: {sent_drift:?}"
+    );
+    assert_eq!(
+        fs::read(local_alice.join("a.txt")).unwrap(),
+        b"a-v1",
+        "feed re-snapshot from seq=0 must restore missing local file"
+    );
+    assert_eq!(fs::read(local_alice.join("b.txt")).unwrap(), b"b-v1");
+    assert_eq!(alice.synced_seq("src").unwrap(), s2);
+
+    // Final RootReport at seq == s2 must match cleanly.
+    let final_report = alice
+        .rescan("src")
+        .unwrap()
+        .into_iter()
+        .find(|m| matches!(m, ProtocolMessage::RootReport { .. }))
+        .expect("RootReport");
+    assert!(matches!(
+        master.handle(ALICE, final_report).unwrap(),
+        MasterReply::Send(ProtocolMessage::RootAck { matched: true, seq, .. }) if seq == s2
+    ));
+}
+
+// =========================================================================
+// Test 8 (Slice A2): `--safe` preview on a lagging slave after tombstone GC
+//         (truncated: true) builds its SyncPlan from a safe feed snapshot
+// =========================================================================
+
+#[test]
+fn safe_mode_previews_truncated_tombstone_gc_via_feed_snapshot() {
+    let sandbox = SyncSandbox::new();
+    let mut master = two_slave_master(&sandbox, MemoryContent::new());
+
+    let local_alice = sandbox.add_checkout("dev-alice", "src");
+    let cfg_alice = sandbox.write_slave_config(
+        "dev-alice",
+        vec![CheckoutConfig {
+            id: "src".into(),
+            central: "/src".into(),
+            local: local_alice.to_string_lossy().into_owned(),
+        }],
+        vec![format_hex_key(&MASTER_PIN)],
+    );
+    let alice_db = local_alice.parent().unwrap().join("alice-safe-trunc.redb");
+
+    master.sub_backup(&[("root", "/")]);
+    {
+        let mut alice = TestSlave::new(
+            Slave::open(
+                LoadedSlave::load(&cfg_alice).unwrap(),
+                RedbStorage::open(&alice_db).unwrap(),
+            )
+            .unwrap(),
+            MemoryContent::new(),
+        );
+        let sub = alice.subscribe();
+        pump_pair(&sandbox, &mut master, ALICE, &mut alice, vec![sub]);
+        let _ = commit_file_with(&mut master, BACKUP, "root", "/src/old.txt", b"old-data", None, None, false);
+        pump_pair(&sandbox, &mut master, ALICE, &mut alice, Vec::new());
+        assert_eq!(fs::read(local_alice.join("old.txt")).unwrap(), b"old-data");
+        master.disconnect(ALICE);
+    }
+
+    // While Alice is offline: delete /src/old.txt, create /src/fresh.txt, and GC tombstones!
+    let old_basis = file_node(&file_meta(b"old-data"));
+    let _ = master
+        .handle(
+            BACKUP,
+            ProtocolMessage::Delete {
+                transfer_id: TransferId(91),
+                checkout_id: "root".into(),
+                path: p("/src/old.txt"),
+                basis: old_basis,
+                base_seq: None,
+                authoritative: false,
+            },
+        )
+        .unwrap();
+    let (_, mseq_after) =
+        commit_file_with(&mut master, BACKUP, "root", "/src/fresh.txt", b"fresh-data", None, None, false);
+    master
+        .storage_handle()
+        .gc_tombstones(mseq_after, TOMBSTONE_MAX_AGE_SECS, 0)
+        .unwrap();
+
+    // Start Alice in `--safe` mode: initial GetChanges(old_seq) gets truncated=true -> safe snapshot from 0!
+    let mut alice = TestSlave::new(
+        Slave::open_with_mode(
+            LoadedSlave::load(&cfg_alice).unwrap(),
+            RedbStorage::open(&alice_db).unwrap(),
+            true,
+        )
+        .unwrap(),
+        MemoryContent::new(),
+    );
+    let sub = alice.subscribe();
+    let sent = pump_pair(&sandbox, &mut master, ALICE, &mut alice, vec![sub]);
+    assert!(alice.safe_plans_ready());
+    assert!(
+        sent.iter()
+            .any(|m| matches!(m, ProtocolMessage::GetChanges { since_seq: 0, .. })),
+        "safe mode must fall back to feed snapshot from seq=0 on truncated response: {sent:?}"
+    );
+    // Must not mutate disk!
+    assert!(local_alice.join("old.txt").exists());
+    assert!(!local_alice.join("fresh.txt").exists());
+
+    let plan = alice
+        .plans(Some("src"))
+        .into_iter()
+        .next()
+        .expect("plan for src");
+    let actions: BTreeMap<CanonicalPath, PlanAction> = plan
+        .entries
+        .iter()
+        .map(|e| (e.path.clone(), e.action))
+        .collect();
+    assert_eq!(actions.get(&p("/src/old.txt")), Some(&PlanAction::DeleteLocal));
+    assert_eq!(actions.get(&p("/src/fresh.txt")), Some(&PlanAction::Pull));
 }

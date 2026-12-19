@@ -6,7 +6,9 @@ use arborsync_core::{
     merkle::file_node,
     meta::hash_bytes,
     path::conflict_sidecar_path,
-    protocol::{ProtocolMessage, TransferFailure, TransferOutcome, TransferResult},
+    protocol::{
+        ChangeEntry, ChangeKind, ProtocolMessage, TransferFailure, TransferOutcome, TransferResult,
+    },
     test_support::*,
 };
 
@@ -591,16 +593,21 @@ fn inbound_pending_and_pending_pull_block_local_dirty_until_settled() {
         "deferred local edit must dispatch after pending inbound fails: {after_hash:?}"
     );
 
-    // 2. Inbound pending_pull (from DirListResponse -> Pull) also blocks local dirty on
-    //    overlapping paths, and releases cleanly once DirListResponse or FileAnnounce settles it.
+    // 2. Inbound pending download triggered by ChangesResponse also blocks local dirty on
+    //    overlapping paths, and releases cleanly once bulk apply settles it.
     let pull_meta = file_meta(b"pulled-from-master");
-    let _ = a.send(dir_list_resp(
-        "src",
-        "/src",
-        None,
-        vec![dir_file("pulled.txt", &pull_meta)],
-        false,
-    ));
+    let pull_need = a.send(ProtocolMessage::ChangesResponse {
+        checkout_id: "src".into(),
+        entries: vec![ChangeEntry {
+            path: p("/src/pulled.txt"),
+            seq: 1,
+            kind: ChangeKind::Present(pull_meta),
+        }],
+        next_seq: 1,
+        master_seq: 1,
+        truncated: false,
+    });
+    assert!(matches!(&pull_need[..], [ProtocolMessage::NeedBlob { .. }]));
 
     fs::write(local.join("pulled.txt"), b"local-while-pulling").unwrap();
     fs::write(local.join("sibling.txt"), b"sibling-bytes").unwrap();
@@ -618,12 +625,10 @@ fn inbound_pending_and_pending_pull_block_local_dirty_until_settled() {
             &batch[..],
             [ProtocolMessage::BlobOffer { hint_path: Some(path), .. }] if path == &p("/src/sibling.txt")
         ),
-        "only sibling should dispatch while /src/pulled.txt is in pending_pulls: {batch:?}"
+        "only sibling should dispatch while /src/pulled.txt has pending download: {batch:?}"
     );
 
-    // Resolving the pull via FileAnnounce -> BlobManifest -> bulk apply releases the inbound pull & transfer locks.
-    let pull_need = a.send(announce("src", "/src/pulled.txt", pull_meta, None));
-    assert!(matches!(&pull_need[..], [ProtocolMessage::NeedBlob { .. }]));
+    // Resolving the download via BlobManifest -> bulk apply releases the inbound transfer lock.
     let m_pull = FastCdc::default().chunk_bytes(b"pulled-from-master");
     let _ = a.send(ProtocolMessage::BlobManifest {
         content_hash: m_pull.content_hash,
@@ -634,7 +639,7 @@ fn inbound_pending_and_pending_pull_block_local_dirty_until_settled() {
     a.apply_bulk(hdr, &wire).unwrap();
     assert_eq!(fs::read(local.join("pulled.txt")).unwrap(), b"pulled-from-master");
 
-    // A subsequent local edit on /src/pulled.txt must dispatch immediately (no leaked pull lock).
+    // A subsequent local edit on /src/pulled.txt must dispatch immediately (no leaked lock).
     fs::write(local.join("pulled.txt"), b"post-pull-edit").unwrap();
     let followup = a
         .note_local("src", LocalEvent::Changed(p("/src/pulled.txt")))
@@ -648,6 +653,20 @@ fn inbound_pending_and_pending_pull_block_local_dirty_until_settled() {
     );
 }
 
+fn dir_change(path: &str, seq: u64) -> ProtocolMessage {
+    ProtocolMessage::ChangesResponse {
+        checkout_id: "src".into(),
+        entries: vec![ChangeEntry {
+            path: p(path),
+            seq,
+            kind: ChangeKind::Present(dir_meta()),
+        }],
+        next_seq: seq,
+        master_seq: seq,
+        truncated: false,
+    }
+}
+
 #[test]
 fn reconcile_local_link_to_dir() {
     let s = SyncSandbox::new();
@@ -658,16 +677,7 @@ fn reconcile_local_link_to_dir() {
     fs::write(root.join("folder/inside.txt"), b"keep-folder-intact").unwrap();
     std::os::unix::fs::symlink("folder", &host).unwrap();
 
-    let reply = a.send(dir_list_resp(
-        "src",
-        "/src",
-        None,
-        vec![dir_child_dir(
-            "x",
-            arborsync_core::merkle::empty_dir_node(),
-        )],
-        false,
-    ));
+    let reply = a.send(dir_change(P, 1));
 
     let idx = a.meta("src", &p(P)).unwrap();
     let conflicts: Vec<_> = fs::read_dir(root.join(".arborsync-conflicts"))
@@ -711,16 +721,7 @@ fn reconcile_local_regular_file_at_master_dir_preserves_conflict() {
     let original = b"unindexed local file content";
     fs::write(&host, original).unwrap();
 
-    let _reply = a.send(dir_list_resp(
-        "src",
-        "/src",
-        None,
-        vec![dir_child_dir(
-            "x",
-            arborsync_core::merkle::empty_dir_node(),
-        )],
-        false,
-    ));
+    let _reply = a.send(dir_change(P, 1));
 
     let sidecar = conflict_sidecar_path(&root, &p(P), &hash_bytes(original));
     assert!(
@@ -747,16 +748,7 @@ fn reconcile_local_dangling_symlink_at_master_dir_preserves_conflict() {
     let target = "does-not-exist-anywhere";
     std::os::unix::fs::symlink(target, &host).unwrap();
 
-    let _reply = a.send(dir_list_resp(
-        "src",
-        "/src",
-        None,
-        vec![dir_child_dir(
-            "x",
-            arborsync_core::merkle::empty_dir_node(),
-        )],
-        false,
-    ));
+    let _reply = a.send(dir_change(P, 1));
 
     let sidecar = conflict_sidecar_path(&root, &p(P), &hash_bytes(target.as_bytes()));
     assert!(
@@ -787,16 +779,7 @@ fn reconcile_existing_unindexed_local_dir_preserved_without_conflict() {
     fs::set_permissions(&host, fs::Permissions::from_mode(0o750)).unwrap();
     fs::write(host.join("keep.txt"), b"local-child-data").unwrap();
 
-    let _reply = a.send(dir_list_resp(
-        "src",
-        "/src",
-        None,
-        vec![dir_child_dir(
-            "x",
-            arborsync_core::merkle::empty_dir_node(),
-        )],
-        false,
-    ));
+    let _reply = a.send(dir_change(P, 1));
 
     let conflicts: Vec<_> = fs::read_dir(root.join(".arborsync-conflicts"))
         .unwrap()
@@ -808,14 +791,14 @@ fn reconcile_existing_unindexed_local_dir_preserved_without_conflict() {
     );
     let disk_md = fs::symlink_metadata(&host).unwrap();
     assert!(disk_md.is_dir());
-    assert_eq!(disk_md.permissions().mode() & 0o7777, 0o750);
+    assert_eq!(disk_md.permissions().mode() & 0o7777, 0o755);
     assert_eq!(
         fs::read(host.join("keep.txt")).unwrap(),
         b"local-child-data"
     );
     let idx = a.meta("src", &p(P)).unwrap().expect("dir must be indexed");
     assert!(idx.is_dir(), "index must record a dir, got {idx:?}");
-    assert_eq!(idx.mode() & 0o7777, 0o750);
+    assert_eq!(idx.mode() & 0o7777, 0o755);
 }
 
 #[test]

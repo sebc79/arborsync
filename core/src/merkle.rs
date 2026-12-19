@@ -1,5 +1,3 @@
-use serde::{Deserialize, Serialize};
-
 use crate::hash::{DirNode, FileNode};
 use crate::meta::{EntryKind, FileMetadata};
 use crate::path::EntryName;
@@ -47,7 +45,7 @@ impl DirChild {
         }
     }
 
-    pub(crate) fn from_wire(
+    pub(crate) fn from_stored(
         kind: EntryKind,
         name: EntryName,
         mode: u32,
@@ -68,46 +66,6 @@ impl DirChild {
                 node: FileNode::from_bytes(node_hash),
             },
         }
-    }
-}
-
-/// Field order is the wire order of `DirEntry` (`spec.md` §11).
-#[derive(Deserialize)]
-#[serde(rename = "DirEntry")]
-struct WireDirChild {
-    name: EntryName,
-    kind: EntryKind,
-    node_hash: [u8; 32],
-    mode: u32,
-}
-
-#[derive(Serialize)]
-#[serde(rename = "DirEntry")]
-struct WireDirChildRef<'a> {
-    name: &'a EntryName,
-    kind: EntryKind,
-    node_hash: &'a [u8; 32],
-    mode: u32,
-}
-
-impl Serialize for DirChild {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let (kind, name, node_hash) = self.parts();
-        let mode = self.dir_mode().unwrap_or(0);
-        WireDirChildRef {
-            name,
-            kind,
-            node_hash,
-            mode,
-        }
-        .serialize(serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for DirChild {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let wire = WireDirChild::deserialize(deserializer)?;
-        Ok(Self::from_wire(wire.kind, wire.name, wire.mode, wire.node_hash))
     }
 }
 
@@ -150,19 +108,9 @@ pub fn dir_node(entries: &[DirChild]) -> DirNode {
     for child in sorted {
         let (kind, name, node_hash) = child.parts();
         let mode = child.dir_mode().unwrap_or(0);
-        hash_dir_entry(&mut hasher, kind, name, mode, node_hash);
+        hash_dir_entry_bytes(&mut hasher, kind, name.as_str().as_bytes(), mode, node_hash);
     }
     DirNode::from_bytes(*hasher.finalize().as_bytes())
-}
-
-pub(crate) fn hash_dir_entry(
-    hasher: &mut blake3::Hasher,
-    kind: EntryKind,
-    name: &EntryName,
-    dir_mode: u32,
-    node: &[u8; 32],
-) {
-    hash_dir_entry_bytes(hasher, kind, name.as_str().as_bytes(), dir_mode, node);
 }
 
 pub(crate) fn hash_dir_entry_bytes(

@@ -1180,7 +1180,7 @@ fn hot_removed_checkout_does_not_abort_in_flight_hash_batch_handle_or_bulk() {
     for msg in [
         announce("src", "/src/late.txt", stale.clone(), None),
         delete_msg("src", "/src/late.txt", file_node(&stale)),
-        root_ack("src", "/src", true, empty_dir_node().into()),
+        root_ack("src", "/src", true, empty_dir_node().into(), 0),
     ] {
         assert!(slave.send(msg).is_empty());
     }

@@ -7,7 +7,7 @@
 //! executed directly by both `arborsync master` and `arborsync slave`.
 
 use crate::hash::{ContentHash, FileNode, SubtreeRoot};
-use crate::merkle::{DirChild, empty_dir_node, file_node};
+use crate::merkle::{empty_dir_node, file_node};
 use crate::meta::{EntryKind, FileMetadata};
 use crate::path::CanonicalPath;
 
@@ -294,106 +294,7 @@ pub fn decide_rename(
 }
 
 // ---------------------------------------------------------------------------
-// 3. Merkle tree reconciliation walk decisions
-// ---------------------------------------------------------------------------
-
-/// How a reconciliation walk resolves a directory mode mismatch when both
-/// slave and master have a directory at the same path.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DirModeAction {
-    /// Apply master's directory mode in place.
-    Pull(u32),
-    /// Slave changed the directory mode locally while master stayed at
-    /// `last_synced`: announce the local directory mode via CAS.
-    Announce,
-}
-
-/// Action taken for one child name while merging a local directory against a
-/// master `DirListResponse` page.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WalkAction {
-    Matched,
-    Recurse,
-    /// Both sides have a directory at this path, but their modes differ.
-    /// Apply/announce the mode change and optionally recurse if child listings
-    /// also differ.
-    SyncDir {
-        mode: DirModeAction,
-        recurse: bool,
-    },
-    Pull,
-    AnnounceCreate,
-    AnnounceCas,
-    /// Master still has the entry at `last_synced`, while the slave deleted it locally.
-    AnnounceDelete,
-    /// Drop the local entry (master deleted it while slave was unchanged).
-    DropLocal,
-}
-
-/// Decide the steady-state reconciliation action for a single child entry.
-pub fn decide_child(
-    slave: Option<&DirChild>,
-    master: Option<&DirChild>,
-    last_synced: Option<FileNode>,
-    local_node: Option<FileNode>,
-) -> WalkAction {
-    match (child_key(slave), child_key(master)) {
-        (None, None) => WalkAction::Matched,
-        (Some(l), Some(r)) if l == r => WalkAction::Matched,
-        (Some((EntryKind::Dir, lmode, lh)), Some((EntryKind::Dir, rmode, rh))) => {
-            if lmode == rmode {
-                WalkAction::Recurse
-            } else {
-                let master_dir_node = file_node(&FileMetadata::directory(0, rmode));
-                let mode = if last_synced == Some(master_dir_node) && local_node != last_synced {
-                    DirModeAction::Announce
-                } else {
-                    DirModeAction::Pull(rmode)
-                };
-                WalkAction::SyncDir {
-                    mode,
-                    recurse: lh != rh,
-                }
-            }
-        }
-        (None, Some(_)) => {
-            if master_file_node(master).is_some() && master_file_node(master) == last_synced {
-                WalkAction::AnnounceDelete
-            } else {
-                WalkAction::Pull
-            }
-        }
-        (Some(_), None) => match last_synced {
-            Some(_) if local_node == last_synced => WalkAction::DropLocal,
-            Some(_) => WalkAction::AnnounceCas,
-            None => WalkAction::AnnounceCreate,
-        },
-        (Some(_), Some(_)) => {
-            if last_synced.is_some() && local_node == last_synced {
-                WalkAction::Pull
-            } else {
-                WalkAction::AnnounceCas
-            }
-        }
-    }
-}
-
-fn child_key(child: Option<&DirChild>) -> Option<(EntryKind, u32, &[u8; 32])> {
-    child.map(|c| {
-        let (kind, _, hash) = c.parts();
-        (kind, c.dir_mode().unwrap_or(0), hash)
-    })
-}
-
-fn master_file_node(child: Option<&DirChild>) -> Option<FileNode> {
-    match child? {
-        DirChild::File { node, .. } | DirChild::Symlink { node, .. } => Some(*node),
-        DirChild::Directory { .. } => None,
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 4. Checkout root comparison & cross-checkout fanout routing
+// 3. Checkout root comparison
 // ---------------------------------------------------------------------------
 
 /// Compare a checkout's reported subtree root against master's.
@@ -420,142 +321,12 @@ pub fn roots_match_for_checkout(
     false
 }
 
-/// How a master rename `from -> to` fans out to a checkout rooted at `central`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RenameFanoutRoute {
-    /// Both `from` and `to` lie strictly inside `central`: forward `Rename`.
-    Rename,
-    /// The source leaves `central`, equals `central`, or encloses `central`:
-    /// fan out `Delete` for `from` (or bottom-up strict descendants of `central`
-    /// when `from` is a directory).
-    DeleteFrom,
-    /// The destination enters `central`, equals `central`, or encloses `central`:
-    /// fan out `FileAnnounce` for `to` (or top-down entries under `central`
-    /// when `to` is a directory).
-    AnnounceTo,
-    /// Neither endpoint overlaps `central` (or `from` and `to` overlap).
-    Skip,
-}
-
-/// Pure 4-case cross-checkout rename routing decision executed by master.
-pub fn route_rename_fanout(
-    central: &CanonicalPath,
-    from: &CanonicalPath,
-    to: &CanonicalPath,
-) -> RenameFanoutRoute {
-    if from == to || from.covers(to) || to.covers(from) {
-        return RenameFanoutRoute::Skip;
-    }
-    let from_covered = central.covers(from);
-    let to_covered = central.covers(to);
-    if from_covered && to_covered && from != central && to != central {
-        RenameFanoutRoute::Rename
-    } else if (from_covered && !to_covered) || from.covers(central) {
-        RenameFanoutRoute::DeleteFrom
-    } else if (!from_covered && to_covered) || to.covers(central) {
-        RenameFanoutRoute::AnnounceTo
-    } else {
-        RenameFanoutRoute::Skip
-    }
-}
-
-/// How a master delete of `path` fans out to a checkout rooted at `central`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DeleteFanoutRoute {
-    /// Checkout is strictly wider than `path`: forward `Delete { path }`.
-    DeletePath,
-    /// Checkout is narrower than or equal to `path`: never delete the checkout
-    /// root itself; emit bottom-up `Delete`s for strict descendants inside
-    /// `central` when deleting a directory.
-    DeleteDescendants,
-    /// Checkout and deleted path are disjoint.
-    Skip,
-}
-
-/// Pure narrower / wider / equal checkout delete routing decision executed by master.
-pub fn route_delete_fanout(central: &CanonicalPath, path: &CanonicalPath) -> DeleteFanoutRoute {
-    if path.covers(central) {
-        DeleteFanoutRoute::DeleteDescendants
-    } else if central.covers(path) {
-        DeleteFanoutRoute::DeletePath
-    } else {
-        DeleteFanoutRoute::Skip
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn p(raw: &str) -> CanonicalPath {
         CanonicalPath::parse(raw).expect("valid canonical path")
-    }
-
-    #[test]
-    fn route_rename_fanout_covers_all_four_cross_checkout_cases() {
-        let src = p("/src");
-        let sub = p("/src/sub");
-        let docs = p("/docs");
-
-        // Both strictly inside /src -> Rename
-        assert_eq!(
-            route_rename_fanout(&src, &p("/src/a.txt"), &p("/src/b.txt")),
-            RenameFanoutRoute::Rename
-        );
-        // Leaves /src into /docs -> DeleteFrom for /src, AnnounceTo for /docs
-        assert_eq!(
-            route_rename_fanout(&src, &p("/src/a.txt"), &p("/docs/a.txt")),
-            RenameFanoutRoute::DeleteFrom
-        );
-        assert_eq!(
-            route_rename_fanout(&docs, &p("/src/a.txt"), &p("/docs/a.txt")),
-            RenameFanoutRoute::AnnounceTo
-        );
-        // Unrelated checkout -> Skip
-        assert_eq!(
-            route_rename_fanout(&sub, &p("/src/a.txt"), &p("/docs/a.txt")),
-            RenameFanoutRoute::Skip
-        );
-        // Directory enclosing narrower checkout /src/sub moves away -> DeleteFrom
-        assert_eq!(
-            route_rename_fanout(&sub, &p("/src"), &p("/bak")),
-            RenameFanoutRoute::DeleteFrom
-        );
-        // Directory moves onto ancestor of narrower checkout /src/sub -> AnnounceTo
-        assert_eq!(
-            route_rename_fanout(&sub, &p("/bak"), &p("/src")),
-            RenameFanoutRoute::AnnounceTo
-        );
-        // Checkout root itself renamed away -> DeleteFrom (never Rename)
-        assert_eq!(
-            route_rename_fanout(&src, &p("/src"), &p("/bak")),
-            RenameFanoutRoute::DeleteFrom
-        );
-        // Invalid overlapping rename -> Skip
-        assert_eq!(
-            route_rename_fanout(&src, &p("/src/a"), &p("/src/a/b")),
-            RenameFanoutRoute::Skip
-        );
-    }
-
-    #[test]
-    fn route_delete_fanout_distinguishes_wider_equal_narrower_and_disjoint() {
-        assert_eq!(
-            route_delete_fanout(&p("/src"), &p("/src/a.txt")),
-            DeleteFanoutRoute::DeletePath
-        );
-        assert_eq!(
-            route_delete_fanout(&p("/src"), &p("/src")),
-            DeleteFanoutRoute::DeleteDescendants
-        );
-        assert_eq!(
-            route_delete_fanout(&p("/src/sub"), &p("/src")),
-            DeleteFanoutRoute::DeleteDescendants
-        );
-        assert_eq!(
-            route_delete_fanout(&p("/docs"), &p("/src/a.txt")),
-            DeleteFanoutRoute::Skip
-        );
     }
 
     #[test]

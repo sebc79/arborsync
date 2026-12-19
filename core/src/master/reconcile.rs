@@ -3,11 +3,8 @@ use std::collections::{HashMap, HashSet};
 use crate::hash::SubtreeRoot;
 use crate::index;
 use crate::keys::format_hex_key;
-use crate::path::{CanonicalPath, EntryName};
-use crate::protocol::{
-    CheckoutAck, CheckoutRef, MAX_DIR_LIST_PAYLOAD, ProtocolMessage, TransferId,
-    dir_list_fixed_payload_len,
-};
+use crate::path::CanonicalPath;
+use crate::protocol::{CheckoutAck, CheckoutRef, ProtocolMessage};
 use crate::rules::roots_match_for_checkout;
 use crate::storage::CheckoutId;
 
@@ -103,21 +100,23 @@ impl Master {
         checkout_id: String,
         path: CanonicalPath,
         root: SubtreeRoot,
+        seq: u64,
     ) -> Result<ProtocolMessage, MasterError> {
         let (session, _) = match self.check_session_path(&peer, &checkout_id, &path, false) {
             Ok(pair) => pair,
             Err(msg) => return Ok(msg),
         };
+        let master_seq = self.master_seq()?;
         let master_root = index::subtree_root(&self.store, &CheckoutId::master(), &path)
             .map_err(MasterError::index)?;
-        let matched = roots_match_for_checkout(
-            &session.central,
-            &path,
-            Some(root),
-            Some(master_root),
-        );
+        let matched = seq == master_seq
+            && roots_match_for_checkout(
+                &session.central,
+                &path,
+                Some(root),
+                Some(master_root),
+            );
         if matched && path == session.central {
-            let master_seq = self.master_seq()?;
             self.store
                 .record_slave_synced_seq(session.slave.as_str(), &checkout_id, master_seq)
                 .map_err(MasterError::index)?;
@@ -128,53 +127,8 @@ impl Master {
             path,
             matched,
             master_root,
+            seq: master_seq,
         })
-    }
-
-    pub(super) fn on_dir_list(
-        &self,
-        peer: [u8; 32],
-        checkout_id: String,
-        path: CanonicalPath,
-        after: Option<EntryName>,
-    ) -> Result<ProtocolMessage, MasterError> {
-        if let Err(msg) = self.check_session_path(&peer, &checkout_id, &path, true) {
-            return Ok(msg);
-        }
-        match self.meta(&path)? {
-            Some(meta) if !meta.is_dir() => {
-                let base_seq = self.store.entry_seq(&path).map_err(MasterError::index)?;
-                Ok(ProtocolMessage::FileAnnounce {
-                    transfer_id: TransferId::NONE,
-                    checkout_id,
-                    path,
-                    new: meta,
-                    basis: None,
-                    basis_meta: None,
-                    base_seq,
-                    authoritative: false,
-                })
-            }
-            _ => {
-                let base_len = dir_list_fixed_payload_len(&checkout_id, &path, after.as_ref());
-                let (entries, more) = index::list_children_page(
-                    &self.store,
-                    &CheckoutId::master(),
-                    &path,
-                    after.as_ref(),
-                    base_len,
-                    MAX_DIR_LIST_PAYLOAD,
-                )
-                .map_err(MasterError::index)?;
-                Ok(ProtocolMessage::DirListResponse {
-                    checkout_id,
-                    path,
-                    after,
-                    entries,
-                    more,
-                })
-            }
-        }
     }
 
     pub(super) fn on_get_changes(
