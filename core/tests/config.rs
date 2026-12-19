@@ -138,6 +138,14 @@ fn omitted_status_interval_defaults_to_5() {
 }
 
 #[test]
+fn omitted_rescan_interval_defaults_to_900() {
+    let master = LoadedMaster::parse(&valid_master()).unwrap();
+    assert_eq!(master.rescan_interval_seconds(), 900);
+    let slave = LoadedSlave::parse(&slave_toml("checkouts = []")).unwrap();
+    assert_eq!(slave.rescan_interval_seconds(), 900);
+}
+
+#[test]
 fn status_interval_0_is_ok() {
     let master = valid_master().replace(
         "watcher_debounce_ms = 200",

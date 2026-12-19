@@ -36,7 +36,7 @@ master_key_path = "/etc/arborsync/master.key"
 db_path = "/var/lib/arborsync/index.redb"
 log_level = "info"                    # error | warn | info | debug | trace
 watcher_debounce_ms = 200             # 200–500
-rescan_interval_seconds = 60          # at least 1
+rescan_interval_seconds = 900         # at least 1
 status_interval_seconds = 5           # 0 disables, max 3600
 max_checkouts_per_slave = 100
 max_connections = 100
@@ -74,7 +74,7 @@ db_path = "/var/cache/arborsync/cache.redb"
 log_level = "info"
 max_checkouts_per_slave = 100         # same name and default as the master
 watcher_debounce_ms = 200
-rescan_interval_seconds = 60          # at least 1
+rescan_interval_seconds = 900         # at least 1
 status_interval_seconds = 5           # 0 disables, max 3600
 # control_socket = "/var/cache/arborsync/control.sock"
 # control_socket_mode = "600"           # octal. Omitted means 600 (owner-only).
@@ -98,7 +98,7 @@ Required: `slave_id`, `master_addr`, `slave_key_path`, `master_public_keys`, `db
 
 `local` paths are created if missing (`0o755`) and canonicalized at `Slave::open`. Config parse expands `~`, resolves existing symlinked ancestors (`resolve_existing_ancestor`), and checks `local_paths_overlap`; `Slave::open` and checkout-add reload canonicalize again and reject `LocalOverlap` on the resolved paths. `id` unique. `central` absolute canonical (see `subscriptions.md`).
 
-Reconnect backoff is hardcoded at 1 s, doubling, cap 60 s. `reconnect_initial_ms`, `reconnect_max_ms`, and the `quic_*` keys from older drafts are not parsed.
+Reconnect backoff is hardcoded at 1 s, doubling, cap 15 s. `reconnect_initial_ms`, `reconnect_max_ms`, and the `quic_*` keys from older drafts are not parsed.
 
 `max_checkouts_per_slave` must be the same idea on both sides. A slave config longer than the master’s limit is `SubscribeReject`ed; validate locally against the slave’s own copy of the setting as a first check.
 

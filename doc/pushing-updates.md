@@ -83,7 +83,7 @@ Log at `info`: connect/disconnect, Subscribe accept/reject, CAS accept/reject co
 
 ```toml
 watcher_debounce_ms = 200
-rescan_interval_seconds = 60
+rescan_interval_seconds = 900
 status_interval_seconds = 5
 
 [tune.hashing]

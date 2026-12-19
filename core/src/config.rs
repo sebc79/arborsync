@@ -147,7 +147,7 @@ fn default_debounce_ms() -> u64 {
 }
 
 fn default_rescan_seconds() -> u64 {
-    60
+    900
 }
 
 fn default_status_seconds() -> u64 {

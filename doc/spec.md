@@ -14,7 +14,7 @@ ArborSync synchronizes a central directory tree (`central_root`) hosted by a sin
 - **Non-goals**: peer-to-peer mesh sync, POSIX hard links, FIFO/socket/device nodes, extended attributes/ACLs, or partial-file locking. Special non-regular/non-dir/non-symlink entries are skipped.
 
 ### 1.2 Transports & Mutual Authentication
-Master and slave communicate over **QUIC** (default) or **TCP with yamux stream multiplexing** (`master.transport = "quic" | "tcp" | "both"`).
+Master and slave communicate over **QUIC** or **TCP with yamux stream multiplexing** (`master.transport = "both" | "quic" | "tcp"`, default `"both"`; `slave.transport = "quic" | "tcp"`, default `"quic"`).
 
 - **TLS 1.3 mTLS with Ed25519 SPKI pinning**: Each node holds a 32-byte Ed25519 keypair (`arborsync keygen`) wrapped in a deterministic self-signed X.509 certificate (`CN=arborsync`, RFC 5280 sentinel validity). Both peers verify the exact raw 32-byte Ed25519 SubjectPublicKeyInfo against configured pinned keys — no CA hierarchy or DNS verification is used.
 - **SNI & ALPN**:
@@ -23,13 +23,13 @@ Master and slave communicate over **QUIC** (default) or **TCP with yamux stream 
   - TCP+yamux ALPN: `arborsync-tcp-v2`
 - **Streams**: Each session opens one long-lived bidirectional **control stream** (length-prefixed `Envelope` frames) and any number of unidirectional **bulk streams** (content-addressed chunk transfers).
 - **Allowlist & Rate Limiting**: Master enforces a live `PeerAllowlist` during the TLS handshake (hot-reloaded on `SIGHUP` or config file change; revoked peers are disconnected immediately) plus per-IP connection attempt rate limiting.
-- **Sleep and wake**: Slaves poll wall-clock vs. monotonic-clock drift every 2 s in both the active session loop and the reconnect backoff loop (exponential backoff from 1 s, capped at 15 s). If `wall_elapsed > mono_elapsed + 5s` (host suspend/wake; backward wall-clock steps do not trigger), the slave closes any stale connection (`host_wake`), resets reconnect backoff to 1 s, reconnects immediately, and queues a local rescan of every checkout.
+- **Sleep and wake**: Slaves run a `WakeDetector` polling wall-clock vs. monotonic-clock drift every 2 s in both the active session loop and the reconnect backoff loop (exponential backoff from 1 s, capped at `MAX_BACKOFF = 15 s`). If `wall_elapsed > mono_elapsed + 5s` (host suspend/wake; backward wall-clock steps do not trigger), the slave closes any stale connection (`host_wake`), resets reconnect backoff to 1 s, reconnects immediately, and queues a local rescan of every checkout (complementing the periodic `rescan_interval_seconds` safety-net walk, default `900`).
 
 ### 1.3 Prefix ACLs & Control Socket
 - Each slave entry in `master.toml` lists one or more `public_keys` and `allowed_prefixes` (canonical paths).
-- On `Subscribe`, master verifies every requested checkout `central` is covered by at least one `allowed_prefixes` entry for the authenticated peer key. If any checkout is denied, master replies `SubscribeReject { reason, denied_centrals }`; the slave filters out denied checkouts and re-subscribes.
+- On `Subscribe { slave_id, checkouts: Vec<CheckoutRef> }` (where `CheckoutRef` is `{ id, central, case_insensitive, conflicts: u64 }`), master verifies every requested checkout `central` is covered by at least one `allowed_prefixes` entry for the authenticated peer key. If any checkout is denied, master replies `SubscribeReject { reason, denied_centrals }`; the slave filters out denied checkouts and re-subscribes.
 - Every subsequent request (`Commit`, `RootReport`, `GetChanges`, and blob hint/source lookups in `BlobOffer`, `NeedBlob`, `NeedChunks`) is verified against the subscribed checkout's `central` prefix and peer `allowed_prefixes`.
-- Both master and slave optionally expose a local Unix domain **control socket** (`control_socket`, `control_socket_mode`) for out-of-band `arborsync status` and `arborsync path` queries.
+- Both master and slave expose a local Unix domain **control socket** (`control_socket`, defaulting to `control.sock` beside `db_path`; `control_socket_mode`, defaulting to `0600`) for out-of-band `arborsync path` queries (and slave `GetPlan` queries). Periodic daemon status summaries are logged every `status_interval_seconds` (default `5`, `0` disables).
 
 ---
 
@@ -45,15 +45,15 @@ All paths on the wire and in storage are `CanonicalPath` strings:
 
 ### 2.2 On-Disk Spelling Preservation
 - Wire paths are always NFC, but host filesystems (especially macOS APFS/HFS+) may store NFD or case-variant filenames.
-- ArborSync preserves on-disk spelling locally: when resolving a canonical path to a host path, it looks up existing directory entries by NFC-equivalent (and, on case-insensitive volumes, case-folded NFC) spelling rather than forcibly renaming existing files.
+- ArborSync preserves on-disk Unicode spelling locally: when resolving a canonical path to a host path, it looks up existing directory entries by NFC-equivalent spelling (with a fast path for ASCII paths) rather than forcibly renaming existing NFD files.
 
 ### 2.3 Case-Insensitivity Detection & Collision Handling
-- At startup (and on checkout registration), each slave probes its checkout root with `pathconf(_PC_CASE_SENSITIVE)` (on macOS/Unix) and reports `case_insensitive: bool` per checkout in `Subscribe`.
+- At startup (and on checkout registration), each slave probes its checkout root with `pathconf(_PC_CASE_SENSITIVE)` on macOS (defaulting to `false` on non-macOS platforms) and reports `case_insensitive: bool` per checkout in `Subscribe`.
 - **Master collision rejection**: Master checks for case-folded NFC sibling collisions (`fold_case_nfc`) on `Commit` (put and rename). If a colliding sibling exists under any subscribed case-insensitive checkout, master rejects the mutation with `TransferFailure::CaseCollision { existing }`.
 - **Slave diversion**: When a case-insensitive slave applies an incoming `ChangeKind::Present` entry whose target collides case-insensitively with a differently-spelled existing sibling on disk, the slave diverts the incoming entry to `<checkout>/.arborsync-conflicts/` rather than silently overwriting the sibling.
 
 ### 2.4 Local Change Detection & macOS FSEvents Catch-Up
-- Both master and slave run filesystem watchers with configurable debounce (`watcher_debounce_ms`) plus periodic rescan (`rescan_interval_seconds`).
+- Both master and slave run filesystem watchers with configurable debounce (`watcher_debounce_ms`, default `200`, range `200..=500`) plus periodic rescan (`rescan_interval_seconds`, default `900`, minimum `1`).
 - On macOS, the FSEvents watcher persists its last processed event ID (`sinceWhen`) in the `FSEVENTS_CURSORS` redb table so daemon restarts catch up on missed filesystem events without a full blind walk.
 
 ---
@@ -67,7 +67,7 @@ Every indexed entry is a typed `FileMetadata` with three variants (`EntryKind`: 
 | --- | --- | --- | --- |
 | `File` | `size: u64`, `mtime_ns: i64`, `mode: u32`, `content_hash: ContentHash` | `0o100000 \| (perm & 0o7777)` | `BLAKE3(file_bytes)` |
 | `Dir` | `mtime_ns: i64`, `mode: u32` | `0o040000 \| (perm & 0o7777)` | zeroed (`[0; 32]`) |
-| `Symlink` | `size: u64`, `mtime_ns: i64`, `mode: u32`, `content_hash: ContentHash` | `0o120777` (constant across OSes) | `BLAKE3(target_bytes)` |
+| `Symlink` | `size: u64`, `mtime_ns: i64`, `content_hash: ContentHash` (constant `mode`) | `0o120777` (constant across OSes) | `BLAKE3(target_bytes)` |
 
 - **Directory mtime exclusion**: POSIX mutates directory `mtime` on every child add, remove, or rename. Directory `mtime_ns` is excluded from `DirMetadata` equality, `FileNode` hashing, Merkle `DirNode` hashing, and CAS comparisons. Only a directory's normalized permission bits (`mode`) participate in identity.
 - Symlinks are never followed when hashing or statting (`lstat` / `O_NOFOLLOW`).
@@ -119,7 +119,7 @@ If `RedbStorage::open` detects a `META_SCHEMA_VERSION = 7` mismatch, it drops an
 Every committed mutation on master (from a slave `Commit`, local watcher, or rescan) advances the monotonic 64-bit `MASTER_SEQ` counter in the same redb write transaction as the index update:
 
 - **Live entries**: `ENTRY_SEQ` maps `path -> seq` for every present entry.
-- **Tombstones**: Deleting (or renaming away) a path writes `TOMBSTONES[path] = seq` (for O(log N) lookup by path) and `TOMBSTONES_BY_SEQ[seq (u64be)] = (deleted_at_secs || path)` (for seq-ordered GC). Recreating a path deletes its rows from both tables.
+- **Tombstones**: Deleting (or renaming away) a path writes `TOMBSTONES[path] = seq` (for O(log N) lookup by path) and `TOMBSTONES_BY_SEQ[seq (u64be)] = (deleted_at_secs (u64le) || path)` (for seq-ordered GC). Recreating a path deletes its rows from both tables.
 - **1:1 compacted change log**: `CHANGE_LOG` maps `seq (u64be) -> path` with strict 1:1 compaction — writing or deleting a path removes any prior `CHANGE_LOG` row for that path before inserting the new `seq`, so each path has at most one row in `CHANGE_LOG` (its current live `ENTRY_SEQ` or active tombstone seq).
 - **Cached `SLAVE_SYNCED_SEQ` & off-path tombstone GC**:
   - Master maintains per-`(peer, checkout_id)` confirmed progress monotonically in memory (updated on converged `RootReport` and sequential `GetChanges` pulls — **zero** durable writes on `GetChanges` or `RootReport`) and flushes dirty/removed entries to `SLAVE_SYNCED_SEQ` on peer disconnect, on a 60 s timer, and at shutdown.
@@ -148,7 +148,7 @@ Master never pushes unbounded per-file queues to slaves. Instead:
 5. While catch-up or a snapshot is in flight (including initial reconnect catch-up), outbound local commits and initial rescans for that checkout wait until catch-up settles so offline local changes under deleted folders never race ahead of master deletes.
 
 ### 4.3 Unified Entry Decision, O(page) Re-Snapshot & Seq-Tagged `RootReport`/`RootAck`
-The pull-based change feed (`GetChanges` / `ChangesResponse`) is the **sole** reconciliation mechanism, and **every** feed entry — whether incremental or from a re-snapshot — is decided by **one** unified rule of `(entry, LAST_SYNCED row, local state)` with no snapshot-specific apply branches:
+The pull-based change feed (`GetChanges` / `ChangesResponse`) is the **sole** reconciliation mechanism, and **every** feed entry — whether incremental or from a re-snapshot — is decided by **one** unified rule (`apply_feed_entry`) of `(entry, LAST_SYNCED row, local state)` with no snapshot-specific apply branches:
 
 - **`ChangeKind::Present(meta)` with `entry.seq > 0 && last_synced.base_seq == Some(entry.seq)`** (master unchanged since this slave synced it): apply nothing; inspect local state and mark dirty to push if local was edited or deleted offline (or refresh `META` if already equal to `last_synced`).
 - **`ChangeKind::Present(meta)` with `entry.seq != last_synced.base_seq`** (master changed it, or slave never synced it): run the standard inbound merge rules (§5.1).
@@ -157,7 +157,7 @@ The pull-based change feed (`GetChanges` / `ChangesResponse`) is the **sole** re
 A slave initiates a **Path-Ordered Re-Snapshot (`since_seq = 0`)** in four cases:
 1. **Initial sync** (`synced_seq == 0`).
 2. **Lagging past tombstone GC**: If `0 < since_seq < oldest_retained_seq`, master replies `ChangesResponse { truncated: true, .. }`, and the slave immediately starts a snapshot from `since_seq = 0, after_path: None`.
-3. **Genuine local drift**: Slaves send seq-tagged `RootReport { checkout_id, path, root, seq: synced_seq, conflicts }`. Master checks `matched = (seq == master_seq && roots_match(root, master_root))` (skipping subtree root lookup when `seq != master_seq`), updates the slave's in-memory per-checkout conflict count, and replies `RootAck { checkout_id, path, matched, seq: master_seq }`.
+3. **Genuine local drift**: Slaves send seq-tagged `RootReport { checkout_id, path, root, seq: synced_seq, conflicts }`. Master checks `matched = (seq == master_seq && roots_match(root, master_root))` (skipping subtree root lookup when `seq != master_seq`), updates the slave's in-memory per-checkout conflict count, and replies `RootAck { checkout_id, path, matched, seq: master_seq }` (no `master_root`).
    - `ack.seq > checkout.synced_seq`: master is ahead; pull incrementally from `synced_seq` (no snapshot).
    - `matched && ack.seq == checkout.synced_seq`: converged; master records `SLAVE_SYNCED_SEQ[(peer, checkout_id)] = master_seq` in memory.
    - `!matched && ack.seq == checkout.synced_seq` while the checkout is idle: initiate a snapshot from `since_seq = 0, after_path: None` (at most once per `seq`).
@@ -226,7 +226,7 @@ Incremental tombstones and snapshot-synthesized deletes follow the exact same ru
   <checkout>/.arborsync-conflicts/<canonical_relative>--<first_16_hex_of_content_hash>
   ```
 - Conflict sidecars live inside the reserved `.arborsync-conflicts` tree and are never synced back to master.
-- **Visibility**: Every conflict file a slave creates is logged at `warn` level with its checkout id and original canonical path, tracked in memory (`conflict_count` and newest 5 original paths — derived directly from `<checkout>/.arborsync-conflicts/` at startup and refreshed on rescan, with no database table), displayed in `SlaveStatus` (`conflicts=<n> recent_conflicts=<p1>,...` when `conflicts > 0`), and reported per checkout to master via `Subscribe` (`CheckoutRef.conflicts`) and `RootReport` (`conflicts`) so `MasterStatus` displays per-slave and per-checkout conflict counts (`conflicts=<n>` and `checkout_conflicts=<ck>:<n>,...`).
+- **Visibility**: Every conflict file a slave creates is logged at `warn` level with its checkout id and original canonical path, tracked in memory (`conflict_count` and newest 5 original paths — derived directly from `<checkout>/.arborsync-conflicts/` at startup and refreshed on rescan, with no database table), displayed in `SlaveStatus` (`conflicts=<n> recent_conflicts=<p1>,...` when `conflicts > 0`), and reported per checkout to master via `Subscribe` (`CheckoutRef.conflicts`) and `RootReport` (`conflicts`, queued when a new conflict is recorded) so `MasterStatus` displays aggregate (`conflicts=<total>`), per-slave (`conflicts=<n>`), and per-checkout (`checkout_conflicts=<ck>:<n>,...`) conflict counts.
 
 ### 5.4 Moves
 Changes do not follow moves. A folder or file move is treated as a delete at the old path plus creates at the new path; offline edits, new files, and deletes under the old path follow §5.2 (offline edits and new files under the old path are preserved in `.arborsync-conflicts/`, nothing is recreated at the old path, and an offline delete inside a moved folder is lost so the file reappears under the new folder).
@@ -305,7 +305,7 @@ Safe mode lets operators preview all pending sync actions before any local file 
 1. **Read-only preview (`arborsync slave --safe`)**:
    - Connects to master, subscribes, and pulls all pending `ChangesResponse` pages without mutating disk, advancing `synced_seq`, or sending any `BlobOffer` or `Commit`.
    - Walks each checkout's local tree and computes a deterministic `SyncPlan` classifying every differing path into one of six actions: `PULL`, `DELETE_LOCAL`, `UPDATE_MODE`, `CONFLICT`, `PUSH_EDIT`, `PUSH_DELETE` (using the same unified §5.1/§5.2 delete-wins and new-file-in-deleted-folder `CONFLICT` rules for both incremental and snapshot feeds).
-   - Computes a deterministic **BLAKE3 plan hash** over `(checkout_id, sorted [(path, action, seq)])` — where `seq` is the master `ChangeEntry.seq` for master-driven entries (`PULL`, `UPDATE_MODE`, `CONFLICT`, tombstone `DELETE_LOCAL`, and `DeferToLocalContent` `PUSH_EDIT`; `None` for snapshot-sweep `DELETE_LOCAL` after tombstone GC) or `LAST_SYNCED.base_seq` for local pushes (`PUSH_EDIT`, `PUSH_DELETE`) — captures each planned path's `Option<StatFingerprint>` (`{ dev, ino, size, mtime_ns, ctime_ns }`), prints the human-readable plan report and hash, persists `SavedSyncPlan { plan_hash, entries, fingerprints }` in `SAVED_PLAN`, and holds the checkout without mutating anything.
+   - Computes a deterministic **BLAKE3 plan hash** over `(checkout_id, sorted [(path, action, seq)])` (domain-tagged `arborsync-plan-v2`, with no global `master_seq`) — where `seq` is the master `ChangeEntry.seq` for master-driven entries (`PULL`, `UPDATE_MODE`, `CONFLICT`, tombstone `DELETE_LOCAL`, and `DeferToLocalContent` `PUSH_EDIT`), `LAST_SYNCED.base_seq` for local edits/deletes of synced entries (`PUSH_EDIT`, `PUSH_DELETE`), or `None` for snapshot-sweep `DELETE_LOCAL` after tombstone GC and unsynced local creates / files in deleted folders — captures each planned path's `Option<StatFingerprint>` (`{ dev, ino, size, mtime_ns, ctime_ns }`), persists `SavedSyncPlan { plan_hash, entries, fingerprints }` in `SAVED_PLAN`, holds each checkout without mutating anything, and once all checkouts are ready prints each plan report and hash to stdout and exits cleanly.
 
 2. **Verified live execution (subsequent `arborsync slave`)**:
    - On startup, if `SAVED_PLAN` contains a saved plan for a checkout, the slave enters `VerifyingSaved` mode: it pulls the checkout's own change feed (`GetChanges` filtered to `checkout.central`) and recomputes a fresh `SyncPlan` and `StatFingerprint` map.

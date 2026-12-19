@@ -253,7 +253,7 @@ ArborSync uses strict TOML configuration (no includes, no templating). See [`doc
 | `transport` | Master / Slave | `"both"` / `"quic"` | Master: `"both"`, `"quic"`, `"tcp"`. Slave: `"quic"`, `"tcp"`. |
 | `log_level` | Both | `"info"` | `error`, `warn`, `info`, `debug`, `trace`. |
 | `watcher_debounce_ms` | Both | `200` | Range `200..=500`. |
-| `rescan_interval_seconds` | Both | `60` | Minimum `1`. Full metadata `stat` walk. |
+| `rescan_interval_seconds` | Both | `900` | Minimum `1`. Full metadata `stat` walk. |
 | `status_interval_seconds` | Both | `5` | `0` disables; max `3600`. |
 | `max_checkouts_per_slave` | Both | `100` | Enforced on both slave and master. |
 | `max_connections` | Master | `100` | Maximum concurrent slave sessions. |
