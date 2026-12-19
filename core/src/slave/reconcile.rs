@@ -334,7 +334,6 @@ impl Slave {
             let gate = if self.safe_mode {
                 Some(PlanGate::Previewing {
                     collected: Vec::new(),
-                    master_seq,
                 })
             } else {
                 self.store
@@ -343,7 +342,6 @@ impl Slave {
                     .map(|saved| PlanGate::VerifyingSaved {
                         saved,
                         collected: Vec::new(),
-                        master_seq,
                     })
             };
             if let Some(gate) = gate {

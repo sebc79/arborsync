@@ -116,12 +116,10 @@ pub(super) enum PlanGate {
     Live,
     Previewing {
         collected: Vec<ChangeEntry>,
-        master_seq: u64,
     },
     VerifyingSaved {
         saved: SavedSyncPlan,
         collected: Vec<ChangeEntry>,
-        master_seq: u64,
     },
     Held {
         plan: SyncPlan,
@@ -137,10 +135,11 @@ impl PlanGate {
         matches!(self, Self::Held { .. })
     }
 
-    fn collecting_mut(&mut self) -> Option<(&mut Vec<ChangeEntry>, &mut u64)> {
+    fn collecting_mut(&mut self) -> Option<&mut Vec<ChangeEntry>> {
         match self {
-            Self::Previewing { collected, master_seq }
-            | Self::VerifyingSaved { collected, master_seq, .. } => Some((collected, master_seq)),
+            Self::Previewing { collected } | Self::VerifyingSaved { collected, .. } => {
+                Some(collected)
+            }
             Self::Live | Self::Held { .. } => None,
         }
     }
@@ -341,7 +340,6 @@ impl Slave {
                 } else if let Ok(Some(saved)) = self.store.saved_plan(&ck.id) {
                     out.push(SyncPlan {
                         checkout_id: id,
-                        master_seq: saved.master_seq,
                         plan_hash: saved.plan_hash,
                         entries: saved.entries,
                         fingerprints: saved.fingerprints,
@@ -358,22 +356,17 @@ impl Slave {
         &self,
         checkout_id: &str,
         master_changes: &[ChangeEntry],
-        master_seq: u64,
         is_snapshot: bool,
     ) -> Result<SyncPlan, SlaveError> {
         let (ck, local, central) = self.checkout_info(checkout_id)?;
-        let read_txn = self.store.begin_read().map_err(SlaveError::index)?;
-        let last_synced_rows: BTreeMap<CanonicalPath, LastSyncedRow> = read_txn
+        let last_synced_rows: BTreeMap<CanonicalPath, LastSyncedRow> = self
+            .store
+            .begin_read()
+            .map_err(SlaveError::index)?
             .range_last_synced(&ck, &central)
             .map_err(SlaveError::index)?
             .into_iter()
             .collect();
-        let indexed_rows: BTreeMap<CanonicalPath, FileMetadata> = read_txn
-            .range_meta(&ck, &central)
-            .map_err(SlaveError::index)?
-            .into_iter()
-            .collect();
-        drop(read_txn);
 
         let mut live_map: BTreeMap<CanonicalPath, FileMetadata> = BTreeMap::new();
         crate::crawl::walk_children(
@@ -416,7 +409,6 @@ impl Slave {
         let mut all_paths: BTreeSet<CanonicalPath> = BTreeSet::new();
         all_paths.extend(changes_by_path.keys().cloned());
         all_paths.extend(live_map.keys().cloned());
-        all_paths.extend(indexed_rows.keys().cloned());
         all_paths.extend(last_synced_rows.keys().cloned());
         all_paths.remove(&central);
 
@@ -431,7 +423,7 @@ impl Slave {
             let base = last_synced_rows.get(&path);
             let remote = changes_by_path.get(&path).copied();
 
-            let action: Option<PlanAction> = match remote {
+            let planned: Option<(PlanAction, Option<u64>)> = match remote {
                 Some(entry) => match &entry.kind {
                     ChangeKind::Deleted => match live {
                         None => None,
@@ -440,11 +432,12 @@ impl Slave {
                                 b.node == file_node(l)
                                     || b.content_hash == Some(l.content_hash())
                             }) || l.is_dir();
-                            Some(if unchanged {
+                            let action = if unchanged {
                                 PlanAction::DeleteLocal
                             } else {
                                 PlanAction::Conflict
-                            })
+                            };
+                            Some((action, Some(entry.seq)))
                         }
                     },
                     ChangeKind::Present(m) => {
@@ -454,10 +447,11 @@ impl Slave {
                                     && b.base_seq.is_none_or(|bs| entry.seq <= bs)
                             });
                         if master_unchanged {
+                            let base_seq = base.and_then(|b| b.base_seq);
                             match live {
-                                None => Some(PlanAction::PushDelete),
+                                None => Some((PlanAction::PushDelete, base_seq)),
                                 Some(l) if file_node(l) == file_node(m) => None,
-                                Some(_) => Some(PlanAction::PushEdit),
+                                Some(_) => Some((PlanAction::PushEdit, base_seq)),
                             }
                         } else if live == Some(m) {
                             None
@@ -475,35 +469,39 @@ impl Slave {
                                 ReplicaAction::Apply => Some(PlanAction::Pull),
                                 ReplicaAction::SidecarThenApply => Some(PlanAction::Conflict),
                             }
+                            .map(|action| (action, Some(entry.seq)))
                         } else {
-                            Some(PlanAction::Pull)
+                            Some((PlanAction::Pull, Some(entry.seq)))
                         }
                     }
                 },
                 None if is_snapshot => match (live, base) {
-                    (Some(l), Some(b)) if b.node == file_node(l) => Some(PlanAction::DeleteLocal),
-                    (Some(_), _) => Some(PlanAction::PushEdit),
+                    (Some(l), Some(b)) if b.node == file_node(l) => {
+                        Some((PlanAction::DeleteLocal, None))
+                    }
+                    (Some(_), _) => Some((PlanAction::PushEdit, base.and_then(|b| b.base_seq))),
                     (None, _) => None,
                 },
                 None => match (live, base) {
-                    (Some(_), None) => Some(PlanAction::PushEdit),
-                    (Some(l), Some(b)) if b.node != file_node(l) => Some(PlanAction::PushEdit),
-                    (None, Some(_)) => Some(PlanAction::PushDelete),
+                    (Some(_), None) => Some((PlanAction::PushEdit, None)),
+                    (Some(l), Some(b)) if b.node != file_node(l) => {
+                        Some((PlanAction::PushEdit, b.base_seq))
+                    }
+                    (None, Some(b)) => Some((PlanAction::PushDelete, b.base_seq)),
                     _ => None,
                 },
             };
 
-            if let Some(action) = action {
+            if let Some((action, seq)) = planned {
                 let host = self.host_for(checkout_id, &path)?;
                 let fp = meta::StatFingerprint::from_path(&host).map_err(SlaveError::io(&host))?;
                 fingerprints.insert(path.clone(), fp);
-                entries.push(PlanEntry { path, action });
+                entries.push(PlanEntry { path, action, seq });
             }
         }
 
         Ok(SyncPlan::build(
             checkout_id.to_string(),
-            master_seq,
             entries,
             fingerprints,
         ))
@@ -1113,9 +1111,8 @@ impl Slave {
         ) {
             FeedEvent::Ignore => return Ok(SlaveStep::Reply(Reply::Send(Vec::new()))),
             FeedEvent::StartSnapshot { target_seq } => {
-                if let Some((collected, ms)) = ck.plan_gate.collecting_mut() {
+                if let Some(collected) = ck.plan_gate.collecting_mut() {
                     collected.clear();
-                    *ms = target_seq;
                 }
                 return Ok(SlaveStep::Reply(Reply::Send(self.start_snapshot(
                     &checkout_id,
@@ -1148,16 +1145,9 @@ impl Slave {
                 if let Some(snap) = ck.snapshot.as_mut() {
                     debug_assert!(snap.safe_only);
                     snap.target_seq = snap.target_seq.max(page.master_seq);
-                    for entry in &page.entries {
-                        match &entry.kind {
-                            ChangeKind::Present(_) => { snap.seen.insert(entry.path.clone()); }
-                            ChangeKind::Deleted => { snap.seen.remove(&entry.path); }
-                        }
-                    }
                 }
-                if let Some((collected, ms)) = ck.plan_gate.collecting_mut() {
+                if let Some(collected) = ck.plan_gate.collecting_mut() {
                     collected.extend(page.entries);
-                    *ms = (*ms).max(page.master_seq);
                 }
                 last_next = page.next_seq;
                 last_master = last_master.max(page.master_seq);
@@ -1202,12 +1192,8 @@ impl Slave {
             PlanGate::Live,
         );
         match prev {
-            PlanGate::Previewing {
-                collected,
-                master_seq: ms,
-            } => {
-                let plan =
-                    self.compute_plan(checkout_id, &collected, ms.max(master_seq), is_snapshot)?;
+            PlanGate::Previewing { collected } => {
+                let plan = self.compute_plan(checkout_id, &collected, is_snapshot)?;
                 let ck_id = self.checkout(checkout_id)?.id.clone();
                 self.store
                     .set_saved_plan(&ck_id, &plan.to_saved())
@@ -1215,13 +1201,8 @@ impl Slave {
                 self.checkouts.get_mut(checkout_id).unwrap().plan_gate = PlanGate::Held { plan };
                 Ok(SlaveStep::Reply(Reply::Send(Vec::new())))
             }
-            PlanGate::VerifyingSaved {
-                saved,
-                collected,
-                master_seq: ms,
-            } => {
-                let eff_seq = ms.max(master_seq);
-                let fresh = self.compute_plan(checkout_id, &collected, eff_seq, is_snapshot)?;
+            PlanGate::VerifyingSaved { saved, collected } => {
+                let fresh = self.compute_plan(checkout_id, &collected, is_snapshot)?;
                 let ck_id = self.checkout(checkout_id)?.id.clone();
                 if saved.matches(&fresh) {
                     self.store
@@ -1237,7 +1218,7 @@ impl Slave {
                             ck.snapshot = Some(SnapshotState {
                                 seen: HashSet::new(),
                                 absent_synced: Vec::new(),
-                                target_seq: eff_seq,
+                                target_seq: master_seq,
                                 safe_only: false,
                             });
                         }
@@ -1245,8 +1226,8 @@ impl Slave {
                             checkout_id,
                             vec![FeedPage {
                                 entries: collected,
-                                next_seq: eff_seq,
-                                master_seq: eff_seq,
+                                next_seq: master_seq,
+                                master_seq,
                             }],
                             Vec::new(),
                         )?
@@ -1256,7 +1237,7 @@ impl Slave {
                             vec![FeedPage {
                                 entries: collected,
                                 next_seq,
-                                master_seq: eff_seq,
+                                master_seq,
                             }],
                             Vec::new(),
                         )?

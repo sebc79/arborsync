@@ -95,7 +95,7 @@ All hashes are 32-byte BLAKE3 digests, strongly typed in memory (`ContentHash`, 
   - Empty directory hash is `BLAKE3("")`.
 
 ### 3.3 `StatFingerprint` & Racy-Clean Rule
-Each `META` row (`MetaRow`, schema v5) stores `FileMetadata`, an optional POSIX `StatFingerprint { dev, ino, size, mtime_ns, ctime_ns }`, and `observed_at_ns: i64`.
+Each `META` row (`MetaRow`, schema v6) stores `FileMetadata`, an optional POSIX `StatFingerprint { dev, ino, size, mtime_ns, ctime_ns }`, and `observed_at_ns: i64`.
 
 During rescans and event inspection, ArborSync skips re-hashing a regular file only when:
 1. All five `StatFingerprint` fields match the cached row, **and**
@@ -103,13 +103,13 @@ During rescans and event inspection, ArborSync skips re-hashing a regular file o
 
 Symlinks are always re-read (`readlink`) because target strings are tiny and fast.
 
-### 3.4 Storage & Schema v5
+### 3.4 Storage & Schema v6
 State is stored in an embedded **redb** database (`index.redb` on master, `cache.redb` on slave), partitioned by `CheckoutId` (`""` on master, checkout id on slave):
 
 - **Index tables**: `META`, `DIR_NODES`, `CHILDREN`, `CONTENT_INDEX` (maps `(checkout_id, content_hash, path)` directly to live installed files on disk).
 - **Sync-state tables**: `LAST_SYNCED`, `FSEVENTS_CURSORS`, `SYNCED_SEQ`, `SAVED_PLAN` (slave); `MASTER_SEQ` (stores `seq` and `oldest_retained_seq`), `ENTRY_SEQ`, `TOMBSTONES`, `CHANGE_LOG`, `SLAVE_SYNCED_SEQ` (master).
 
-If `RedbStorage::open` detects a `META_SCHEMA_VERSION = 5` mismatch, it drops and recreates all database tables cleanly and rebuilds the index from disk without migrations.
+If `RedbStorage::open` detects a `META_SCHEMA_VERSION = 6` mismatch, it drops and recreates all database tables cleanly and rebuilds the index from disk without migrations.
 
 ---
 
@@ -290,9 +290,9 @@ Safe mode lets operators preview all pending sync actions before any local file 
 1. **Read-only preview (`arborsync slave --safe`)**:
    - Connects to master, subscribes, and pulls all pending `ChangesResponse` pages without mutating disk, advancing `synced_seq`, or sending any `BlobOffer` or `Commit`.
    - Walks each checkout's local tree and computes a deterministic `SyncPlan` classifying every differing path into one of six actions: `PULL`, `DELETE_LOCAL`, `UPDATE_MODE`, `CONFLICT`, `PUSH_EDIT`, `PUSH_DELETE`.
-   - Computes a deterministic **BLAKE3 plan hash** over `(checkout_id, master_seq, sorted [(path, action)])`, captures each planned path's `Option<StatFingerprint>` (`{ dev, ino, size, mtime_ns, ctime_ns }`), prints the human-readable plan report and hash, persists `SavedSyncPlan { master_seq, plan_hash, entries, fingerprints }` in `SAVED_PLAN`, and holds the checkout without mutating anything.
+   - Computes a deterministic **BLAKE3 plan hash** over `(checkout_id, sorted [(path, action, seq)])` — where `seq` is the master `ChangeEntry.seq` for master-driven entries (`PULL`, `UPDATE_MODE`, `CONFLICT`, tombstone `DELETE_LOCAL`, and `DeferToLocalContent` `PUSH_EDIT`; `None` for snapshot-sweep `DELETE_LOCAL` after tombstone GC) or `LAST_SYNCED.base_seq` for local pushes (`PUSH_EDIT`, `PUSH_DELETE`) — captures each planned path's `Option<StatFingerprint>` (`{ dev, ino, size, mtime_ns, ctime_ns }`), prints the human-readable plan report and hash, persists `SavedSyncPlan { plan_hash, entries, fingerprints }` in `SAVED_PLAN`, and holds the checkout without mutating anything.
 
 2. **Verified live execution (subsequent `arborsync slave`)**:
-   - On startup, if `SAVED_PLAN` contains a saved plan for a checkout, the slave enters `VerifyingSaved` mode: it pulls the current changes from master and recomputes a fresh `SyncPlan` and `StatFingerprint` map.
-   - **Match**: If `saved.master_seq == fresh.master_seq`, `saved.plan_hash == fresh.plan_hash`, and all `StatFingerprint` entries match, the slave clears `SAVED_PLAN`, transitions to `Live`, and executes the sync.
-   - **Drift**: If either master (`master_seq`) or any local file changed since the `--safe` preview, the slave logs a warning with the updated plan, refreshes `SAVED_PLAN`, and **holds** the checkout without mutating disk until the operator re-reviews.
+   - On startup, if `SAVED_PLAN` contains a saved plan for a checkout, the slave enters `VerifyingSaved` mode: it pulls the checkout's own change feed (`GetChanges` filtered to `checkout.central`) and recomputes a fresh `SyncPlan` and `StatFingerprint` map.
+   - **Match**: If `saved.plan_hash == fresh.plan_hash` and `saved.fingerprints == fresh.fingerprints`, the slave clears `SAVED_PLAN`, transitions to `Live`, and executes the sync. Writes outside the checkout that advance master's global `master_seq` without touching paths in `checkout.central` do **not** invalidate the saved plan.
+   - **Drift**: If any planned path changed on master (new per-entry `seq` or changed action) or locally (`StatFingerprint`), or if any new change appeared inside the checkout since the `--safe` preview, the slave logs a warning with the updated plan, refreshes `SAVED_PLAN`, and **holds** the checkout without mutating disk until the operator re-reviews.

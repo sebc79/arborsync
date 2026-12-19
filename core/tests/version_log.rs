@@ -515,7 +515,7 @@ fn safe_mode_previews_without_mutating_executes_when_unchanged_and_holds_on_drif
 
     // Seed /src/to_delete.txt and /src/remote_new.txt on master, then delete /src/to_delete.txt.
     let (_, s1) = commit_file_with(&mut master, BACKUP, "root", "/src/to_delete.txt", b"old", None, None);
-    let (_, _) = commit_file_with(&mut master, BACKUP, "root", "/src/remote_new.txt", b"new-from-master", None, None);
+    let (_, s_remote) = commit_file_with(&mut master, BACKUP, "root", "/src/remote_new.txt", b"new-from-master", None, None);
 
     // Prepare Alice's checkout & persistent redb database.
     let local_alice = sandbox.add_checkout("dev-alice", "src");
@@ -590,15 +590,14 @@ fn safe_mode_previews_without_mutating_executes_when_unchanged_and_holds_on_drif
             .iter()
             .find(|pl| pl.checkout_id == "src")
             .expect("plan for src");
-        assert_eq!(plan.master_seq, mseq_preview);
-        let actions: BTreeMap<CanonicalPath, PlanAction> = plan
+        let actions: BTreeMap<CanonicalPath, (PlanAction, Option<u64>)> = plan
             .entries
             .iter()
-            .map(|e| (e.path.clone(), e.action))
+            .map(|e| (e.path.clone(), (e.action, e.seq)))
             .collect();
-        assert_eq!(actions.get(&p("/src/remote_new.txt")), Some(&PlanAction::Pull));
-        assert_eq!(actions.get(&p("/src/to_delete.txt")), Some(&PlanAction::DeleteLocal));
-        assert_eq!(actions.get(&p("/src/local_edit.txt")), Some(&PlanAction::PushEdit));
+        assert_eq!(actions.get(&p("/src/remote_new.txt")), Some(&(PlanAction::Pull, Some(s_remote))));
+        assert_eq!(actions.get(&p("/src/to_delete.txt")), Some(&(PlanAction::DeleteLocal, Some(mseq_preview))));
+        assert_eq!(actions.get(&p("/src/local_edit.txt")), Some(&(PlanAction::PushEdit, None)));
 
         let report = plan.format_report();
         assert!(report.contains("PULL /src/remote_new.txt"));
@@ -646,7 +645,11 @@ fn safe_mode_previews_without_mutating_executes_when_unchanged_and_holds_on_drif
             .saved_plan(&ck_src)
             .unwrap()
             .expect("updated saved plan");
-        assert_eq!(updated.master_seq, mseq_drifted);
+        assert!(updated.entries.iter().any(|e| {
+            e.path == p("/src/extra.txt")
+                && e.action == PlanAction::Pull
+                && e.seq == Some(mseq_drifted)
+        }));
         assert_ne!(updated.plan_hash, saved_hash);
         master.disconnect(ALICE);
     }
@@ -1421,13 +1424,13 @@ fn safe_mode_previews_truncated_tombstone_gc_via_feed_snapshot() {
         .into_iter()
         .next()
         .expect("plan for src");
-    let actions: BTreeMap<CanonicalPath, PlanAction> = plan
+    let actions: BTreeMap<CanonicalPath, (PlanAction, Option<u64>)> = plan
         .entries
         .iter()
-        .map(|e| (e.path.clone(), e.action))
+        .map(|e| (e.path.clone(), (e.action, e.seq)))
         .collect();
-    assert_eq!(actions.get(&p("/src/old.txt")), Some(&PlanAction::DeleteLocal));
-    assert_eq!(actions.get(&p("/src/fresh.txt")), Some(&PlanAction::Pull));
+    assert_eq!(actions.get(&p("/src/old.txt")), Some(&(PlanAction::DeleteLocal, None)));
+    assert_eq!(actions.get(&p("/src/fresh.txt")), Some(&(PlanAction::Pull, Some(mseq_after))));
 }
 
 // =========================================================================
@@ -1651,4 +1654,202 @@ fn pipelined_get_changes_buffers_out_of_order_windows_and_converges_root() {
         None,
         "tombstone must be GC'd once RootReport confirms catch-up"
     );
+}
+
+// =========================================================================
+// Test 10 (Slice S4): `--safe` drift is per planned path & checkout-scoped:
+//   - write outside checkout on master -> matches & executes cleanly
+//   - write to planned path on master (same Pull action, new seq) -> holds
+//   - new write inside checkout on unplanned path -> holds
+// =========================================================================
+
+#[test]
+fn safe_mode_ignores_outside_checkout_writes_and_holds_on_planned_seq_or_in_checkout_drift() {
+    let sandbox = SyncSandbox::new();
+    let mut master = two_slave_master(&sandbox, MemoryContent::new());
+    master.sub_backup(&[("root", "/")]);
+
+    let local_alice = sandbox.add_checkout("dev-alice", "src");
+    let cfg_alice = sandbox.write_slave_config(
+        "dev-alice",
+        vec![CheckoutConfig {
+            id: "src".into(),
+            central: "/src".into(),
+            local: local_alice.to_string_lossy().into_owned(),
+        }],
+        vec![format_hex_key(&MASTER_PIN)],
+    );
+    let alice_db = local_alice.parent().unwrap().join("alice-s4.redb");
+    let ck_src = CheckoutId::new("src");
+
+    // Seed and sync initial files so Alice has synced_seq > 0 and LAST_SYNCED base_seq rows.
+    let (_, s_existing) =
+        commit_file_with(&mut master, BACKUP, "root", "/src/existing.txt", b"v0", None, None);
+    let (_, s_del_local) =
+        commit_file_with(&mut master, BACKUP, "root", "/src/to_del.txt", b"bye", None, None);
+    {
+        let mut alice = TestSlave::new(
+            Slave::open(
+                LoadedSlave::load(&cfg_alice).unwrap(),
+                RedbStorage::open(&alice_db).unwrap(),
+            )
+            .unwrap(),
+            MemoryContent::new(),
+        );
+        let sub = alice.subscribe();
+        pump_pair(&sandbox, &mut master, ALICE, &mut alice, vec![sub]);
+        let crawl = alice.finish_crawl().unwrap();
+        pump_pair(&sandbox, &mut master, ALICE, &mut alice, crawl);
+        assert_eq!(fs::read(local_alice.join("existing.txt")).unwrap(), b"v0");
+        assert_eq!(fs::read(local_alice.join("to_del.txt")).unwrap(), b"bye");
+        assert!(alice.synced_seq("src").unwrap() >= s_del_local);
+        master.disconnect(ALICE);
+    }
+
+    // While Alice is offline: master adds /src/remote_pull.txt, Alice edits existing.txt & deletes to_del.txt.
+    let (_, s_pull1) =
+        commit_file_with(&mut master, BACKUP, "root", "/src/remote_pull.txt", b"v1", None, None);
+    fs::write(local_alice.join("existing.txt"), b"local-v1").unwrap();
+    fs::remove_file(local_alice.join("to_del.txt")).unwrap();
+
+    // 1. Run --safe preview.
+    let saved_hash1 = {
+        let mut alice = TestSlave::new(
+            Slave::open_with_mode(
+                LoadedSlave::load(&cfg_alice).unwrap(),
+                RedbStorage::open(&alice_db).unwrap(),
+                true,
+            )
+            .unwrap(),
+            MemoryContent::new(),
+        );
+        let sub = alice.subscribe();
+        let sent = pump_pair(&sandbox, &mut master, ALICE, &mut alice, vec![sub]);
+        assert!(alice.safe_plans_ready());
+        assert!(!sent.iter().any(|m| matches!(m, ProtocolMessage::Commit { .. })));
+        let plan = alice.plans(Some("src")).into_iter().next().expect("plan");
+        let entries: BTreeMap<CanonicalPath, (PlanAction, Option<u64>)> =
+            plan.entries.iter().map(|e| (e.path.clone(), (e.action, e.seq))).collect();
+        assert_eq!(entries.get(&p("/src/remote_pull.txt")), Some(&(PlanAction::Pull, Some(s_pull1))));
+        assert_eq!(entries.get(&p("/src/existing.txt")), Some(&(PlanAction::PushEdit, Some(s_existing))));
+        assert_eq!(entries.get(&p("/src/to_del.txt")), Some(&(PlanAction::PushDelete, Some(s_del_local))));
+        master.disconnect(ALICE);
+        plan.plan_hash
+    };
+
+    // 2. Drift Case A: overwrite planned path /src/remote_pull.txt (action is STILL Pull, new seq) -> HOLDS!
+    let (_, s_pull2) = commit_file_with(
+        &mut master,
+        BACKUP,
+        "root",
+        "/src/remote_pull.txt",
+        b"v2",
+        None,
+        Some(s_pull1),
+    );
+    assert!(s_pull2 > s_pull1);
+    let saved_hash2 = {
+        let mut alice = TestSlave::new(
+            Slave::open_with_mode(
+                LoadedSlave::load(&cfg_alice).unwrap(),
+                RedbStorage::open(&alice_db).unwrap(),
+                false,
+            )
+            .unwrap(),
+            MemoryContent::new(),
+        );
+        let sub = alice.subscribe();
+        let sent = pump_pair(&sandbox, &mut master, ALICE, &mut alice, vec![sub]);
+        assert!(
+            alice.is_held("src"),
+            "overwrite of planned Pull path at a newer seq must hold even though action is still Pull"
+        );
+        assert!(!sent.iter().any(|m| matches!(m, ProtocolMessage::Commit { .. })));
+        assert!(!local_alice.join("remote_pull.txt").exists());
+        let updated = alice.storage().saved_plan(&ck_src).unwrap().expect("updated saved plan");
+        assert_ne!(updated.plan_hash, saved_hash1);
+        assert!(updated.entries.iter().any(|e| {
+            e.path == p("/src/remote_pull.txt")
+                && e.action == PlanAction::Pull
+                && e.seq == Some(s_pull2)
+        }));
+        master.disconnect(ALICE);
+        updated.plan_hash
+    };
+
+    // 3. Drift Case B: new write INSIDE checkout on an unplanned path (/src/unplanned.txt) -> HOLDS!
+    let (_, s_unplanned) =
+        commit_file_with(&mut master, BACKUP, "root", "/src/unplanned.txt", b"new", None, None);
+    assert!(s_unplanned > s_pull2);
+    {
+        let mut alice = TestSlave::new(
+            Slave::open_with_mode(
+                LoadedSlave::load(&cfg_alice).unwrap(),
+                RedbStorage::open(&alice_db).unwrap(),
+                false,
+            )
+            .unwrap(),
+            MemoryContent::new(),
+        );
+        let sub = alice.subscribe();
+        let sent = pump_pair(&sandbox, &mut master, ALICE, &mut alice, vec![sub]);
+        assert!(
+            alice.is_held("src"),
+            "new write inside checkout on unplanned path must hold"
+        );
+        assert!(!sent.iter().any(|m| matches!(m, ProtocolMessage::Commit { .. })));
+        assert!(!local_alice.join("unplanned.txt").exists());
+        let updated = alice.storage().saved_plan(&ck_src).unwrap().expect("updated saved plan");
+        assert_ne!(updated.plan_hash, saved_hash2);
+        assert!(updated.entries.iter().any(|e| {
+            e.path == p("/src/unplanned.txt")
+                && e.action == PlanAction::Pull
+                && e.seq == Some(s_unplanned)
+        }));
+        master.disconnect(ALICE);
+    }
+
+    // 4. No-drift Case C: write OUTSIDE checkout (/other/unrelated.txt) advances global master_seq ->
+    //                     MUST MATCH SAVED_PLAN and execute cleanly!
+    let (_, s_outside) = commit_file_with(
+        &mut master,
+        BACKUP,
+        "root",
+        "/other/unrelated.txt",
+        b"outside-checkout",
+        None,
+        None,
+    );
+    assert!(s_outside > s_unplanned);
+    {
+        let mut alice = TestSlave::new(
+            Slave::open_with_mode(
+                LoadedSlave::load(&cfg_alice).unwrap(),
+                RedbStorage::open(&alice_db).unwrap(),
+                false,
+            )
+            .unwrap(),
+            MemoryContent::new(),
+        );
+        let sub = alice.subscribe();
+        let _ = pump_pair(&sandbox, &mut master, ALICE, &mut alice, vec![sub]);
+        let crawl = alice.finish_crawl().unwrap();
+        let _ = pump_pair(&sandbox, &mut master, ALICE, &mut alice, crawl);
+
+        assert!(
+            !alice.is_held("src"),
+            "write outside checkout (/other/unrelated.txt) must NOT invalidate /src saved plan"
+        );
+        assert!(
+            alice.storage().saved_plan(&ck_src).unwrap().is_none(),
+            "SAVED_PLAN must be cleared once live sync starts"
+        );
+        assert_eq!(fs::read(local_alice.join("remote_pull.txt")).unwrap(), b"v2");
+        assert_eq!(fs::read(local_alice.join("unplanned.txt")).unwrap(), b"new");
+        assert_eq!(sandbox.read_central("src/existing.txt"), b"local-v1");
+        assert!(
+            !sandbox.central_exists("src/to_del.txt"),
+            "local delete must be pushed to master after plan matches"
+        );
+    }
 }

@@ -41,13 +41,13 @@ impl fmt::Display for PlanAction {
 pub struct PlanEntry {
     pub path: CanonicalPath,
     pub action: PlanAction,
+    pub seq: Option<u64>,
 }
 
-/// Computed sync plan for a single checkout at `master_seq`.
+/// Computed sync plan for a single checkout.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncPlan {
     pub checkout_id: String,
-    pub master_seq: u64,
     pub plan_hash: [u8; 32],
     pub entries: Vec<PlanEntry>,
     pub fingerprints: BTreeMap<CanonicalPath, Option<StatFingerprint>>,
@@ -56,16 +56,14 @@ pub struct SyncPlan {
 impl SyncPlan {
     pub fn build(
         checkout_id: String,
-        master_seq: u64,
         mut entries: Vec<PlanEntry>,
         fingerprints: BTreeMap<CanonicalPath, Option<StatFingerprint>>,
     ) -> Self {
         entries.sort();
         entries.dedup();
-        let plan_hash = compute_plan_hash(&checkout_id, master_seq, &entries);
+        let plan_hash = compute_plan_hash(&checkout_id, &entries);
         Self {
             checkout_id,
-            master_seq,
             plan_hash,
             entries,
             fingerprints,
@@ -82,7 +80,6 @@ impl SyncPlan {
 
     pub fn to_saved(&self) -> SavedSyncPlan {
         SavedSyncPlan {
-            master_seq: self.master_seq,
             plan_hash: self.plan_hash,
             entries: self.entries.clone(),
             fingerprints: self.fingerprints.clone(),
@@ -93,9 +90,8 @@ impl SyncPlan {
         let mut out = String::new();
         let _ = writeln!(
             out,
-            "plan checkout={} master_seq={} entries={}",
+            "plan checkout={} entries={}",
             self.checkout_id,
-            self.master_seq,
             self.entries.len()
         );
         let mut pulls = 0usize;
@@ -127,7 +123,6 @@ impl SyncPlan {
 /// Persisted plan saved in redb (`SAVED_PLAN`) by `arborsync slave --safe`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedSyncPlan {
-    pub master_seq: u64,
     pub plan_hash: [u8; 32],
     pub entries: Vec<PlanEntry>,
     pub fingerprints: BTreeMap<CanonicalPath, Option<StatFingerprint>>,
@@ -135,9 +130,7 @@ pub struct SavedSyncPlan {
 
 impl SavedSyncPlan {
     pub fn matches(&self, fresh: &SyncPlan) -> bool {
-        self.master_seq == fresh.master_seq
-            && self.plan_hash == fresh.plan_hash
-            && self.fingerprints == fresh.fingerprints
+        self.plan_hash == fresh.plan_hash && self.fingerprints == fresh.fingerprints
     }
 
     pub fn hash_hex(&self) -> String {
@@ -145,17 +138,22 @@ impl SavedSyncPlan {
     }
 }
 
-pub fn compute_plan_hash(checkout_id: &str, master_seq: u64, entries: &[PlanEntry]) -> [u8; 32] {
+pub fn compute_plan_hash(checkout_id: &str, entries: &[PlanEntry]) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"arborsync-plan-v1\0");
+    hasher.update(b"arborsync-plan-v2\0");
     hasher.update(checkout_id.as_bytes());
     hasher.update(&[0]);
-    hasher.update(&master_seq.to_le_bytes());
     for entry in entries {
         hasher.update(entry.action.as_str().as_bytes());
         hasher.update(&[0]);
         hasher.update(entry.path.as_str().as_bytes());
         hasher.update(&[0]);
+        if let Some(seq) = entry.seq {
+            hasher.update(&[1]);
+            hasher.update(&seq.to_le_bytes());
+        } else {
+            hasher.update(&[0]);
+        }
     }
     *hasher.finalize().as_bytes()
 }
@@ -168,4 +166,72 @@ fn encode_hex(bytes: &[u8]) -> String {
         out.push(HEX[(b & 0x0f) as usize] as char);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(s: &str) -> CanonicalPath {
+        CanonicalPath::parse(s).unwrap()
+    }
+
+    fn fp(ino: u64) -> StatFingerprint {
+        StatFingerprint {
+            dev: 1,
+            ino,
+            size: 10,
+            mtime_ns: 100,
+            ctime_ns: 100,
+        }
+    }
+
+    #[test]
+    fn plan_hash_and_matches_track_per_entry_seq_and_fingerprints() {
+        let base_entries = vec![
+            PlanEntry { path: p("/src/a.txt"), action: PlanAction::Pull, seq: Some(3) },
+            PlanEntry { path: p("/src/b.txt"), action: PlanAction::PushEdit, seq: Some(1) },
+            PlanEntry { path: p("/src/c.txt"), action: PlanAction::DeleteLocal, seq: None },
+        ];
+        let mut fps = BTreeMap::new();
+        fps.insert(p("/src/a.txt"), None);
+        fps.insert(p("/src/b.txt"), Some(fp(10)));
+        fps.insert(p("/src/c.txt"), Some(fp(20)));
+
+        let plan = SyncPlan::build("src".into(), base_entries.clone(), fps.clone());
+        let saved = plan.to_saved();
+
+        // Identical entries (even unsorted input) and fingerprints match.
+        let reversed: Vec<PlanEntry> = base_entries.iter().rev().cloned().collect();
+        let same = SyncPlan::build("src".into(), reversed, fps.clone());
+        assert!(saved.matches(&same));
+        assert_eq!(plan.plan_hash, same.plan_hash);
+
+        // Changing a planned entry's seq (same path & action) invalidates the plan hash.
+        let mut bumped_seq = base_entries.clone();
+        bumped_seq[0].seq = Some(4);
+        let diff_seq = SyncPlan::build("src".into(), bumped_seq, fps.clone());
+        assert_ne!(diff_seq.plan_hash, plan.plan_hash);
+        assert!(!saved.matches(&diff_seq));
+
+        // None vs Some(0) must produce distinct hashes.
+        let mut zero_seq = base_entries.clone();
+        zero_seq[2].seq = Some(0);
+        let diff_zero = SyncPlan::build("src".into(), zero_seq, fps.clone());
+        assert_ne!(diff_zero.plan_hash, plan.plan_hash);
+        assert!(!saved.matches(&diff_zero));
+
+        // Changing a local StatFingerprint invalidates matches even with identical plan_hash.
+        let mut diff_fps = fps.clone();
+        diff_fps.insert(p("/src/b.txt"), Some(fp(11)));
+        let changed_fp = SyncPlan::build("src".into(), base_entries, diff_fps);
+        assert_eq!(changed_fp.plan_hash, plan.plan_hash);
+        assert!(!saved.matches(&changed_fp));
+
+        // Report formatting omits stale global master_seq and includes plan_hash.
+        let report = plan.format_report();
+        assert!(report.starts_with("plan checkout=src entries=3\n"));
+        assert!(!report.contains("master_seq="));
+        assert!(report.contains(&plan.hash_hex()));
+    }
 }
