@@ -315,9 +315,10 @@ impl Slave {
                 ck.cycle
                     .record_announce(transfer_id, row.path.clone(), row.found.is_dir());
             }
-            let needs_blob = !row.found.is_dir()
-                && row.found.size() > 0
-                && !self.master_has_blobs.contains(&row.found.content_hash());
+            let same_synced_content = row.last_synced_meta.as_ref().is_some_and(|base| {
+                base.kind() == row.found.kind() && base.content() == row.found.content()
+            });
+            let needs_blob = !row.found.is_dir() && row.found.size() > 0 && !same_synced_content;
             let checkout_id = row.checkout_id;
             let path = row.path;
             let found = row.found;

@@ -221,7 +221,6 @@ pub struct Slave {
     checkouts: HashMap<String, Checkout>,
     pending_downloads: HashMap<ContentHash, PendingDownload>,
     pending_uploads: HashMap<ContentHash, Vec<PendingUpload>>,
-    master_has_blobs: HashSet<ContentHash>,
     next_transfer_id: u64,
     denied_centrals: HashSet<CanonicalPath>,
     crawl: Crawl,
@@ -265,7 +264,6 @@ impl Slave {
             checkouts,
             pending_downloads: HashMap::new(),
             pending_uploads: HashMap::new(),
-            master_has_blobs: HashSet::new(),
             next_transfer_id: 1,
             denied_centrals: HashSet::new(),
             crawl: Crawl::default(),
@@ -889,7 +887,7 @@ impl Slave {
         }
         reject_resolved_locals(&next_locals)?;
         for (_, checkout) in &added {
-            apply::wipe_tmp(&checkout.local)?;
+            crate::cdc::wipe_tmp_dir(&checkout.local).map_err(SlaveError::io(&checkout.local))?;
         }
 
         for id in &plan.removed {
@@ -1743,7 +1741,6 @@ impl Slave {
             }
             TransferOutcome::Failed(failure) => {
                 if failure == TransferFailure::MissingBlob && self.checkouts.contains_key(&checkout_id) {
-                    self.master_has_blobs.clear();
                     self.mark_dirty(&checkout_id, path, DirtyMode::CHANGED);
                 }
                 let mut out = self.advance_cycles_to_pending()?;
@@ -1782,9 +1779,9 @@ impl Slave {
                     )?));
                 }
                 let want_hash = new.content_hash();
-                // Zero-transfer dedup: check `.arborsync-tmp/blobs/<H>` and `CONTENT_INDEX`
-                // across ALL checkouts on this slave before requesting anything over the wire.
-                if let Some(verified) =
+                // Zero-transfer dedup: check `CONTENT_INDEX` across ALL checkouts
+                // on this slave before requesting anything over the wire.
+                if let Some(source) =
                     self.stage_local_blob(checkout_id, want_hash, new.kind(), new.size())?
                 {
                     self.drop_pending_checkout_path(checkout_id, &path);
@@ -1792,7 +1789,7 @@ impl Slave {
                         checkout_id,
                         &path,
                         &new,
-                        apply::LiveSource::Verified(verified),
+                        source,
                         sidecar_policy,
                     )?;
                     if incoming_seq.is_some() {

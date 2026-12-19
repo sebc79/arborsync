@@ -1505,4 +1505,7 @@ fn review2_probe_staging_retention() {
     let alice_src = c.slave_checkout_paths(ALICE, "src").1;
     eprintln!("PROBE2 retention after delete: master tmp {:?}, bob tmp {:?}, alice tmp {:?} (bytes, files)",
         du(&c.central_root.join(".arborsync-tmp")), du(&bob_src.join(".arborsync-tmp")), du(&alice_src.join(".arborsync-tmp")));
+    assert_eq!(du(&c.central_root.join(".arborsync-tmp")), (0, 0), "master .arborsync-tmp leaked");
+    assert_eq!(du(&bob_src.join(".arborsync-tmp")), (0, 0), "bob .arborsync-tmp leaked");
+    assert_eq!(du(&alice_src.join(".arborsync-tmp")), (0, 0), "alice .arborsync-tmp leaked");
 }

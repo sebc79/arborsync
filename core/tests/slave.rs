@@ -460,8 +460,10 @@ fn unpaired_remove_and_change_still_delete_plus_announce() {
         &slave.note_local("src", LocalEvent::Removed(p("/src/old.txt"))).unwrap()[..],
         [ProtocolMessage::Delete { path, .. }] if path == &p("/src/old.txt")
     ));
+    let created = slave.note_local("src", LocalEvent::Changed(p("/src/new.txt"))).unwrap();
+    let announces = slave.settle_offers(created);
     assert!(matches!(
-        &slave.note_local("src", LocalEvent::Changed(p("/src/new.txt"))).unwrap()[..],
+        &announces[..],
         [ProtocolMessage::FileAnnounce { path, new, .. }]
             if path == &p("/src/new.txt") && new.content_hash() == hash_bytes(b"moved")
     ));

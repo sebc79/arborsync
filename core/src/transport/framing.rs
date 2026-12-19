@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
 
-use crate::cdc::{self, CHUNK_RECORD_HEADER_LEN, ChunkHash};
+use crate::cdc::{CHUNK_RECORD_HEADER_LEN, ChunkHash};
 use crate::protocol::{self, BulkHeader, FrameError, MAX_CONTROL_FRAME, ProtocolMessage};
 #[cfg(any(test, feature = "test-support"))]
 use crate::transfer::BulkTransfer;
@@ -310,10 +310,11 @@ async fn receive_bulk_outcome_from<R: AsyncRead + Unpin>(
     size: u64,
     job: ReceiveBulkJob,
 ) -> Result<ReceiveBulkOutcome, TransportError> {
+    let content_hash = job.part.content_hash();
+    let session_gen = job.session_gen;
+    let mut part = Some(job.part);
     let mut reader = BulkLogicalReader::new(recv, size);
-    let mut stored = 0u32;
     let mut hdr_buf = [0u8; CHUNK_RECORD_HEADER_LEN];
-    let mut corrupt = false;
 
     while reader.remaining() > 0 {
         if reader.remaining() < CHUNK_RECORD_HEADER_LEN as u64 {
@@ -327,29 +328,32 @@ async fn receive_bulk_outcome_from<R: AsyncRead + Unpin>(
         }
         let mut chunk_bytes = vec![0u8; chunk_len];
         reader.read_exact_logical(&mut chunk_bytes).await?;
-        if !corrupt {
-            let root = job.stage_root.clone();
-            let ok = tokio::task::spawn_blocking(move || cdc::put_chunk(&root, chunk_hash, &chunk_bytes))
-                .await
-                .map_err(|err| TransportError::Stream(format!("chunk store join: {err}")))?
-                .map_err(|err| TransportError::Stream(err.to_string()))?;
-            if ok {
-                stored += 1;
-            } else {
-                corrupt = true;
+        if let Some(mut p) = part.take() {
+            let (p, ok) = tokio::task::spawn_blocking(move || {
+                let res = p.write_chunk(chunk_hash, &chunk_bytes);
+                (p, res)
+            })
+            .await
+            .map_err(|err| TransportError::Stream(format!("part write join: {err}")))?;
+            if ok.map_err(|err| TransportError::Stream(err.to_string()))? {
+                part = Some(p);
             }
         }
     }
     reader.finish().await?;
-    if corrupt {
-        return Ok(ReceiveBulkOutcome::Failed {
-            content_hash: job.content_hash,
-        });
-    }
-    tokio::task::spawn_blocking(move || job.finish_after_ingest(stored))
-        .await
-        .map_err(|err| TransportError::Stream(format!("assemble join: {err}")))?
-        .map_err(|err| TransportError::Stream(err.to_string()))
+    let Some(p) = part else {
+        return Ok(ReceiveBulkOutcome::Failed { content_hash });
+    };
+    tokio::task::spawn_blocking(move || {
+        ReceiveBulkJob {
+            part: p,
+            session_gen,
+        }
+        .finish()
+    })
+    .await
+    .map_err(|err| TransportError::Stream(format!("part finalize join: {err}")))?
+    .map_err(|err| TransportError::Stream(err.to_string()))
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -523,7 +527,7 @@ mod tests {
         CONTROL_SHRINK_CAP, ControlBuffer, TransportError, copy_bulk_body_async_from,
         read_bulk_header_from, receive_bulk_outcome_from, write_bulk_stream_into,
     };
-    use crate::cdc::{FastCdc, FastCdcConfig};
+    use crate::cdc::{FastCdc, PartBuilder};
     use crate::meta::hash_bytes;
     use crate::protocol::{
         BulkHeader, FrameError, ProtocolMessage, decode_control, encode_control,
@@ -598,25 +602,24 @@ mod tests {
         write_bulk_stream_into(&mut wire, prepared).await.unwrap();
         let mut cursor = std::io::Cursor::new(wire);
         let hdr = read_bulk_header_from(&mut cursor).await.unwrap();
+        let part = PartBuilder::create(dst_dir.path(), &manifest).unwrap().unwrap();
         let recv_job = ReceiveBulkJob {
-            content_hash: manifest.content_hash,
-            stage_root: dst_dir.path().to_path_buf(),
-            manifest: Some(manifest.clone()),
+            part: Box::new(part),
+            session_gen: None,
         };
         match receive_bulk_outcome_from(&mut cursor, hdr.size, recv_job)
             .await
             .unwrap()
         {
-            ReceiveBulkOutcome::Assembled {
-                content_hash,
-                blob_path,
-            } => {
-                assert_eq!(content_hash, manifest.content_hash);
-                assert_eq!(std::fs::read(blob_path).unwrap(), body);
+            ReceiveBulkOutcome::Ready { part, .. } => {
+                assert_eq!(part.content_hash(), manifest.content_hash);
+                let part_path = part.path().to_path_buf();
+                assert_eq!(std::fs::read(&part_path).unwrap(), body);
+                drop(part);
+                assert!(!part_path.exists());
             }
-            other => panic!("expected Assembled, got {other:?}"),
+            other => panic!("expected Ready, got {other:?}"),
         }
-        let _ = FastCdcConfig::default();
     }
 
     #[tokio::test]

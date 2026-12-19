@@ -10,6 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use filetime::FileTime;
 
+use crate::cdc::{StagedPart, unique_part_path, wipe_tmp_dir};
 use crate::hash::ContentHash;
 use crate::meta::{
     self, DirMetadata, EntryKind, FileMetadata, Observation, RegularFileMetadata, StatFingerprint,
@@ -75,10 +76,6 @@ impl TempFile {
 
     fn disarm(&mut self) {
         self.0.clear();
-    }
-
-    fn take(&mut self) -> Self {
-        Self(std::mem::take(&mut self.0))
     }
 
     fn into_path(mut self) -> PathBuf {
@@ -157,131 +154,31 @@ fn sync_parent(path: &Path) -> Result<(), ApplyError> {
     }
 }
 
-enum VerifiedBacking {
-    File(TempFile),
-    Bytes(Vec<u8>),
+fn stage_bytes_to_part(
+    root: &Path,
+    bytes: &[u8],
+    want: ContentHash,
+) -> Result<StagedPart, ApplyError> {
+    if hash_bytes(bytes) != want {
+        return Err(ApplyError::ContentMismatch);
+    }
+    let tmp = TempFile(unique_part_path(root).map_err(at(root))?);
+    let mut f = open_new_nofollow(tmp.path())?;
+    f.write_all(bytes).map_err(at(tmp.path()))?;
+    f.sync_all().map_err(at(tmp.path()))?;
+    drop(f);
+    Ok(StagedPart::from_verified(tmp.into_path(), bytes.len() as u64, want))
 }
 
-/// Bytes whose BLAKE3 matched the announced hash. Only [`BulkStage::finish`]
-/// or [`stage_verified_from_path`] produces one, so unhashed bytes cannot reach
-/// the live tree.
-#[must_use]
-pub struct VerifiedContent {
-    backing: VerifiedBacking,
-    len: u64,
-    hash: ContentHash,
-}
-
-impl VerifiedContent {
-    pub fn len(&self) -> u64 {
-        self.len
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    pub fn read_bytes(&self) -> Result<Vec<u8>, ApplyError> {
-        match &self.backing {
-            VerifiedBacking::File(tmp) => fs::read(tmp.path()).map_err(at(tmp.path())),
-            VerifiedBacking::Bytes(bytes) => Ok(bytes.clone()),
-        }
-    }
-
-    fn into_bytes(self) -> Result<Vec<u8>, ApplyError> {
-        match self.backing {
-            VerifiedBacking::File(tmp) => fs::read(tmp.path()).map_err(at(tmp.path())),
-            VerifiedBacking::Bytes(bytes) => Ok(bytes),
-        }
-    }
-}
-
-/// Chunk writer for `{root}/.arborsync-tmp`. Drop closes the file handle and
-/// removes the temp file unless [`BulkStage::finish`] transfers ownership.
-pub struct BulkStage {
-    // Field order matters: `file` must drop before `tmp` removes the path.
-    file: Option<File>,
-    tmp: TempFile,
-    hasher: Option<blake3::Hasher>,
-    written: u64,
-}
-
-impl Write for BulkStage {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let n = self
-            .file
-            .as_mut()
-            .ok_or_else(|| io::Error::other("staged file is closed"))?
-            .write(buf)?;
-        if let Some(hasher) = &mut self.hasher {
-            hasher.update(&buf[..n]);
-        }
-        self.written += n as u64;
-        Ok(n)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.file
-            .as_mut()
-            .ok_or_else(|| io::Error::other("staged file is closed"))?
-            .flush()
-    }
-}
-
-impl BulkStage {
-    pub fn create(root: &Path) -> Result<Self, ApplyError> {
-        Self::open(root, true)
-    }
-
-    fn open(root: &Path, hash: bool) -> Result<Self, ApplyError> {
-        let tmp = tmp_path(root, "")?;
-        let file = open_new_nofollow(&tmp)?;
-        Ok(Self {
-            file: Some(file),
-            tmp: TempFile(tmp),
-            hasher: hash.then(blake3::Hasher::new),
-            written: 0,
-        })
-    }
-
-    pub fn path(&self) -> &Path {
-        self.tmp.path()
-    }
-
-    fn sync(&mut self) -> Result<(), ApplyError> {
-        if let Some(file) = self.file.take() {
-            file.sync_all().map_err(at(self.tmp.path()))?;
-        }
-        Ok(())
-    }
-
-    pub fn finish(mut self, want: ContentHash) -> Result<VerifiedContent, ApplyError> {
-        let hasher = self
-            .hasher
-            .take()
-            .expect("BulkStage::finish requires hashed stage");
-        let hash = ContentHash::from_bytes(*hasher.finalize().as_bytes());
-        if hash != want {
-            return Err(ApplyError::ContentMismatch);
-        }
-        self.sync()?;
-        Ok(VerifiedContent {
-            backing: VerifiedBacking::File(self.tmp.take()),
-            len: self.written,
-            hash,
-        })
-    }
-}
-
-/// Stage verified content into `{stage_root}/.arborsync-tmp` from an existing
-/// local file (`.arborsync-tmp/blobs/<H>` or a `CONTENT_INDEX` live entry) and
-/// verify its BLAKE3 hash against `want`. The source file is never modified.
-pub fn stage_verified_from_path(
+/// Stage verified content into `{stage_root}/.arborsync-tmp/<unique>.part` from
+/// an existing local file (`CONTENT_INDEX` live entry or another checkout's
+/// `.part` file) and verify its BLAKE3 hash against `want`.
+pub(crate) fn stage_verified_from_path(
     stage_root: &Path,
     src_path: &Path,
     target_kind: EntryKind,
     want: ContentHash,
-) -> Result<Option<VerifiedContent>, ApplyError> {
+) -> Result<Option<LiveSource<'static>>, ApplyError> {
     let md = match fs::symlink_metadata(src_path) {
         Ok(md) => md,
         Err(err) if meta::is_absent_err(&err) => return Ok(None),
@@ -297,17 +194,11 @@ pub fn stage_verified_from_path(
         if hash_bytes(&bytes) != want {
             return Ok(None);
         }
-        return if target_kind == EntryKind::Symlink {
-            Ok(Some(VerifiedContent {
-                len: bytes.len() as u64,
-                backing: VerifiedBacking::Bytes(bytes),
-                hash: want,
-            }))
+        return Ok(Some(if target_kind == EntryKind::Symlink {
+            LiveSource::OwnedBytes(bytes, want)
         } else {
-            let mut stage = BulkStage::create(stage_root)?;
-            stage.write_all(&bytes).map_err(at(stage.path()))?;
-            Ok(Some(stage.finish(want)?))
-        };
+            LiveSource::Part(stage_bytes_to_part(stage_root, &bytes, want)?)
+        }));
     }
     if !md.file_type().is_file() {
         return Ok(None);
@@ -320,28 +211,21 @@ pub fn stage_verified_from_path(
         };
         let mut bytes = Vec::new();
         io::Read::read_to_end(&mut src, &mut bytes).map_err(at(src_path))?;
-        if hash_bytes(&bytes) != want {
-            return Ok(None);
-        }
-        return Ok(Some(VerifiedContent {
-            len: bytes.len() as u64,
-            backing: VerifiedBacking::Bytes(bytes),
-            hash: want,
-        }));
+        return Ok((hash_bytes(&bytes) == want).then_some(LiveSource::OwnedBytes(bytes, want)));
     }
-    // Try best-effort CoW clone first (zero-copy on APFS/Btrfs/XFS), then hash-verify.
-    let cow_dst = tmp_path(stage_root, "cow-")?;
+    // Try best-effort CoW clone first (zero-copy on APFS/Btrfs/XFS), then hash once + fsync once.
+    let cow_dst = unique_part_path(stage_root).map_err(at(stage_root))?;
     if try_cow_clone_path(src_path, &cow_dst) {
         let tmp = TempFile(cow_dst);
         if let Ok((mut f, fmd)) = meta::open_regular_nofollow(tmp.path()) {
             if let Ok(got) = meta::hash_open_file(&mut f) {
                 if got == want {
                     f.sync_all().map_err(at(tmp.path()))?;
-                    return Ok(Some(VerifiedContent {
-                        backing: VerifiedBacking::File(tmp),
-                        len: fmd.len(),
-                        hash: want,
-                    }));
+                    return Ok(Some(LiveSource::Part(StagedPart::from_verified(
+                        tmp.into_path(),
+                        fmd.len(),
+                        want,
+                    ))));
                 }
                 return Ok(None);
             }
@@ -352,13 +236,33 @@ pub fn stage_verified_from_path(
         Err(err) if meta::is_missing_or_non_regular(&err) => return Ok(None),
         Err(err) => return Err(at(src_path)(err)),
     };
-    let mut stage = BulkStage::create(stage_root)?;
-    io::copy(&mut src, &mut stage).map_err(at(stage.path()))?;
-    match stage.finish(want) {
-        Ok(verified) => Ok(Some(verified)),
-        Err(ApplyError::ContentMismatch) => Ok(None),
-        Err(err) => Err(err),
+    let tmp = TempFile(unique_part_path(stage_root).map_err(at(stage_root))?);
+    let mut dst = open_new_nofollow(tmp.path())?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        match io::Read::read(&mut src, &mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                hasher.update(&buf[..n]);
+                dst.write_all(&buf[..n]).map_err(at(tmp.path()))?;
+                total += n as u64;
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(at(src_path)(err)),
+        }
     }
+    if ContentHash::from_bytes(*hasher.finalize().as_bytes()) != want {
+        return Ok(None);
+    }
+    dst.sync_all().map_err(at(tmp.path()))?;
+    drop(dst);
+    Ok(Some(LiveSource::Part(StagedPart::from_verified(
+        tmp.into_path(),
+        total,
+        want,
+    ))))
 }
 
 /// Expected on-disk state for a conditional filesystem mutation.
@@ -399,7 +303,18 @@ impl ExpectedEntry {
 
 pub(crate) enum LiveSource<'a> {
     Bytes(&'a [u8]),
-    Verified(VerifiedContent),
+    Part(StagedPart),
+    OwnedBytes(Vec<u8>, ContentHash),
+}
+
+impl LiveSource<'_> {
+    pub(crate) fn size(&self) -> u64 {
+        match self {
+            Self::Bytes(b) => b.len() as u64,
+            Self::Part(p) => p.size(),
+            Self::OwnedBytes(b, _) => b.len() as u64,
+        }
+    }
 }
 
 /// Prepared target entry for a filesystem mutation.
@@ -1029,34 +944,25 @@ fn stage_prepared(root: &Path, entry: PreparedEntry<'_>) -> Result<StagedEntry, 
         PreparedEntry::File(source, meta) => {
             let (size, content_hash, mode, mtime_ns) =
                 (meta.size(), meta.content_hash(), meta.mode(), meta.mtime_ns());
-            let tmp = match source {
+            let part = match source {
                 LiveSource::Bytes(bytes) => {
                     check_size(bytes.len() as u64, size)?;
-                    let mut stage = BulkStage::create(root)?;
-                    stage.write_all(bytes).map_err(at(stage.path()))?;
-                    let mut verified = stage.finish(content_hash)?;
-                    match &mut verified.backing {
-                        VerifiedBacking::File(tmp) => tmp.take(),
-                        VerifiedBacking::Bytes(_) => unreachable!(),
-                    }
+                    stage_bytes_to_part(root, bytes, content_hash)?
                 }
-                LiveSource::Verified(mut verified) => {
-                    verify_size_and_hash(verified.len, verified.hash, size, content_hash)?;
-                    match &mut verified.backing {
-                        VerifiedBacking::File(tmp) => tmp.take(),
-                        VerifiedBacking::Bytes(bytes) => {
-                            let mut stage = BulkStage::open(root, false)?;
-                            stage.write_all(bytes).map_err(at(stage.path()))?;
-                            stage.sync()?;
-                            stage.tmp.take()
-                        }
-                    }
+                LiveSource::Part(part) => {
+                    verify_size_and_hash(part.size(), part.content_hash(), size, content_hash)?;
+                    part
+                }
+                LiveSource::OwnedBytes(bytes, hash) => {
+                    verify_size_and_hash(bytes.len() as u64, hash, size, content_hash)?;
+                    stage_bytes_to_part(root, &bytes, hash)?
                 }
             };
-            fs::set_permissions(tmp.path(), Permissions::from_mode(mode & 0o7777))
-                .map_err(at(tmp.path()))?;
-            filetime::set_file_mtime(tmp.path(), file_time(mtime_ns)).map_err(at(tmp.path()))?;
-            Ok(StagedEntry(tmp.into_path()))
+            fs::set_permissions(part.path(), Permissions::from_mode(mode & 0o7777))
+                .map_err(at(part.path()))?;
+            filetime::set_file_mtime(part.path(), file_time(mtime_ns))
+                .map_err(at(part.path()))?;
+            Ok(StagedEntry(part.into_path()))
         }
         PreparedEntry::Symlink(source, meta) => {
             let (size, content_hash, mtime_ns) =
@@ -1066,9 +972,13 @@ fn stage_prepared(root: &Path, entry: PreparedEntry<'_>) -> Result<StagedEntry, 
                     verify_size_and_hash(bytes.len() as u64, hash_bytes(bytes), size, content_hash)?;
                     bytes.to_vec()
                 }
-                LiveSource::Verified(verified) => {
-                    verify_size_and_hash(verified.len, verified.hash, size, content_hash)?;
-                    verified.into_bytes()?
+                LiveSource::Part(part) => {
+                    verify_size_and_hash(part.size(), part.content_hash(), size, content_hash)?;
+                    fs::read(part.path()).map_err(at(part.path()))?
+                }
+                LiveSource::OwnedBytes(bytes, hash) => {
+                    verify_size_and_hash(bytes.len() as u64, hash, size, content_hash)?;
+                    bytes
                 }
             };
             let tmp = StagedEntry(tmp_path(root, "sym-")?);
@@ -2041,7 +1951,8 @@ pub(crate) fn write_incoming_sidecar(
         EntryKind::Symlink => {
             let target_bytes: Vec<u8> = match source {
                 LiveSource::Bytes(b) => b.to_vec(),
-                LiveSource::Verified(v) => v.into_bytes()?,
+                LiveSource::Part(p) => fs::read(p.path()).map_err(at(p.path()))?,
+                LiveSource::OwnedBytes(b, _) => b,
             };
             let _ = fs::remove_file(sidecar);
             std::os::unix::fs::symlink(OsStr::from_bytes(&target_bytes), sidecar)
@@ -2051,21 +1962,18 @@ pub(crate) fn write_incoming_sidecar(
         }
         EntryKind::File => {
             match source {
-                LiveSource::Verified(verified) => match verified.backing {
-                    VerifiedBacking::File(mut tmp) => {
-                        let _ =
-                            fs::set_permissions(tmp.path(), Permissions::from_mode(new.mode()));
-                        if fs::rename(tmp.path(), sidecar).is_ok() {
-                            tmp.disarm();
-                        } else {
-                            fs::copy(tmp.path(), sidecar).map_err(at(sidecar))?;
-                        }
+                LiveSource::Part(part) => {
+                    let _ = fs::set_permissions(part.path(), Permissions::from_mode(new.mode()));
+                    if fs::rename(part.path(), sidecar).is_ok() {
+                        let _ = part.into_path();
+                    } else {
+                        fs::copy(part.path(), sidecar).map_err(at(sidecar))?;
                     }
-                    VerifiedBacking::Bytes(bytes) => {
-                        fs::write(sidecar, &bytes).map_err(at(sidecar))?;
-                        let _ = fs::set_permissions(sidecar, Permissions::from_mode(new.mode()));
-                    }
-                },
+                }
+                LiveSource::OwnedBytes(bytes, _) => {
+                    fs::write(sidecar, &bytes).map_err(at(sidecar))?;
+                    let _ = fs::set_permissions(sidecar, Permissions::from_mode(new.mode()));
+                }
                 LiveSource::Bytes(bytes) => {
                     fs::write(sidecar, bytes).map_err(at(sidecar))?;
                     let _ = fs::set_permissions(sidecar, Permissions::from_mode(new.mode()));
@@ -2113,12 +2021,8 @@ pub fn write_sidecar(live: &Path, sidecar: &Path, kind: EntryKind) -> Result<(),
 pub(crate) fn prepare_root(configured: &Path) -> Result<PathBuf, ApplyError> {
     fs::create_dir_all(configured).map_err(at(configured))?;
     let root = fs::canonicalize(configured).map_err(at(configured))?;
-    wipe_tmp(&root)?;
+    wipe_tmp_dir(&root).map_err(at(&root.join(RESERVED_TMP)))?;
     Ok(root)
-}
-
-pub fn wipe_tmp(central_root: &Path) -> Result<(), ApplyError> {
-    remove_path_tree(&central_root.join(RESERVED_TMP), false, true)
 }
 
 pub(crate) fn file_time(mtime_ns: i64) -> FileTime {

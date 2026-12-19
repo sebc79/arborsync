@@ -1,8 +1,8 @@
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crate::apply;
-use crate::cdc::{self, AssembleOutcome, BlobManifest, ChunkHash, ChunkRef, FastCdc};
+use crate::cdc::{BlobManifest, ChunkHash, ChunkRef, PartBuilder, StagedPart};
 use crate::hash::ContentHash;
 use crate::merkle::file_node;
 use crate::meta::{EntryKind, FileMetadata};
@@ -29,7 +29,7 @@ pub(super) struct PendingInstall {
 }
 
 pub(super) struct PendingDownload {
-    pub manifest: Option<BlobManifest>,
+    pub part: Option<PartBuilder>,
     pub stage_root: PathBuf,
     pub waiters: Vec<PendingInstall>,
 }
@@ -40,7 +40,11 @@ impl Slave {
         let reply = match self.prepare_apply_bulk(header)? {
             ReceiveBulkPlan::Done(reply) => reply,
             ReceiveBulkPlan::Receive(job) => {
-                let stage_root = job.stage_root.clone();
+                let stage_root = self
+                    .pending_downloads
+                    .get(&job.part.content_hash())
+                    .map(|dl| dl.stage_root.clone())
+                    .unwrap_or_else(|| PathBuf::from("."));
                 let outcome = job.run_slice(body).map_err(SlaveError::io(&stage_root))?;
                 self.finish_apply_bulk(outcome)?
             }
@@ -77,95 +81,110 @@ impl Slave {
         &mut self,
         header: BulkHeader,
     ) -> Result<ReceiveBulkPlan<Reply>, SlaveError> {
-        let Some(dl) = self.pending_downloads.get(&header.content_hash) else {
+        let Some(part) = self
+            .pending_downloads
+            .get_mut(&header.content_hash)
+            .and_then(|dl| dl.part.take())
+        else {
             return Ok(ReceiveBulkPlan::Done(Reply::Send(Vec::new())));
         };
         Ok(ReceiveBulkPlan::Receive(ReceiveBulkJob {
-            content_hash: header.content_hash,
-            stage_root: dl.stage_root.clone(),
-            manifest: dl.manifest.clone(),
+            part: Box::new(part),
+            session_gen: None,
         }))
     }
 
     pub fn finish_apply_bulk(&mut self, outcome: ReceiveBulkOutcome) -> Result<Reply, SlaveError> {
         match outcome {
-            ReceiveBulkOutcome::Assembled {
-                content_hash,
-                blob_path,
-            } => self.install_assembled_blob(content_hash, &blob_path),
-            ReceiveBulkOutcome::Partial { content_hash, .. } => {
-                let Some(dl) = self.pending_downloads.get(&content_hash) else {
+            ReceiveBulkOutcome::Ready { part, .. } => self.install_staged_part(part),
+            ReceiveBulkOutcome::Partial { part, .. } => {
+                let content_hash = part.content_hash();
+                let Some(dl) = self.pending_downloads.get_mut(&content_hash) else {
                     return Ok(Reply::Send(Vec::new()));
                 };
-                let Some(manifest) = dl.manifest.clone() else {
+                if dl.part.is_some() {
                     return Ok(Reply::Send(Vec::new()));
-                };
-                let stage_root = dl.stage_root.clone();
-                let missing = cdc::missing_chunks(&stage_root, &manifest);
-                if missing.is_empty() {
-                    if let AssembleOutcome::Assembled(blob_path) =
-                        cdc::assemble_blob(&stage_root, &manifest)
-                            .map_err(SlaveError::io(&stage_root))?
-                    {
-                        return self.install_assembled_blob(content_hash, &blob_path);
-                    }
-                    let touched = self.fail_pending_download(content_hash);
-                    let mut out = self.advance_cycles_to_pending()?;
-                    for ck in touched {
-                        self.maybe_emit_root_report(&ck, &mut out)?;
-                    }
-                    return Ok(Reply::Send(out));
                 }
+                let missing = part.missing_chunks();
+                dl.part = Some(*part);
                 Ok(Reply::Send(vec![ProtocolMessage::NeedChunks {
                     content_hash,
                     missing,
                 }]))
             }
-            ReceiveBulkOutcome::Failed { content_hash } => {
-                let touched = self.fail_pending_download(content_hash);
-                let mut out = self.advance_cycles_to_pending()?;
-                for ck in touched {
-                    self.maybe_emit_root_report(&ck, &mut out)?;
-                }
-                Ok(Reply::Send(out))
-            }
+            ReceiveBulkOutcome::Failed { content_hash } => self.finish_failed_download(content_hash),
         }
     }
 
-    fn install_assembled_blob(
-        &mut self,
-        content_hash: ContentHash,
-        blob_path: &Path,
-    ) -> Result<Reply, SlaveError> {
+    fn finish_failed_download(&mut self, content_hash: ContentHash) -> Result<Reply, SlaveError> {
+        let touched = self.fail_pending_download(content_hash);
+        let mut out = self.advance_cycles_to_pending()?;
+        for ck in touched {
+            self.maybe_emit_root_report(&ck, &mut out)?;
+        }
+        Ok(Reply::Send(out))
+    }
+
+    fn install_staged_part(&mut self, part: StagedPart) -> Result<Reply, SlaveError> {
+        let content_hash = part.content_hash();
         let Some(dl) = self.pending_downloads.remove(&content_hash) else {
             return Ok(Reply::Send(Vec::new()));
         };
-        let mut touched_checkouts = HashSet::new();
+        let mut active_waiters = Vec::with_capacity(dl.waiters.len());
         for waiter in dl.waiters {
             if let Some(ck) = self.checkouts.get_mut(&waiter.checkout_id) {
                 ck.cycle.remove_inbound(&waiter.path);
             }
-            if !self.checkouts.contains_key(&waiter.checkout_id) {
+            if self.checkouts.contains_key(&waiter.checkout_id) {
+                active_waiters.push(waiter);
+            }
+        }
+        // Place a direct-rename candidate last so any other waiters CoW-clone from
+        // `part` first, then the final waiter renames `part` directly with zero copy.
+        if let Some(idx) = active_waiters.iter().position(|w| {
+            w.new.kind() == EntryKind::File
+                && self
+                    .checkouts
+                    .get(&w.checkout_id)
+                    .is_some_and(|ck| Some(ck.local.as_path()) == part.stage_root())
+        }) {
+            let last = active_waiters.len() - 1;
+            active_waiters.swap(idx, last);
+        }
+
+        let mut part = Some(part);
+        let mut touched_checkouts = HashSet::new();
+        let last_idx = active_waiters.len().saturating_sub(1);
+        for (idx, waiter) in active_waiters.into_iter().enumerate() {
+            let Some(staged_ref) = part.as_ref() else {
+                break;
+            };
+            if staged_ref.size() != waiter.new.size() {
                 continue;
             }
             let stage_root = self.checkout(&waiter.checkout_id)?.local.clone();
-            let Some(verified) = apply::stage_verified_from_path(
-                &stage_root,
-                blob_path,
-                waiter.new.kind(),
-                content_hash,
-            )?
-            else {
-                continue;
+            let direct = idx == last_idx
+                && (waiter.new.kind() == EntryKind::Symlink
+                    || Some(stage_root.as_path()) == staged_ref.stage_root());
+            let source = if direct {
+                apply::LiveSource::Part(part.take().unwrap())
+            } else {
+                let Some(s) = apply::stage_verified_from_path(
+                    &stage_root,
+                    staged_ref.path(),
+                    waiter.new.kind(),
+                    content_hash,
+                )?
+                else {
+                    continue;
+                };
+                s
             };
-            if verified.len() != waiter.new.size() {
-                continue;
-            }
             self.install_to_checkout(
                 &waiter.checkout_id,
                 &waiter.path,
                 &waiter.new,
-                apply::LiveSource::Verified(verified),
+                source,
                 waiter.sidecar_policy,
             )?;
             if waiter.incoming_seq.is_some() {
@@ -181,6 +200,8 @@ impl Slave {
             self.clear_dirty_for_path(&waiter.checkout_id, &waiter.path, waiter.new.is_dir());
             touched_checkouts.insert(waiter.checkout_id);
         }
+        drop(part);
+
         let mut out = self.advance_cycles_to_pending()?;
         let mut sorted: Vec<String> = touched_checkouts.into_iter().collect();
         sorted.sort();
@@ -205,16 +226,17 @@ impl Slave {
         sorted
     }
 
-    /// Handle `BlobManifest` from master (response to `NeedBlob`): extract any
-    /// matching FastCDC chunks from live basis files, then request only missing
-    /// chunks via `NeedChunks` (or assemble & install immediately if none missing!).
+    /// Handle `BlobManifest` from master (response to `NeedBlob`): allocate one
+    /// `.part` file, `pwrite` any matching FastCDC chunks from live basis files,
+    /// then request only missing chunks via `NeedChunks` (or finalize & install
+    /// immediately if all chunks were already in the local basis).
     pub(super) fn on_blob_manifest(
         &mut self,
         content_hash: ContentHash,
         size: u64,
         chunks: Vec<ChunkRef>,
     ) -> Result<Reply, SlaveError> {
-        let Some(dl) = self.pending_downloads.get_mut(&content_hash) else {
+        let Some(dl) = self.pending_downloads.get(&content_hash) else {
             return Ok(Reply::Send(Vec::new()));
         };
         let manifest = BlobManifest {
@@ -223,52 +245,30 @@ impl Slave {
             chunks,
         };
         let stage_root = dl.stage_root.clone();
-        let waiter_targets: Vec<(String, CanonicalPath, EntryKind)> = dl
+        let basis_paths: Vec<PathBuf> = dl
             .waiters
             .iter()
-            .map(|w| (w.checkout_id.clone(), w.path.clone(), w.new.kind()))
+            .filter(|w| w.new.kind() == EntryKind::File)
+            .filter_map(|w| self.host_for(&w.checkout_id, &w.path).ok())
             .collect();
-        dl.manifest = Some(manifest.clone());
 
-        let want: HashSet<ChunkHash> = manifest.chunks.iter().map(|c| c.hash).collect();
-        let cdc = FastCdc::default();
-        for (ck_id, path, kind) in waiter_targets {
-            if kind != EntryKind::File {
-                continue;
-            }
-            if let Ok(host) = self.host_for(&ck_id, &path) {
-                let _ = cdc.extract_matching_chunks(&host, &stage_root, &want);
-            }
+        let Some(mut part) =
+            PartBuilder::create(&stage_root, &manifest).map_err(SlaveError::io(&stage_root))?
+        else {
+            return self.finish_failed_download(content_hash);
+        };
+        part.fill_from_basis(&basis_paths)
+            .map_err(SlaveError::io(&stage_root))?;
+
+        if part.is_complete() {
+            return match part.finalize().map_err(SlaveError::io(&stage_root))? {
+                Some(staged) => self.install_staged_part(staged),
+                None => self.finish_failed_download(content_hash),
+            };
         }
-
-        let missing = cdc::missing_chunks(&stage_root, &manifest);
-        if missing.is_empty() {
-            match cdc::assemble_blob(&stage_root, &manifest)
-                .map_err(SlaveError::io(&stage_root))?
-            {
-                AssembleOutcome::Assembled(blob_path) => {
-                    return self.install_assembled_blob(content_hash, &blob_path);
-                }
-                AssembleOutcome::MissingChunks(m) => {
-                    return Ok(Reply::Send(vec![ProtocolMessage::NeedChunks {
-                        content_hash,
-                        missing: m,
-                    }]));
-                }
-                AssembleOutcome::Corrupt => {
-                    let all: Vec<ChunkHash> = manifest
-                        .chunks
-                        .iter()
-                        .map(|c| c.hash)
-                        .collect::<HashSet<_>>()
-                        .into_iter()
-                        .collect();
-                    return Ok(Reply::Send(vec![ProtocolMessage::NeedChunks {
-                        content_hash,
-                        missing: all,
-                    }]));
-                }
-            }
+        let missing = part.missing_chunks();
+        if let Some(dl) = self.pending_downloads.get_mut(&content_hash) {
+            dl.part = Some(part);
         }
         Ok(Reply::Send(vec![ProtocolMessage::NeedChunks {
             content_hash,
@@ -276,10 +276,9 @@ impl Slave {
         }]))
     }
 
-    /// Handle `BlobReady` from master: record that master has `content_hash` and
-    /// release all queued upload-then-commit `FileAnnounce` messages for it.
+    /// Handle `BlobReady` from master: release all queued upload-then-commit
+    /// `FileAnnounce` messages for `content_hash`.
     pub(super) fn on_blob_ready(&mut self, content_hash: ContentHash) -> Result<Reply, SlaveError> {
-        self.master_has_blobs.insert(content_hash);
         let out = self
             .pending_uploads
             .remove(&content_hash)
@@ -291,7 +290,7 @@ impl Slave {
     }
 
     /// Handle `NeedChunks` from master (during upload-then-commit): stream only
-    /// the requested missing chunks from local files / staged blobs.
+    /// the requested missing chunks from live local files.
     pub(super) fn on_need_chunks(
         &self,
         content_hash: ContentHash,
@@ -318,13 +317,8 @@ impl Slave {
         &mut self,
         content_hash: ContentHash,
     ) -> Result<Reply, SlaveError> {
-        let touched = self.fail_pending_download(content_hash);
         self.abort_pending_uploads(content_hash);
-        let mut out = self.advance_cycles_to_pending()?;
-        for ck in touched {
-            self.maybe_emit_root_report(&ck, &mut out)?;
-        }
-        Ok(Reply::Send(out))
+        self.finish_failed_download(content_hash)
     }
 
     /// Notify the slave that fulfilling a master `NeedChunks` for `content_hash`
@@ -338,7 +332,6 @@ impl Slave {
     }
 
     pub(super) fn abort_pending_uploads(&mut self, content_hash: ContentHash) {
-        self.master_has_blobs.remove(&content_hash);
         if let Some(uploads) = self.pending_uploads.remove(&content_hash) {
             for u in uploads {
                 let _ = self.take_in_flight_op(&u.checkout_id, u.transfer_id);
@@ -367,31 +360,31 @@ impl Slave {
         }
     }
 
-    /// Search `.arborsync-tmp/blobs/<H>` and `CONTENT_INDEX` across ALL checkouts
-    /// on this slave for a verified local copy of `want_hash`. Enables zero-transfer
-    /// dedup for renames, copies, and cross-checkout moves!
+    /// Search `CONTENT_INDEX` across ALL checkouts on this slave for a verified
+    /// live local copy of `want_hash` (zero-transfer dedup for renames, copies,
+    /// and cross-checkout moves).
     pub(super) fn stage_local_blob(
         &self,
         target_checkout_id: &str,
         want_hash: ContentHash,
         kind: EntryKind,
         expected_size: u64,
-    ) -> Result<Option<apply::VerifiedContent>, SlaveError> {
+    ) -> Result<Option<apply::LiveSource<'static>>, SlaveError> {
         let stage_root = self.checkout(target_checkout_id)?.local.clone();
         for src in self.local_blob_sources(want_hash)? {
-            if let Some(verified) =
+            if let Some(source) =
                 apply::stage_verified_from_path(&stage_root, &src, kind, want_hash)?
             {
-                if verified.len() == expected_size {
-                    return Ok(Some(verified));
+                if source.size() == expected_size {
+                    return Ok(Some(source));
                 }
             }
         }
         Ok(None)
     }
 
-    /// Collect candidate local file paths holding `content_hash` across all checkouts:
-    /// pending uploads, `.arborsync-tmp/blobs/<H>`, and `CONTENT_INDEX`.
+    /// Collect candidate live local file paths holding `content_hash` across all
+    /// checkouts: pending uploads and `CONTENT_INDEX`.
     pub(super) fn local_blob_sources(
         &self,
         content_hash: ContentHash,
@@ -410,10 +403,6 @@ impl Slave {
         }
         for id in self.sorted_checkout_ids() {
             if let Some(ck) = self.checkouts.get(&id) {
-                let staged = cdc::blob_path(&ck.local, content_hash);
-                if cdc::has_blob(&ck.local, content_hash) && seen.insert(staged.clone()) {
-                    sources.push(staged);
-                }
                 let paths = self
                     .store
                     .find_paths_by_content_hash(&ck.id, content_hash)
@@ -468,7 +457,7 @@ impl Slave {
             self.pending_downloads.insert(
                 want_hash,
                 PendingDownload {
-                    manifest: None,
+                    part: None,
                     stage_root,
                     waiters: vec![waiter],
                 },
@@ -477,11 +466,11 @@ impl Slave {
         }
     }
 
-    pub(super) fn drop_pending_checkout_path(&mut self, checkout_id: &str, path: &CanonicalPath) {
+    fn retain_pending(&mut self, drop_uploads: bool, pred: impl Fn(&str, &CanonicalPath) -> bool) {
         let checkouts = &mut self.checkouts;
         self.pending_downloads.retain(|_, dl| {
             dl.waiters.retain(|w| {
-                if w.checkout_id == checkout_id && &w.path == path {
+                if pred(&w.checkout_id, &w.path) {
                     if let Some(ck) = checkouts.get_mut(&w.checkout_id) {
                         ck.cycle.remove_inbound(&w.path);
                     }
@@ -492,72 +481,38 @@ impl Slave {
             });
             !dl.waiters.is_empty()
         });
+        if drop_uploads {
+            self.pending_uploads.retain(|_, uploads| {
+                uploads.retain(|u| {
+                    if pred(&u.checkout_id, &u.path) {
+                        if let Some(ck) = checkouts.get_mut(&u.checkout_id) {
+                            let _ = ck.cycle.take_in_flight(u.transfer_id);
+                        }
+                        false
+                    } else {
+                        true
+                    }
+                });
+                !uploads.is_empty()
+            });
+        }
+    }
+
+    pub(super) fn drop_pending_checkout_path(&mut self, checkout_id: &str, path: &CanonicalPath) {
+        self.retain_pending(false, |ck, p| ck == checkout_id && p == path);
     }
 
     pub(super) fn clear_pending_under(&mut self, checkout_id: &str, prefix: &CanonicalPath) {
-        let checkouts = &mut self.checkouts;
-        self.pending_downloads.retain(|_, dl| {
-            dl.waiters.retain(|w| {
-                if w.checkout_id == checkout_id && prefix.covers(&w.path) {
-                    if let Some(ck) = checkouts.get_mut(&w.checkout_id) {
-                        ck.cycle.remove_inbound(&w.path);
-                    }
-                    false
-                } else {
-                    true
-                }
-            });
-            !dl.waiters.is_empty()
-        });
-        self.pending_uploads.retain(|_, uploads| {
-            uploads.retain(|u| {
-                if u.checkout_id == checkout_id && prefix.covers(&u.path) {
-                    if let Some(ck) = checkouts.get_mut(&u.checkout_id) {
-                        let _ = ck.cycle.take_in_flight(u.transfer_id);
-                    }
-                    false
-                } else {
-                    true
-                }
-            });
-            !uploads.is_empty()
-        });
+        self.retain_pending(true, |ck, p| ck == checkout_id && prefix.covers(p));
     }
 
     pub(super) fn drop_pending_checkout(&mut self, checkout_id: &str) {
-        let checkouts = &mut self.checkouts;
-        self.pending_downloads.retain(|_, dl| {
-            dl.waiters.retain(|w| {
-                if w.checkout_id == checkout_id {
-                    if let Some(ck) = checkouts.get_mut(&w.checkout_id) {
-                        ck.cycle.remove_inbound(&w.path);
-                    }
-                    false
-                } else {
-                    true
-                }
-            });
-            !dl.waiters.is_empty()
-        });
-        self.pending_uploads.retain(|_, uploads| {
-            uploads.retain(|u| {
-                if u.checkout_id == checkout_id {
-                    if let Some(ck) = checkouts.get_mut(&u.checkout_id) {
-                        let _ = ck.cycle.take_in_flight(u.transfer_id);
-                    }
-                    false
-                } else {
-                    true
-                }
-            });
-            !uploads.is_empty()
-        });
+        self.retain_pending(true, |ck, _| ck == checkout_id);
     }
 
     pub(super) fn clear_all_inflight(&mut self) {
         self.pending_downloads.clear();
         self.pending_uploads.clear();
-        self.master_has_blobs.clear();
         for ck in self.checkouts.values_mut() {
             ck.cycle.clear();
         }

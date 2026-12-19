@@ -7,7 +7,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use crate::cdc::{
-    self, AssembleOutcome, BlobManifest, CHUNK_RECORD_HEADER_LEN, ChunkHash, FastCdc,
+    self, CHUNK_RECORD_HEADER_LEN, ChunkHash, FastCdc, PartBuilder, StagedPart,
 };
 use crate::hash::ContentHash;
 use crate::meta::{self, hash_bytes};
@@ -67,7 +67,7 @@ pub enum PreparedFulfill {
 pub struct FulfillJob {
     pub content_hash: ContentHash,
     pub missing: Vec<ChunkHash>,
-    /// Candidate local files (e.g. `.arborsync-tmp/blobs/<H>` and live paths from `CONTENT_INDEX`).
+    /// Candidate local live files from `CONTENT_INDEX` / pending uploads.
     pub sources: Vec<PathBuf>,
 }
 
@@ -106,24 +106,23 @@ pub enum ReceiveBulkPlan<R> {
     Receive(ReceiveBulkJob),
 }
 
-/// Off-actor job that ingests incoming chunk records into `.arborsync-tmp/chunks/`
-/// and assembles `.arborsync-tmp/blobs/<H>` once all manifest chunks are present.
-#[derive(Clone, Debug)]
+/// Off-actor job that writes incoming chunk records into a single `.part` file
+/// via `pwrite`, then hashes and fsyncs once on completion.
+#[derive(Debug)]
 pub struct ReceiveBulkJob {
-    pub content_hash: ContentHash,
-    pub stage_root: PathBuf,
-    pub manifest: Option<BlobManifest>,
+    pub part: Box<PartBuilder>,
+    pub session_gen: Option<u64>,
 }
 
 #[derive(Debug)]
 pub enum ReceiveBulkOutcome {
-    Assembled {
-        content_hash: ContentHash,
-        blob_path: PathBuf,
+    Ready {
+        part: StagedPart,
+        session_gen: Option<u64>,
     },
     Partial {
-        content_hash: ContentHash,
-        chunks_stored: u32,
+        part: Box<PartBuilder>,
+        session_gen: Option<u64>,
     },
     Failed {
         content_hash: ContentHash,
@@ -131,37 +130,28 @@ pub enum ReceiveBulkOutcome {
 }
 
 impl ReceiveBulkJob {
-    pub fn run_slice(self, body: &[u8]) -> io::Result<ReceiveBulkOutcome> {
-        let stored = match cdc::ingest_chunk_records(&self.stage_root, body) {
-            Ok(n) => n,
-            Err(_) => {
-                return Ok(ReceiveBulkOutcome::Failed {
-                    content_hash: self.content_hash,
-                });
-            }
-        };
-        self.finish_after_ingest(stored)
+    pub fn run_slice(mut self, body: &[u8]) -> io::Result<ReceiveBulkOutcome> {
+        let content_hash = self.part.content_hash();
+        if !self.part.write_chunk_records(body)? {
+            return Ok(ReceiveBulkOutcome::Failed { content_hash });
+        }
+        self.finish()
     }
 
-    pub fn finish_after_ingest(self, chunks_stored: u32) -> io::Result<ReceiveBulkOutcome> {
-        let Some(manifest) = self.manifest else {
+    pub fn finish(self) -> io::Result<ReceiveBulkOutcome> {
+        let content_hash = self.part.content_hash();
+        if !self.part.is_complete() {
             return Ok(ReceiveBulkOutcome::Partial {
-                content_hash: self.content_hash,
-                chunks_stored,
+                part: self.part,
+                session_gen: self.session_gen,
             });
-        };
-        match cdc::assemble_blob(&self.stage_root, &manifest)? {
-            AssembleOutcome::Assembled(blob_path) => Ok(ReceiveBulkOutcome::Assembled {
-                content_hash: self.content_hash,
-                blob_path,
+        }
+        match self.part.finalize()? {
+            Some(part) => Ok(ReceiveBulkOutcome::Ready {
+                part,
+                session_gen: self.session_gen,
             }),
-            AssembleOutcome::MissingChunks(_) => Ok(ReceiveBulkOutcome::Partial {
-                content_hash: self.content_hash,
-                chunks_stored,
-            }),
-            AssembleOutcome::Corrupt => Ok(ReceiveBulkOutcome::Failed {
-                content_hash: self.content_hash,
-            }),
+            None => Ok(ReceiveBulkOutcome::Failed { content_hash }),
         }
     }
 }

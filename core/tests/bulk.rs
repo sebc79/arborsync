@@ -2,11 +2,12 @@
 //! `CONTENT_INDEX` zero-transfer dedup, resumable chunk transfers, and upload-then-commit.
 
 use std::fs;
+use std::path::Path;
 
-use arborsync_core::cdc::{self, ChunkHash, FastCdc};
-use arborsync_core::config::{CheckoutConfig, LoadedSlave};
+use arborsync_core::cdc::{ChunkHash, FastCdc};
+use arborsync_core::config::{CheckoutConfig, LoadedMaster, LoadedSlave};
 use arborsync_core::keys::format_hex_key;
-use arborsync_core::master::Reply as MasterReply;
+use arborsync_core::master::{Master, Reply as MasterReply};
 use arborsync_core::meta::hash_bytes;
 use arborsync_core::protocol::{
     ProtocolMessage, TransferFailure, TransferOutcome, TransferResult,
@@ -14,10 +15,31 @@ use arborsync_core::protocol::{
 use arborsync_core::slave::{Reply as SlaveReply, Slave};
 use arborsync_core::test_support::{
     self, ALICE, MASTER_PIN, MemoryContent, SyncSandbox, TestMaster, TestPair, TestSlave,
-    announce, bulk_chunks_for_bytes, file_meta, mem_store, p,
+    announce, bulk_chunks_for_bytes, file_meta, mem_store, p, slave_acl,
 };
 use arborsync_core::transfer::{BulkSource, FulfillJob, PreparedFulfill};
 use arborsync_core::watch::LocalEvent;
+
+fn tmp_du(root: &Path) -> (u64, usize) {
+    fn walk(d: &Path) -> (u64, usize) {
+        let mut s = (0, 0);
+        if let Ok(rd) = fs::read_dir(d) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    let (a, b) = walk(&p);
+                    s.0 += a;
+                    s.1 += b;
+                } else {
+                    s.0 += e.metadata().map(|m| m.len()).unwrap_or(0);
+                    s.1 += 1;
+                }
+            }
+        }
+        s
+    }
+    walk(&root.join(".arborsync-tmp"))
+}
 
 fn pseudo_random_bytes(len: usize, seed: u64) -> Vec<u8> {
     let mut out = Vec::with_capacity(len);
@@ -113,6 +135,8 @@ fn fastcdc_delta_transfer_sends_only_changed_chunks_for_multi_mb_file() {
         .any(|m| matches!(m, ProtocolMessage::FileAnnounce { .. })));
     pair.drive_ok(commits, "commit v2");
     assert_eq!(pair.read_central("src/big.bin"), v2);
+    assert_eq!(tmp_du(&pair.sandbox.central_root()), (0, 0));
+    assert_eq!(tmp_du(&pair.local), (0, 0));
 }
 
 #[test]
@@ -190,8 +214,8 @@ fn zero_transfer_dedup_on_copy_and_rename_upload() {
     assert_eq!(pair.read_central("src/orig.bin"), payload);
 
     // Now copy `orig.bin` to `copy.bin` on slave. Since master already has `payload` in
-    // CONTENT_INDEX, master MUST reply BlobReady immediately on BlobOffer (or slave already
-    // cached master_has_blobs and commits directly) with ZERO bulk chunks transferred!
+    // live `CONTENT_INDEX`, master MUST reply BlobReady immediately on BlobOffer with
+    // ZERO bulk chunks transferred!
     fs::write(pair.local.join("copy.bin"), &payload).unwrap();
     let copy_msgs = pair
         .slave
@@ -275,90 +299,111 @@ fn zero_transfer_dedup_across_two_checkouts_on_slave() {
 }
 
 // ===========================================================================
-// 3. Resumable chunked transfer across disconnect/reconnect
+// 3. Interrupted transfer cleanup, reconnect recovery, and startup tmp wipe
 // ===========================================================================
 
 #[test]
-fn resumable_chunked_transfer_fetches_only_remaining_chunks_after_reconnect() {
+fn interrupted_transfer_unlinks_part_and_recovers_via_basis_on_reconnect() {
     let sandbox = SyncSandbox::new();
     let mut slave = alice_slave(&sandbox);
     let local = slave.local("src");
 
-    // Create a multi-chunk file (~512 KiB -> multiple FastCDC chunks).
-    let payload = pseudo_random_bytes(512 * 1024, 0x8E50);
-    let manifest = FastCdc::default().chunk_bytes(&payload);
-    assert!(manifest.chunks.len() >= 4, "need >= 4 chunks for partial test");
+    // Seed an older basis version on disk so reconnect reuses matching basis chunks.
+    let v1 = pseudo_random_bytes(512 * 1024, 0x8E50);
+    fs::write(local.join("resume.bin"), &v1).unwrap();
+    let mut v2 = v1.clone();
+    v2[256 * 1024..256 * 1024 + 64].fill(0xAA);
+    let manifest = FastCdc::default().chunk_bytes(&v2);
+    assert!(manifest.chunks.len() >= 4, "need >= 4 chunks");
 
-    // 1. Master announces `/src/resume.bin`; slave sends NeedBlob.
-    let out = slave.send(announce("src", "/src/resume.bin", file_meta(&payload), None));
+    // 1. Master announces `/src/resume.bin` (v2); slave sends NeedBlob.
+    let out = slave.send(announce("src", "/src/resume.bin", file_meta(&v2), None));
     assert!(matches!(
         &out[..],
         [ProtocolMessage::NeedBlob { content_hash }] if *content_hash == manifest.content_hash
     ));
 
-    // 2. Master sends BlobManifest; slave requests all chunks.
+    // 2. Master sends BlobManifest; slave allocates one `.part`, fills basis chunks, and
+    //    requests only the changed chunks (far fewer than the full manifest!).
     let need1 = slave.send(ProtocolMessage::BlobManifest {
         content_hash: manifest.content_hash,
         size: manifest.size,
         chunks: manifest.chunks.clone(),
     });
-    let all_missing = match &need1[..] {
+    let missing1 = match &need1[..] {
         [ProtocolMessage::NeedChunks { missing, .. }] => missing.clone(),
         other => panic!("expected NeedChunks, got {other:?}"),
     };
-    assert!(all_missing.len() >= 4);
+    assert!(!missing1.is_empty() && missing1.len() <= 3);
+    assert_eq!(tmp_du(&local).1, 1, "exactly one active .part file while in flight");
 
-    // 3. Deliver ONLY the first half of chunks, then simulate a disconnect (`reset_session_state`)!
-    let split = all_missing.len() / 2;
-    let first_half = &all_missing[..split];
-    let partial_xfer =
-        arborsync_core::transfer::fulfill_bytes(manifest.content_hash, &payload, first_half)
-            .unwrap();
-    let _ = slave
-        .apply_bulk(partial_xfer.header, &partial_xfer.body)
-        .unwrap();
-    // File is not yet installed, but first-half chunks are persisted in `.arborsync-tmp/chunks/`.
-    assert!(!local.join("resume.bin").exists());
-    for h in first_half {
-        assert!(cdc::has_chunk(&local, *h));
-    }
-
-    // Disconnect!
+    // 3. Simulate a disconnect (`reset_session_state`) before chunks arrive:
+    //    the in-flight `.part` file MUST be unlinked immediately!
     slave.reset_session_state();
+    assert_eq!(
+        tmp_du(&local),
+        (0, 0),
+        "disconnect must unlink in-flight .part file"
+    );
+    assert_eq!(fs::read(local.join("resume.bin")).unwrap(), v1);
 
-    // 4. Reconnect and re-announce `/src/resume.bin`.
-    let out2 = slave.send(announce("src", "/src/resume.bin", file_meta(&payload), None));
+    // 4. Reconnect and re-announce `/src/resume.bin` -> recovers cleanly via basis + missing chunks!
+    let out2 = slave.send(announce("src", "/src/resume.bin", file_meta(&v2), None));
     assert!(matches!(&out2[..], [ProtocolMessage::NeedBlob { .. }]));
-
     let need2 = slave.send(ProtocolMessage::BlobManifest {
         content_hash: manifest.content_hash,
         size: manifest.size,
         chunks: manifest.chunks.clone(),
     });
-    let remaining = match &need2[..] {
+    let missing2 = match &need2[..] {
         [ProtocolMessage::NeedChunks { missing, .. }] => missing.clone(),
-        other => panic!("expected NeedChunks for remaining chunks, got {other:?}"),
+        other => panic!("expected NeedChunks on reconnect, got {other:?}"),
     };
-    assert_eq!(
-        remaining.len(),
-        all_missing.len() - split,
-        "resumed transfer must ONLY request remaining {} chunks, got {}",
-        all_missing.len() - split,
-        remaining.len()
-    );
-    for h in first_half {
-        assert!(
-            !remaining.contains(h),
-            "already-persisted chunk must not be re-requested"
-        );
-    }
+    assert_eq!(missing2, missing1);
 
-    // 5. Deliver remaining chunks -> blob assembles & installs atomically!
-    let rest_xfer =
-        arborsync_core::transfer::fulfill_bytes(manifest.content_hash, &payload, &remaining)
-            .unwrap();
-    slave.apply_bulk(rest_xfer.header, &rest_xfer.body).unwrap();
-    assert_eq!(fs::read(local.join("resume.bin")).unwrap(), payload);
+    // 5. Deliver remaining chunks -> verifies once, fsyncs once, renames directly into place!
+    let xfer =
+        arborsync_core::transfer::fulfill_bytes(manifest.content_hash, &v2, &missing2).unwrap();
+    slave.apply_bulk(xfer.header, &xfer.body).unwrap();
+    assert_eq!(fs::read(local.join("resume.bin")).unwrap(), v2);
+    assert_eq!(
+        tmp_du(&local),
+        (0, 0),
+        ".arborsync-tmp must be empty after install"
+    );
+}
+
+#[test]
+fn startup_wipes_stale_tmp_files_on_master_and_slave() {
+    let sandbox = SyncSandbox::new();
+    let master_tmp = sandbox.central_root().join(".arborsync-tmp");
+    fs::create_dir_all(master_tmp.join("nested")).unwrap();
+    fs::write(master_tmp.join("stale.part"), b"leftover-master-part").unwrap();
+    fs::write(master_tmp.join("nested/junk"), b"junk").unwrap();
+
+    let local = sandbox.add_checkout("dev-alice", "src");
+    let slave_tmp = local.join(".arborsync-tmp");
+    fs::create_dir_all(slave_tmp.join("chunks")).unwrap();
+    fs::write(slave_tmp.join("stale-download.part"), b"leftover-slave-part").unwrap();
+    fs::write(slave_tmp.join("chunks/dead"), b"dead-chunk").unwrap();
+
+    let m_cfg = sandbox.write_master_config(vec![slave_acl("dev-alice", ALICE, &["/src"])]);
+    let _master = Master::open(LoadedMaster::load(&m_cfg).unwrap(), mem_store()).unwrap();
+    assert!(!master_tmp.exists(), "Master::open must wipe .arborsync-tmp");
+    assert_eq!(tmp_du(&sandbox.central_root()), (0, 0));
+
+    let s_cfg = sandbox.write_slave_config(
+        "dev-alice",
+        vec![CheckoutConfig {
+            id: "src".into(),
+            central: "/src".into(),
+            local: local.to_string_lossy().into_owned(),
+        }],
+        vec![format_hex_key(&MASTER_PIN)],
+    );
+    let _slave = Slave::open(LoadedSlave::load(&s_cfg).unwrap(), mem_store()).unwrap();
+    assert!(!slave_tmp.exists(), "Slave::open must wipe .arborsync-tmp");
+    assert_eq!(tmp_du(&local), (0, 0));
 }
 
 // ===========================================================================
@@ -419,6 +464,67 @@ fn upload_then_commit_master_rejects_unbacked_announce_and_commits_atomically_on
         fs::read(sandbox.central_root().join("src/atomic.txt")).unwrap(),
         body
     );
+    assert_eq!(tmp_du(&sandbox.central_root()), (0, 0));
+
+    // 4. Staged `.part` files are immediately unlinked on CAS rejection and peer disconnect.
+    let conflict_body = b"rejected-upload-bytes";
+    let conflict_manifest = FastCdc::default().chunk_bytes(conflict_body);
+    let _ = master
+        .handle(
+            ALICE,
+            ProtocolMessage::BlobOffer {
+                content_hash: conflict_manifest.content_hash,
+                size: conflict_manifest.size,
+                chunks: conflict_manifest.chunks,
+                hint_path: Some(p("/src/atomic.txt")),
+            },
+        )
+        .unwrap();
+    let (chdr, cwire) = bulk_chunks_for_bytes(conflict_body);
+    assert!(matches!(
+        master.apply_bulk(ALICE, chdr, &cwire).unwrap(),
+        MasterReply::Send(ProtocolMessage::BlobReady { .. })
+    ));
+    assert_eq!(tmp_du(&sandbox.central_root()).1, 1);
+    // Reject via stale basis (None while /src/atomic.txt already exists).
+    assert!(matches!(
+        master
+            .handle(ALICE, announce("src", "/src/atomic.txt", file_meta(conflict_body), None))
+            .unwrap(),
+        MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+            outcome: TransferOutcome::Rejected(_),
+            ..
+        }))
+    ));
+    assert_eq!(
+        tmp_du(&sandbox.central_root()),
+        (0, 0),
+        "rejected FileAnnounce must unlink staged .part immediately"
+    );
+
+    // Disconnecting with an unconsumed staged `.part` unlinks it immediately.
+    let orphan_body = b"orphan-before-disconnect";
+    let orphan_manifest = FastCdc::default().chunk_bytes(orphan_body);
+    let _ = master
+        .handle(
+            ALICE,
+            ProtocolMessage::BlobOffer {
+                content_hash: orphan_manifest.content_hash,
+                size: orphan_manifest.size,
+                chunks: orphan_manifest.chunks,
+                hint_path: Some(p("/src/orphan.txt")),
+            },
+        )
+        .unwrap();
+    let (ohdr, owire) = bulk_chunks_for_bytes(orphan_body);
+    let _ = master.apply_bulk(ALICE, ohdr, &owire).unwrap();
+    assert_eq!(tmp_du(&sandbox.central_root()).1, 1);
+    master.disconnect(ALICE);
+    assert_eq!(
+        tmp_du(&sandbox.central_root()),
+        (0, 0),
+        "disconnect must unlink staged .part immediately"
+    );
 }
 
 #[test]
@@ -450,6 +556,10 @@ fn corrupt_chunk_is_rejected_and_does_not_install() {
         }
         other => panic!("expected BlobMissing on corrupt chunk, got {other:?}"),
     }
-    assert!(!cdc::has_blob(&sandbox.central_root(), manifest.content_hash));
+    assert_eq!(
+        tmp_du(&sandbox.central_root()),
+        (0, 0),
+        "corrupt chunk must unlink .part immediately"
+    );
     let _ = ChunkHash::from_content_hash(hash_bytes(body));
 }

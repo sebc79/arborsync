@@ -192,36 +192,36 @@ When both `local` and `remote` are present and have the same `EntryKind`:
   - Each chunk record is `ChunkHash[32] || u32be chunk_len || chunk_bytes[chunk_len]` (`CHUNK_RECORD_HEADER_LEN = 36`).
   - Maximum single chunk size: `MAX_BULK_CHUNK = 16 MiB`.
 
-### 6.2 FastCDC Chunking & Staging Layout
+### 6.2 FastCDC Chunking & Single-`.part` Staging Layout
 - ArborSync uses a zero-dependency streaming **FastCDC** chunker with a 256-entry Gear rolling hash table and normalized two-level cut-point masks:
   - `MIN_CHUNK = 16 KiB`
   - `AVG_CHUNK = 64 KiB`
   - `MAX_CHUNK = 256 KiB`
 - Each chunk is identified by `ChunkHash = BLAKE3(chunk_bytes)`; the whole file is identified by `ContentHash = BLAKE3(file_bytes)`.
-- Staging directories under `<root>/.arborsync-tmp/`:
-  - `chunks/<hex(chunk_hash)>` — verified individual chunks (enables resumable partial transfers across disconnects).
-  - `blobs/<hex(content_hash)>` — assembled, whole-blob BLAKE3-verified files ready for atomic install.
+- `<root>/.arborsync-tmp/` holds **only** active in-flight `<unique>.part` staging files (no persistent chunk or blob cache):
+  - Each transfer allocates one `.part` file sized to `manifest.size`, writes matched local basis chunks and verified incoming network chunks directly at their manifest offset(s) via `pwrite` (`write_all_at`) with zero per-chunk fsyncs, verifies the completed `.part` file with one streaming BLAKE3 pass and one `sync_all()`, and atomically renames / `RENAME_SWAP`s that exact `.part` file into the live destination.
+  - Every `.part` file is immediately unlinked on any error, hash mismatch, rejection, cancellation, or peer disconnect, and `<root>/.arborsync-tmp/` is wiped cleanly at startup in `Master::open` and `Slave::open`.
 
 ### 6.3 Upload-Then-Commit Handshake (Slave -> Master)
-For non-empty regular files whose `content_hash` is not already known to be on master:
+For non-empty regular files and symlinks:
 1. Slave computes the FastCDC manifest and sends:
    ```
    BlobOffer { content_hash, size, chunks: Vec<ChunkRef>, hint_path }
    ```
-2. Master checks `CONTENT_INDEX`, staged `blobs/<H>`, and `chunks/<C>`:
-   - If master already has the verified blob (e.g., dedup hit from another path or prior upload), master immediately replies **`BlobReady { content_hash }`**.
-   - Otherwise master replies **`NeedChunks { content_hash, missing: Vec<ChunkHash> }`** listing only the chunks it lacks.
-3. Slave opens a bulk stream and streams only the requested `missing` chunks. (If the local file changed or vanished before streaming, slave sends **`BlobMissing { content_hash }`**, aborts the stale offer, and marks the path dirty to re-offer the new version.)
-4. Master verifies every received chunk hash, reassembles the blob into `.arborsync-tmp/blobs/<H>`, verifies the whole-blob `ContentHash`, and replies **`BlobReady { content_hash }`**.
-5. Upon receiving `BlobReady`, the slave releases the queued **`FileAnnounce`** (and records `content_hash` in its session `master_has_blobs` cache). Master commits the metadata + atomic install from the staged blob and replies **`TransferResult { id, checkout_id, path, outcome, master_seq }`**.
+2. Master checks live `CONTENT_INDEX` (and any ready staged upload for the same peer):
+   - If master already has the verified blob (e.g., dedup hit from another live path), master immediately replies **`BlobReady { content_hash }`**.
+   - Otherwise master allocates a single `.arborsync-tmp/<unique>.part` file, `pwrite`s any matching chunks from an ACL-allowed basis file at `hint_path`, and replies **`NeedChunks { content_hash, missing: Vec<ChunkHash> }`** listing only the chunks it still lacks.
+3. Slave opens a bulk stream and streams only the requested `missing` chunks. (If the local file changed or vanished before streaming, slave sends **`BlobMissing { content_hash }`**, master unlinks the `.part` file, and slave marks the path dirty to re-offer the new version.)
+4. Master verifies every received chunk hash in memory, `pwrite`s it to the `.part` file, performs one whole-file BLAKE3 verification and one `sync_all()`, and replies **`BlobReady { content_hash }`**.
+5. Upon receiving `BlobReady`, the slave releases the queued **`FileAnnounce`**. Master atomically installs the staged `.part` file by direct rename (or CoW-clones from a live `CONTENT_INDEX` hit), unlinks any unconsumed `.part` file immediately on rejection/no-op/disconnect, and replies **`TransferResult { id, checkout_id, path, outcome, master_seq }`**.
 
 ### 6.4 Download Handshake (Master -> Slave)
 When a slave needs content for an incoming `FileMetadata` (from `ChangesResponse` or `FileAnnounce`):
-1. **Zero-transfer dedup**: Slave first checks `.arborsync-tmp/blobs/<H>` and `CONTENT_INDEX` across **all** its checkouts for a verified local copy of `content_hash`. If found, it stages via CoW clone/copy with zero network transfer.
+1. **Zero-transfer dedup**: Slave first checks live `CONTENT_INDEX` across **all** its checkouts for a verified local copy of `content_hash`. If found, it stages a `.part` file via CoW clone/copy with zero network transfer.
 2. Otherwise slave sends **`NeedBlob { content_hash }`**.
 3. Master replies **`BlobManifest { content_hash, size, chunks }`** (or **`BlobMissing { content_hash }`** if the source disappeared).
-4. Slave checks its local chunk store (and any existing file at the target path) and sends **`NeedChunks { content_hash, missing }`**.
-5. Master streams only the missing chunks over a bulk stream; slave verifies each chunk, assembles and verifies the blob, and installs it atomically.
+4. Slave allocates one `.arborsync-tmp/<unique>.part` file, `pwrite`s any matching chunks from live basis files at the target path(s), and sends **`NeedChunks { content_hash, missing }`**.
+5. Master streams only the missing chunks over a bulk stream; slave verifies each chunk in memory, `pwrite`s it to `.part`, verifies the whole `.part` file and fsyncs once, and atomically installs it by direct rename (CoW-cloning for any additional concurrent waiters for the same blob).
 
 ---
 

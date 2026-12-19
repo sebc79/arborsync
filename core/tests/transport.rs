@@ -511,13 +511,15 @@ async fn write_bulk_stream_from_file(kind: TransportKind) {
     assert_eq!(header.content_hash, manifest.content_hash);
     assert_eq!(header.size, got.len() as u64);
     let dst_dir = tempfile::tempdir().unwrap();
-    arborsync_core::cdc::ingest_chunk_records(dst_dir.path(), &got).unwrap();
-    match arborsync_core::cdc::assemble_blob(dst_dir.path(), &manifest).unwrap() {
-        arborsync_core::cdc::AssembleOutcome::Assembled(p) => {
-            assert_eq!(std::fs::read(p).unwrap(), body);
-        }
-        other => panic!("expected Assembled, got {other:?}"),
-    }
+    let mut part = arborsync_core::cdc::PartBuilder::create(dst_dir.path(), &manifest)
+        .unwrap()
+        .unwrap();
+    assert!(part.write_chunk_records(&got).unwrap());
+    let staged = part.finalize().unwrap().expect("finalized part");
+    let part_path = staged.path().to_path_buf();
+    assert_eq!(std::fs::read(&part_path).unwrap(), body);
+    drop(staged);
+    assert!(!part_path.exists());
 }
 
 #[tokio::test]

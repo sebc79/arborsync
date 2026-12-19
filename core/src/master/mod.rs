@@ -17,7 +17,7 @@ use std::sync::Arc;
 use tokio::sync::Notify;
 
 use crate::apply;
-use crate::cdc::BlobManifest;
+use crate::cdc::{PartBuilder, StagedPart};
 use crate::config::{LoadedMaster, MasterReload, ReloadError};
 use crate::hash::{ContentHash, FileNode};
 use crate::hashing::HashKey;
@@ -38,7 +38,7 @@ use crate::tune::Tune;
 
 use roster::{InterestKey, NotSubscribed, Roster, Session};
 
-pub use crate::apply::{ApplyError, BulkStage, VerifiedContent};
+pub use crate::apply::ApplyError;
 pub use crate::transfer::FulfillJob;
 pub use local::{CentralWalk, recompute_index, survey_central};
 pub use roster::{CheckoutName, Origin, SlaveId};
@@ -131,7 +131,8 @@ pub struct Master {
     store: RedbStorage,
     central_root: PathBuf,
     roster: Roster,
-    staged_manifests: HashMap<ContentHash, BlobManifest>,
+    in_flight_parts: HashMap<([u8; 32], ContentHash), PartBuilder>,
+    staged_uploads: HashMap<([u8; 32], ContentHash), StagedPart>,
     fulfilling: HashMap<u64, [u8; 32]>,
     next_fulfill_id: u64,
     hashing: HashSet<HashKey>,
@@ -150,7 +151,8 @@ impl Master {
             store,
             central_root,
             roster: Roster::default(),
-            staged_manifests: HashMap::new(),
+            in_flight_parts: HashMap::new(),
+            staged_uploads: HashMap::new(),
             fulfilling: HashMap::new(),
             next_fulfill_id: 0,
             hashing: HashSet::new(),
@@ -390,7 +392,8 @@ impl Master {
                 missing,
             } => self.on_need_chunks(peer, content_hash, missing),
             ProtocolMessage::BlobMissing { content_hash } => {
-                self.staged_manifests.remove(&content_hash);
+                self.in_flight_parts.remove(&(peer, content_hash));
+                self.staged_uploads.remove(&(peer, content_hash));
                 Ok(MasterStep::Reply(Reply::Quiet))
             }
             ProtocolMessage::RootReport {
@@ -426,7 +429,13 @@ impl Master {
         self.cfg.tune()
     }
 
+    pub(super) fn drop_peer_uploads(&mut self, peer: &[u8; 32]) {
+        self.in_flight_parts.retain(|(p, _), _| p != peer);
+        self.staged_uploads.retain(|(p, _), _| p != peer);
+    }
+
     pub fn disconnect(&mut self, peer: [u8; 32]) {
+        self.drop_peer_uploads(&peer);
         self.roster.disconnect_peer(&peer);
     }
 
@@ -617,6 +626,7 @@ impl Master {
             if self.authorize_peer(&peer).is_none() {
                 drop_peers.push(peer);
                 plan.drop_slave_ids.push(slave.as_str().to_string());
+                self.drop_peer_uploads(&peer);
                 self.roster.forget(&slave);
                 continue;
             }
@@ -726,6 +736,9 @@ impl Master {
         new: FileMetadata,
         authority: WriteAuthority,
     ) -> Result<MasterStep, MasterError> {
+        let staged_part = (!new.is_dir() && new.size() > 0)
+            .then(|| self.staged_uploads.remove(&(peer, new.content_hash())))
+            .flatten();
         let (session, checkout) =
             match self.check_session_path_failure(&peer, &checkout_id, &path, true) {
                 Ok(pair) => pair,
@@ -939,17 +952,20 @@ impl Master {
             }
         }
 
-        // Upload-then-commit: the blob must already be staged in `.arborsync-tmp/blobs/<H>`
-        // or present in `CONTENT_INDEX` (or empty). Apply atomically without holding
-        // half-done CAS state.
+        // Upload-then-commit: consume the peer's staged `.part` file directly
+        // via rename, or CoW-clone from a live `CONTENT_INDEX` dedup hit.
         let want_hash = target.content_hash();
         let expected_size = target.size();
         let prepared = if expected_size == 0 {
             apply::PreparedEntry::from_source(target.clone(), apply::LiveSource::Bytes(&[]))
         } else {
-            let Some(verified) =
-                self.stage_local_blob(want_hash, target.kind(), expected_size)?
-            else {
+            let source = match staged_part
+                .filter(|p| p.content_hash() == want_hash && p.size() == expected_size)
+            {
+                Some(part) => Some(apply::LiveSource::Part(part)),
+                None => self.stage_local_blob(want_hash, target.kind(), expected_size)?,
+            };
+            let Some(source) = source else {
                 return Ok(MasterStep::Reply(Reply::Send(
                     ProtocolMessage::transfer_failed(
                         transfer_id,
@@ -959,7 +975,7 @@ impl Master {
                     ),
                 )));
             };
-            apply::PreparedEntry::from_source(target.clone(), apply::LiveSource::Verified(verified))
+            apply::PreparedEntry::from_source(target.clone(), source)
         };
         let mutation = match &authority {
             WriteAuthority::SteadyCas { basis: None, .. } => apply::Mutation::Create(prepared),

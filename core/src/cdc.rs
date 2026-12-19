@@ -1,16 +1,18 @@
-//! Streaming FastCDC content-defined chunking and content-addressed blob/chunk staging.
+//! Streaming FastCDC content-defined chunking and single-`.part` blob staging.
 //!
 //! Zero external dependencies: uses a 256-entry Gear rolling hash table with normalized
 //! two-level chunking (`mask_s` below average, `mask_l` above average) and BLAKE3 hashes
 //! for both individual chunks (`ChunkHash`) and whole blobs (`ContentHash`).
 //!
-//! Staged chunks live at `<root>/.arborsync-tmp/chunks/<hex(chunk_hash)>`.
-//! Assembled verified blobs live at `<root>/.arborsync-tmp/blobs/<hex(content_hash)>`.
+//! Active transfers write into a single `<root>/.arborsync-tmp/<unique>.part` file via
+//! `pwrite` (`write_all_at`), verify the whole-file BLAKE3 and `sync_all()` once before
+//! atomic install, and unlink on every error, rejection, disconnect, or startup wipe.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom};
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -45,10 +47,6 @@ impl ChunkHash {
         &self.0
     }
 
-    pub fn to_hex(self) -> String {
-        hex_encode(&self.0)
-    }
-
     pub fn from_content_hash(h: ContentHash) -> Self {
         Self(*h.as_bytes())
     }
@@ -56,7 +54,11 @@ impl ChunkHash {
 
 impl fmt::Debug for ChunkHash {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "ChunkHash({})", &self.to_hex()[..12])
+        write!(f, "ChunkHash(")?;
+        for b in &self.0[..6] {
+            write!(f, "{b:02x}")?;
+        }
+        write!(f, ")")
     }
 }
 
@@ -76,37 +78,6 @@ pub struct BlobManifest {
     pub content_hash: ContentHash,
     pub size: u64,
     pub chunks: Vec<ChunkRef>,
-}
-
-/// Configuration for [`FastCdc`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FastCdcConfig {
-    pub min_size: usize,
-    pub avg_size: usize,
-    pub max_size: usize,
-}
-
-impl Default for FastCdcConfig {
-    fn default() -> Self {
-        Self {
-            min_size: MIN_CHUNK,
-            avg_size: AVG_CHUNK,
-            max_size: MAX_CHUNK,
-        }
-    }
-}
-
-impl FastCdcConfig {
-    pub fn new(min_size: usize, avg_size: usize, max_size: usize) -> Self {
-        assert!(min_size >= 64, "min_size must be at least 64 bytes");
-        assert!(avg_size >= min_size, "avg_size must be >= min_size");
-        assert!(max_size >= avg_size, "max_size must be >= avg_size");
-        Self {
-            min_size,
-            avg_size,
-            max_size,
-        }
-    }
 }
 
 /// Deterministic 256-entry 64-bit Gear rolling hash table (SplitMix64-derived).
@@ -136,58 +107,38 @@ const fn gear_mask(bits: u32) -> u64 {
     }
 }
 
-/// Streaming FastCDC content-defined chunker.
-#[derive(Clone, Copy, Debug)]
-pub struct FastCdc {
-    cfg: FastCdcConfig,
-    mask_s: u64,
-    mask_l: u64,
-}
+const AVG_BITS: u32 = (usize::BITS - AVG_CHUNK.leading_zeros()).saturating_sub(1);
+/// Normalized chunking (NC=1): stricter mask below avg, looser mask above avg.
+const MASK_S: u64 = gear_mask(AVG_BITS.saturating_add(1));
+const MASK_L: u64 = gear_mask(AVG_BITS.saturating_sub(1));
 
-impl Default for FastCdc {
-    fn default() -> Self {
-        Self::new(FastCdcConfig::default())
-    }
+/// Streaming FastCDC content-defined chunker.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FastCdc {
+    _priv: (),
 }
 
 impl FastCdc {
-    pub fn new(cfg: FastCdcConfig) -> Self {
-        // Number of bits corresponding to avg_size (e.g. 16 for 64 KiB).
-        let bits = (usize::BITS - cfg.avg_size.leading_zeros()).saturating_sub(1);
-        // Normalized chunking (NC=1): stricter mask below avg, looser mask above avg.
-        let mask_s = gear_mask(bits.saturating_add(1));
-        let mask_l = gear_mask(bits.saturating_sub(1));
-        Self {
-            cfg,
-            mask_s,
-            mask_l,
-        }
-    }
-
-    pub const fn config(&self) -> FastCdcConfig {
-        self.cfg
-    }
-
     /// Find the next cut point in `buf` (1..=buf.len()).
     pub fn next_cut(&self, buf: &[u8]) -> usize {
         let len = buf.len();
-        if len <= self.cfg.min_size {
+        if len <= MIN_CHUNK {
             return len;
         }
-        let max_end = len.min(self.cfg.max_size);
-        let normal_end = max_end.min(self.cfg.avg_size);
+        let max_end = len.min(MAX_CHUNK);
+        let normal_end = max_end.min(AVG_CHUNK);
         let mut fp: u64 = 0;
-        let mut i = self.cfg.min_size;
+        let mut i = MIN_CHUNK;
         while i < normal_end {
             fp = (fp << 1).wrapping_add(GEAR_TABLE[buf[i] as usize]);
-            if (fp & self.mask_s) == 0 {
+            if (fp & MASK_S) == 0 {
                 return i + 1;
             }
             i += 1;
         }
         while i < max_end {
             fp = (fp << 1).wrapping_add(GEAR_TABLE[buf[i] as usize]);
-            if (fp & self.mask_l) == 0 {
+            if (fp & MASK_L) == 0 {
                 return i + 1;
             }
             i += 1;
@@ -195,14 +146,14 @@ impl FastCdc {
         max_end
     }
 
-    /// Stream chunks from `reader` using a bounded buffer of `max_size` bytes (never loads
+    /// Stream chunks from `reader` using a bounded buffer of `MAX_CHUNK` bytes (never loads
     /// the whole stream into RAM), invoking `on_chunk(offset, chunk_ref, bytes)` for each chunk.
     pub fn stream_chunks<R: Read>(
         &self,
         mut reader: R,
         mut on_chunk: impl FnMut(u64, ChunkRef, &[u8]) -> io::Result<()>,
     ) -> io::Result<BlobManifest> {
-        let mut buf = vec![0u8; self.cfg.max_size];
+        let mut buf = vec![0u8; MAX_CHUNK];
         let mut valid = 0usize;
         let mut eof = false;
         let mut offset = 0u64;
@@ -210,7 +161,7 @@ impl FastCdc {
         let mut chunks = Vec::new();
 
         loop {
-            while !eof && valid < self.cfg.max_size {
+            while !eof && valid < MAX_CHUNK {
                 match reader.read(&mut buf[valid..]) {
                     Ok(0) => eof = true,
                     Ok(n) => valid += n,
@@ -264,37 +215,6 @@ impl FastCdc {
     pub fn chunk_bytes(&self, data: &[u8]) -> BlobManifest {
         self.chunk_reader(io::Cursor::new(data))
             .expect("in-memory chunking never fails")
-    }
-
-    /// Stream-chunk a local basis file and save any chunk whose hash is in `want`
-    /// into `<root>/.arborsync-tmp/chunks/<hex>`. Returns the number of chunks extracted.
-    pub fn extract_matching_chunks(
-        &self,
-        basis_path: &Path,
-        stage_root: &Path,
-        want: &HashSet<ChunkHash>,
-    ) -> io::Result<usize> {
-        if want.is_empty() {
-            return Ok(0);
-        }
-        let file = match crate::apply::open_nofollow_nonblock(basis_path) {
-            Ok(f) => f,
-            Err(err) if crate::meta::is_missing_or_non_regular(&err) => return Ok(0),
-            Err(err) => return Err(err),
-        };
-        let mut extracted = 0usize;
-        let mut seen = HashSet::new();
-        self.stream_chunks(file, |_, cref, bytes| {
-            if want.contains(&cref.hash)
-                && seen.insert(cref.hash)
-                && !has_chunk(stage_root, cref.hash)
-            {
-                put_chunk_verified(stage_root, cref.hash, bytes)?;
-                extracted += 1;
-            }
-            Ok(())
-        })?;
-        Ok(extracted)
     }
 
     /// Locate byte ranges `(ChunkHash, offset, len)` in `source_path` for all requested
@@ -380,247 +300,252 @@ pub fn manifest_for_host(
 }
 
 // ---------------------------------------------------------------------------
-// Content-addressed blob & chunk staging under `.arborsync-tmp/{blobs,chunks}`
+// Single-`.part` staging under `<root>/.arborsync-tmp/`
 // ---------------------------------------------------------------------------
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-pub fn blobs_dir(root: &Path) -> PathBuf {
-    root.join(RESERVED_TMP).join("blobs")
+/// Delete `<root>/.arborsync-tmp/` cleanly if it exists (used on startup and checkout add).
+pub fn wipe_tmp_dir(root: &Path) -> io::Result<()> {
+    crate::apply::remove_path_tree(&root.join(RESERVED_TMP), false, true).map_err(|err| match err {
+        crate::apply::ApplyError::Io { source, .. } => source,
+        other => io::Error::other(other),
+    })
 }
 
-pub fn chunks_dir(root: &Path) -> PathBuf {
-    root.join(RESERVED_TMP).join("chunks")
-}
-
-pub fn blob_path(root: &Path, content_hash: ContentHash) -> PathBuf {
-    blobs_dir(root).join(hex_encode(content_hash.as_bytes()))
-}
-
-pub fn chunk_path(root: &Path, chunk_hash: ChunkHash) -> PathBuf {
-    chunks_dir(root).join(chunk_hash.to_hex())
-}
-
-pub fn has_blob(root: &Path, content_hash: ContentHash) -> bool {
-    let path = blob_path(root, content_hash);
-    fs::symlink_metadata(&path).is_ok_and(|md| md.file_type().is_file())
-}
-
-pub fn has_chunk(root: &Path, chunk_hash: ChunkHash) -> bool {
-    let path = chunk_path(root, chunk_hash);
-    fs::symlink_metadata(&path).is_ok_and(|md| md.file_type().is_file())
-}
-
-/// Verify `bytes` against `chunk_hash` and atomically persist into `.arborsync-tmp/chunks/<hex>`.
-/// Returns `Ok(true)` if hash matched and stored, `Ok(false)` on hash mismatch.
-pub fn put_chunk(root: &Path, chunk_hash: ChunkHash, bytes: &[u8]) -> io::Result<bool> {
-    let actual = ChunkHash::from_bytes(*blake3::hash(bytes).as_bytes());
-    if actual != chunk_hash {
-        return Ok(false);
-    }
-    put_chunk_verified(root, chunk_hash, bytes)?;
-    Ok(true)
-}
-
-fn put_chunk_verified(root: &Path, chunk_hash: ChunkHash, bytes: &[u8]) -> io::Result<()> {
-    let dir = chunks_dir(root);
-    fs::create_dir_all(&dir)?;
-    let final_path = chunk_path(root, chunk_hash);
-    if fs::symlink_metadata(&final_path).is_ok_and(|md| md.file_type().is_file()) {
-        return Ok(());
-    }
-    atomic_write_in(&dir, &final_path, bytes)
-}
-
-/// Verify `bytes` against `content_hash` and atomically persist into `.arborsync-tmp/blobs/<hex>`.
-pub fn put_blob_bytes(root: &Path, content_hash: ContentHash, bytes: &[u8]) -> io::Result<bool> {
-    if crate::meta::hash_bytes(bytes) != content_hash {
-        return Ok(false);
-    }
-    let dir = blobs_dir(root);
-    fs::create_dir_all(&dir)?;
-    let final_path = blob_path(root, content_hash);
-    if fs::symlink_metadata(&final_path).is_ok_and(|md| md.file_type().is_file()) {
-        return Ok(true);
-    }
-    atomic_write_in(&dir, &final_path, bytes)?;
-    Ok(true)
-}
-
-fn atomic_write_in(dir: &Path, final_path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!(".part-{}-{seq}", std::process::id()));
-    let res = (|| -> io::Result<()> {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        drop(f);
-        fs::rename(&tmp, final_path)?;
-        Ok(())
-    })();
-    if res.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    res
-}
-
-/// Compute the deduplicated list of chunk hashes from `manifest` that are not yet
-/// stored in `<root>/.arborsync-tmp/chunks/`.
-pub fn missing_chunks(root: &Path, manifest: &BlobManifest) -> Vec<ChunkHash> {
-    let mut seen = HashSet::new();
-    let mut missing = Vec::new();
-    for cref in &manifest.chunks {
-        if seen.insert(cref.hash) && !has_chunk(root, cref.hash) {
-            missing.push(cref.hash);
-        }
-    }
-    missing
-}
-
-/// Outcome of assembling a blob from staged chunks.
-#[derive(Debug, PartialEq, Eq)]
-pub enum AssembleOutcome {
-    /// All chunks were present, verified, and assembled into `.arborsync-tmp/blobs/<hex>`.
-    Assembled(PathBuf),
-    /// Some chunks are still missing locally.
-    MissingChunks(Vec<ChunkHash>),
-    /// Chunks were present but failed per-chunk or whole-blob BLAKE3 / size verification.
-    Corrupt,
-}
-
-/// Stream-assemble `.arborsync-tmp/blobs/<hex(manifest.content_hash)>` from
-/// `.arborsync-tmp/chunks/<hex>` without buffering the whole blob into RAM.
-/// Verifies every chunk's BLAKE3 hash and length, plus the final whole-blob BLAKE3 and size.
-pub fn assemble_blob(root: &Path, manifest: &BlobManifest) -> io::Result<AssembleOutcome> {
-    let final_path = blob_path(root, manifest.content_hash);
-    if fs::symlink_metadata(&final_path).is_ok_and(|md| md.file_type().is_file()) {
-        if verify_blob_file(&final_path, manifest.content_hash, manifest.size)? {
-            return Ok(AssembleOutcome::Assembled(final_path));
-        }
-        let _ = fs::remove_file(&final_path);
-    }
-
-    let missing = missing_chunks(root, manifest);
-    if !missing.is_empty() {
-        return Ok(AssembleOutcome::MissingChunks(missing));
-    }
-
-    let dir = blobs_dir(root);
+pub(crate) fn unique_part_path(root: &Path) -> io::Result<PathBuf> {
+    let dir = root.join(RESERVED_TMP);
     fs::create_dir_all(&dir)?;
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!(".asm-{}-{seq}", std::process::id()));
+    Ok(dir.join(format!("part-{}-{seq}.part", std::process::id())))
+}
 
-    let res = (|| -> io::Result<AssembleOutcome> {
-        let mut out = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        let mut whole_hasher = blake3::Hasher::new();
-        let mut total_len = 0u64;
-        let mut chunk_buf = Vec::new();
+/// Verified, fsynced `.arborsync-tmp/<unique>.part` file ready for atomic install.
+/// Automatically unlinked on [`Drop`] unless consumed by rename (`into_path`).
+#[derive(Debug)]
+pub struct StagedPart {
+    path: PathBuf,
+    size: u64,
+    content_hash: ContentHash,
+}
 
+impl StagedPart {
+    pub(crate) fn from_verified(path: PathBuf, size: u64, content_hash: ContentHash) -> Self {
+        Self {
+            path,
+            size,
+            content_hash,
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn stage_root(&self) -> Option<&Path> {
+        self.path.parent().and_then(Path::parent)
+    }
+
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    pub fn content_hash(&self) -> ContentHash {
+        self.content_hash
+    }
+
+    pub(crate) fn into_path(mut self) -> PathBuf {
+        std::mem::take(&mut self.path)
+    }
+}
+
+impl Drop for StagedPart {
+    fn drop(&mut self) {
+        if !self.path.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// In-flight `.arborsync-tmp/<unique>.part` staging file populated at chunk
+/// offsets via `pwrite` (`write_all_at`). Unlinked on [`Drop`] unless
+/// finalized into a [`StagedPart`].
+#[derive(Debug)]
+pub struct PartBuilder {
+    // Field order matters: `file` must close before `Drop` unlinks `path`.
+    file: Option<File>,
+    path: PathBuf,
+    content_hash: ContentHash,
+    size: u64,
+    chunk_order: Vec<ChunkHash>,
+    pending: HashMap<ChunkHash, (u32, Vec<u64>)>,
+}
+
+impl PartBuilder {
+    /// Validate `manifest` and allocate an exclusive `.arborsync-tmp/<unique>.part`
+    /// file sized to `manifest.size`. Returns `Ok(None)` if `manifest` is invalid.
+    pub fn create(stage_root: &Path, manifest: &BlobManifest) -> io::Result<Option<Self>> {
+        let mut cursor = 0u64;
+        let mut chunk_order = Vec::new();
+        let mut pending: HashMap<ChunkHash, (u32, Vec<u64>)> = HashMap::new();
         for cref in &manifest.chunks {
-            let cpath = chunk_path(root, cref.hash);
-            let mut cf = match File::open(&cpath) {
+            let Some(next) = cursor.checked_add(cref.len as u64) else {
+                return Ok(None);
+            };
+            match pending.get_mut(&cref.hash) {
+                Some((len, locs)) if *len == cref.len => locs.push(cursor),
+                Some(_) => return Ok(None),
+                None => {
+                    chunk_order.push(cref.hash);
+                    pending.insert(cref.hash, (cref.len, vec![cursor]));
+                }
+            }
+            cursor = next;
+        }
+        if cursor != manifest.size {
+            return Ok(None);
+        }
+        let path = unique_part_path(stage_root)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)?;
+        let builder = Self {
+            file: Some(file),
+            path,
+            content_hash: manifest.content_hash,
+            size: manifest.size,
+            chunk_order,
+            pending,
+        };
+        builder.file.as_ref().expect("part file open").set_len(manifest.size)?;
+        Ok(Some(builder))
+    }
+
+    pub fn content_hash(&self) -> ContentHash {
+        self.content_hash
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    /// Deduplicated missing chunk hashes in manifest order.
+    pub fn missing_chunks(&self) -> Vec<ChunkHash> {
+        self.chunk_order
+            .iter()
+            .copied()
+            .filter(|h| self.pending.contains_key(h))
+            .collect()
+    }
+
+    /// Stream-scan `basis_paths` and `pwrite` any chunks matching the manifest directly
+    /// at their target offset(s) in this `.part` file (zero fsyncs, bounded RAM).
+    pub fn fill_from_basis(&mut self, basis_paths: &[PathBuf]) -> io::Result<()> {
+        let cdc = FastCdc::default();
+        for basis_path in basis_paths {
+            if self.pending.is_empty() {
+                break;
+            }
+            let basis_file = match crate::apply::open_nofollow_nonblock(basis_path) {
                 Ok(f) => f,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                    return Ok(AssembleOutcome::MissingChunks(vec![cref.hash]));
+                Err(err)
+                    if crate::meta::is_missing_or_non_regular(&err)
+                        || err.kind() == io::ErrorKind::PermissionDenied =>
+                {
+                    continue;
                 }
                 Err(err) => return Err(err),
             };
-            chunk_buf.clear();
-            cf.read_to_end(&mut chunk_buf)?;
-            if chunk_buf.len() != cref.len as usize {
-                let _ = fs::remove_file(&cpath);
-                return Ok(AssembleOutcome::Corrupt);
-            }
-            let actual = ChunkHash::from_bytes(*blake3::hash(&chunk_buf).as_bytes());
-            if actual != cref.hash {
-                let _ = fs::remove_file(&cpath);
-                return Ok(AssembleOutcome::Corrupt);
-            }
-            whole_hasher.update(&chunk_buf);
-            out.write_all(&chunk_buf)?;
-            total_len += chunk_buf.len() as u64;
+            let file = self.file.as_ref().expect("part file open");
+            let pending = &mut self.pending;
+            cdc.stream_chunks(basis_file, |_, cref, bytes| {
+                if pending
+                    .get(&cref.hash)
+                    .is_some_and(|(len, _)| *len as usize == bytes.len())
+                {
+                    let (_, locs) = pending.remove(&cref.hash).expect("checked");
+                    for off in locs {
+                        file.write_all_at(bytes, off)?;
+                    }
+                }
+                Ok(())
+            })?;
         }
+        Ok(())
+    }
 
-        if total_len != manifest.size {
-            return Ok(AssembleOutcome::Corrupt);
+    /// Verify `bytes` against `chunk_hash` in memory and `pwrite` at every manifest
+    /// offset for `chunk_hash` (zero fsyncs). Returns `Ok(false)` on mismatch.
+    pub fn write_chunk(&mut self, chunk_hash: ChunkHash, bytes: &[u8]) -> io::Result<bool> {
+        let Some((expected_len, _)) = self.pending.get(&chunk_hash) else {
+            return Ok(false);
+        };
+        if *expected_len as usize != bytes.len()
+            || ChunkHash::from_bytes(*blake3::hash(bytes).as_bytes()) != chunk_hash
+        {
+            return Ok(false);
         }
-        let actual_blob = ContentHash::from_bytes(*whole_hasher.finalize().as_bytes());
-        if actual_blob != manifest.content_hash {
-            return Ok(AssembleOutcome::Corrupt);
+        let (_, locs) = self.pending.remove(&chunk_hash).expect("checked");
+        let file = self.file.as_ref().expect("part file open");
+        for off in locs {
+            file.write_all_at(bytes, off)?;
         }
-        out.sync_all()?;
-        drop(out);
-        fs::rename(&tmp, &final_path)?;
-        Ok(AssembleOutcome::Assembled(final_path))
-    })();
+        Ok(true)
+    }
 
-    match res {
-        Ok(AssembleOutcome::Assembled(p)) => Ok(AssembleOutcome::Assembled(p)),
-        Ok(other) => {
-            let _ = fs::remove_file(&tmp);
-            Ok(other)
+    /// Ingest framed chunk records (`[chunk_hash: 32][len: u32be][bytes]`) into this
+    /// `.part` file. Returns `Ok(false)` on framing error or chunk hash mismatch.
+    pub fn write_chunk_records(&mut self, mut data: &[u8]) -> io::Result<bool> {
+        while !data.is_empty() {
+            if data.len() < CHUNK_RECORD_HEADER_LEN {
+                return Ok(false);
+            }
+            let hash = ChunkHash::from_bytes(data[..32].try_into().expect("32 bytes"));
+            let len = u32::from_be_bytes(data[32..36].try_into().expect("4 bytes")) as usize;
+            data = &data[36..];
+            if data.len() < len || !self.write_chunk(hash, &data[..len])? {
+                return Ok(false);
+            }
+            data = &data[len..];
         }
-        Err(err) => {
-            let _ = fs::remove_file(&tmp);
-            Err(err)
+        Ok(true)
+    }
+
+    /// Hash the completed `.part` file once, verify `content_hash` and `size`,
+    /// call `sync_all()` ONCE, and convert into a [`StagedPart`].
+    pub fn finalize(mut self) -> io::Result<Option<StagedPart>> {
+        if !self.pending.is_empty() {
+            return Ok(None);
         }
+        let mut file = self.file.take().expect("part file open");
+        file.seek(SeekFrom::Start(0))?;
+        let mut hasher = blake3::Hasher::new();
+        let len = io::copy(&mut file, &mut hasher)?;
+        if len != self.size
+            || ContentHash::from_bytes(*hasher.finalize().as_bytes()) != self.content_hash
+        {
+            return Ok(None);
+        }
+        file.sync_all()?;
+        drop(file);
+        Ok(Some(StagedPart::from_verified(
+            std::mem::take(&mut self.path),
+            self.size,
+            self.content_hash,
+        )))
     }
 }
 
-/// Stream-verify that `path` is a regular file with exact size `expected_size` and BLAKE3 `want_hash`.
-pub fn verify_blob_file(
-    path: &Path,
-    want_hash: ContentHash,
-    expected_size: u64,
-) -> io::Result<bool> {
-    let mut file = match crate::apply::open_nofollow_nonblock(path) {
-        Ok(f) => f,
-        Err(err) if crate::meta::is_missing_or_non_regular(&err) => return Ok(false),
-        Err(err) => return Err(err),
-    };
-    let mut hasher = blake3::Hasher::new();
-    let len = io::copy(&mut file, &mut hasher)?;
-    Ok(len == expected_size && ContentHash::from_bytes(*hasher.finalize().as_bytes()) == want_hash)
-}
-
-/// Ingest a slice of framed chunk records (`[chunk_hash: 32][len: u32be][bytes]`)
-/// into `<root>/.arborsync-tmp/chunks/`, verifying each chunk's BLAKE3 hash.
-/// Returns the number of chunks successfully verified and stored, or `Err` on framing error.
-pub fn ingest_chunk_records(root: &Path, mut data: &[u8]) -> io::Result<u32> {
-    let mut count = 0u32;
-    while !data.is_empty() {
-        if data.len() < CHUNK_RECORD_HEADER_LEN {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "truncated chunk record header",
-            ));
+impl Drop for PartBuilder {
+    fn drop(&mut self) {
+        self.file.take();
+        if !self.path.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.path);
         }
-        let hash = ChunkHash::from_bytes(data[..32].try_into().expect("32 bytes"));
-        let len = u32::from_be_bytes(data[32..36].try_into().expect("4 bytes")) as usize;
-        data = &data[36..];
-        if data.len() < len {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "truncated chunk record body",
-            ));
-        }
-        let chunk_bytes = &data[..len];
-        data = &data[len..];
-        if !put_chunk(root, hash, chunk_bytes)? {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "chunk BLAKE3 hash mismatch",
-            ));
-        }
-        count += 1;
     }
-    Ok(count)
 }
 
 /// Encode a chunk record `[chunk_hash: 32][len: u32be][bytes]` into `out`.
@@ -628,16 +553,6 @@ pub fn encode_chunk_record(out: &mut Vec<u8>, hash: ChunkHash, bytes: &[u8]) {
     out.extend_from_slice(hash.as_bytes());
     out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
     out.extend_from_slice(bytes);
-}
-
-pub fn hex_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
 }
 
 #[cfg(test)]
@@ -702,51 +617,63 @@ mod tests {
     }
 
     #[test]
-    fn chunk_store_assemble_and_resumable_partial_chunks() {
+    fn part_builder_basis_repeated_chunks_and_raii_cleanup() {
         let dir = tempfile::tempdir().unwrap();
-        let cdc = FastCdc::new(FastCdcConfig::new(512, 2048, 8192));
-        let data = pseudo_random_bytes(32 * 1024, 0x1234);
+        let cdc = FastCdc::default();
+        // Build a blob with repeated identical chunks (2x same 128 KiB block + unique tail).
+        let block = pseudo_random_bytes(128 * 1024, 0x1234);
+        let tail = pseudo_random_bytes(48 * 1024, 0x5678);
+        let mut data = Vec::new();
+        data.extend_from_slice(&block);
+        data.extend_from_slice(&block);
+        data.extend_from_slice(&tail);
         let manifest = cdc.chunk_bytes(&data);
         assert!(manifest.chunks.len() >= 4);
 
-        // Store first half of chunks (simulating interrupted transfer).
-        let split = manifest.chunks.len() / 2;
-        let mut offset = 0usize;
-        for (i, cref) in manifest.chunks.iter().enumerate() {
-            let slice = &data[offset..offset + cref.len as usize];
-            offset += cref.len as usize;
-            if i < split {
-                assert!(put_chunk(dir.path(), cref.hash, slice).unwrap());
-            }
-        }
-        let still_missing = missing_chunks(dir.path(), &manifest);
-        assert!(!still_missing.is_empty());
-        assert!(still_missing.len() <= manifest.chunks.len() - split);
+        // Seed a basis file containing only the first block.
+        let basis_path = dir.path().join("basis.bin");
+        fs::write(&basis_path, &block).unwrap();
 
-        // Assemble reports missing chunks.
-        assert!(matches!(
-            assemble_blob(dir.path(), &manifest).unwrap(),
-            AssembleOutcome::MissingChunks(_)
-        ));
+        let mut part = PartBuilder::create(dir.path(), &manifest).unwrap().unwrap();
+        let part_path = part.path.clone();
+        assert!(part_path.exists());
+        part.fill_from_basis(&[basis_path]).unwrap();
+        let missing = part.missing_chunks();
+        assert!(!missing.is_empty());
+        assert!(missing.len() < manifest.chunks.len());
 
         // Deliver remaining chunks via framed chunk records.
         let mut wire = Vec::new();
+        let missing_set: HashSet<ChunkHash> = missing.iter().copied().collect();
+        let mut emitted = HashSet::new();
         let mut offset = 0usize;
-        for (i, cref) in manifest.chunks.iter().enumerate() {
+        for cref in &manifest.chunks {
             let slice = &data[offset..offset + cref.len as usize];
             offset += cref.len as usize;
-            if i >= split {
+            if missing_set.contains(&cref.hash) && emitted.insert(cref.hash) {
                 encode_chunk_record(&mut wire, cref.hash, slice);
             }
         }
-        ingest_chunk_records(dir.path(), &wire).unwrap();
+        assert!(part.write_chunk_records(&wire).unwrap());
+        assert!(part.is_complete());
 
-        // Now assembly succeeds and matches original data byte-for-byte.
-        match assemble_blob(dir.path(), &manifest).unwrap() {
-            AssembleOutcome::Assembled(path) => {
-                assert_eq!(fs::read(path).unwrap(), data);
-            }
-            other => panic!("expected Assembled, got {other:?}"),
-        }
+        let staged = part.finalize().unwrap().expect("finalized part");
+        assert_eq!(fs::read(staged.path()).unwrap(), data);
+        assert_eq!(staged.size(), data.len() as u64);
+        assert_eq!(staged.content_hash(), manifest.content_hash);
+        drop(staged);
+        assert!(!part_path.exists(), "StagedPart must unlink on Drop");
+
+        // Dropping an incomplete PartBuilder also unlinks immediately.
+        let incomplete = PartBuilder::create(dir.path(), &manifest).unwrap().unwrap();
+        let incomplete_path = incomplete.path.clone();
+        assert!(incomplete_path.exists());
+        drop(incomplete);
+        assert!(!incomplete_path.exists(), "PartBuilder must unlink on Drop");
+
+        // Startup wipe removes `.arborsync-tmp/` completely.
+        fs::write(dir.path().join(RESERVED_TMP).join("stale.part"), b"stale").unwrap();
+        wipe_tmp_dir(dir.path()).unwrap();
+        assert!(!dir.path().join(RESERVED_TMP).exists());
     }
 }
