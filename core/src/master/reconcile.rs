@@ -75,6 +75,9 @@ impl Master {
         self.prune_synced_seqs(|peer, ck| peer != slave.as_str() || active_checkouts.contains(ck));
         let mut acks = Vec::with_capacity(checkouts.len());
         for checkout in checkouts {
+            if checkout.conflicts > 0 {
+                self.roster.set_conflicts(&slave, &CheckoutName::new(&checkout.id), checkout.conflicts);
+            }
             acks.push(CheckoutAck {
                 master_root: index::subtree_root(
                     &self.store,
@@ -100,11 +103,13 @@ impl Master {
         path: CanonicalPath,
         root: SubtreeRoot,
         seq: u64,
+        conflicts: u64,
     ) -> Result<ProtocolMessage, MasterError> {
         let (session, _) = match self.check_session_path(&peer, &checkout_id, &path, false) {
             Ok(pair) => pair,
             Err(msg) => return Ok(msg),
         };
+        self.roster.set_conflicts(&session.slave, &CheckoutName::new(&checkout_id), conflicts);
         let master_seq = self.master_seq()?;
         let matched = if seq == master_seq {
             let master_root = index::subtree_root(&self.store, &CheckoutId::master(), &path)

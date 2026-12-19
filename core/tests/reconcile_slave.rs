@@ -32,7 +32,7 @@ fn subscribe_ack_on_empty_checkout_reports_empty_dir() {
     let mut slave = alice_slave(&sandbox, MemoryContent::new());
     assert!(matches!(
         &slave.send(sub_ack())[..],
-        [ProtocolMessage::RootReport { checkout_id, path, root, seq: 0 }]
+        [ProtocolMessage::RootReport { checkout_id, path, root, seq: 0, conflicts: 0 }]
             if checkout_id == "src" && path == &p("/src") && *root == empty_dir_node().into()
     ));
 }

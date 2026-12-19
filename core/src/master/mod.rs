@@ -337,12 +337,14 @@ impl Master {
                 path,
                 root,
                 seq,
+                conflicts,
             } => Ok(MasterStep::Reply(Reply::Send(self.on_root_report(
                 peer,
                 checkout_id,
                 path,
                 root,
                 seq,
+                conflicts,
             )?))),
             ProtocolMessage::GetChanges {
                 checkout_id,
@@ -513,6 +515,7 @@ impl Master {
                     outbox: usize::from(session.pending_notify_seq.is_some()),
                     ..Queues::default()
                 },
+                conflicts: session.conflicts.iter().map(|(k, &v)| (k.as_str().to_string(), v)).collect(),
             })
             .collect();
         self.status.take_master(live)

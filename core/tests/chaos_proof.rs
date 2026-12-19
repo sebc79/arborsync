@@ -31,7 +31,7 @@ use arborsync_core::protocol::{
     BulkHeader, ProtocolMessage, TransferFailure, TransferOutcome, TransferResult,
 };
 use arborsync_core::rules::roots_match_for_checkout;
-use arborsync_core::slave::{Reply as SlaveReply, RescanStat, Slave};
+use arborsync_core::slave::{LinkState, Reply as SlaveReply, RescanStat, Slave};
 use arborsync_core::storage::{CheckoutId, RedbStorage};
 use arborsync_core::test_support::{
     ALICE, SyncSandbox, commit_create, commit_delete, commit_rename, file_meta, p, root_report,
@@ -1808,4 +1808,116 @@ fn review3_probe_atomic_save_concurrent_master_edit_conflict() {
             "sync_tmp={sync_tmp}: Bob's atomic save must be preserved in .arborsync-conflicts/"
         );
     }
+}
+
+#[test]
+fn slice_s8_delete_wins_conflict_visible_in_slave_and_master_status() {
+    let mut c = review_cluster();
+    c.quiesce_and_assert_converged(20);
+    c.local_write(Target::Master, &p("/src/contested.txt"), WriteKind::File(b"base"));
+    c.quiesce_and_assert_converged(40);
+
+    c.disconnect_slave(BOB);
+    c.local_delete(Target::Master, &p("/src/contested.txt"));
+    c.quiesce_online(30);
+    c.local_write(Target::Slave(BOB, "src"), &p("/src/contested.txt"), WriteKind::File(b"bob-edit"));
+    c.connect_slave(BOB);
+    c.quiesce_and_assert_converged(80);
+
+    let bob_status = c.slaves.get_mut(&BOB).unwrap().slave_mut().take_status(LinkState {
+        connected: true,
+        parked: 0,
+        sending: 0,
+        work_depth: 0,
+    });
+    assert_eq!(bob_status.conflicts, 1);
+    assert_eq!(bob_status.recent_conflicts, vec!["/src/contested.txt"]);
+    let bob_line = bob_status.line(5);
+    assert!(bob_line.contains("conflicts=1"), "{bob_line}");
+    assert!(bob_line.contains("recent_conflicts=/src/contested.txt"), "{bob_line}");
+
+    let master_status = c.master_mut().take_status();
+    let bob_peer = master_status.slaves.iter().find(|s| s.slave_id == "bob").unwrap();
+    let alice_peer = master_status.slaves.iter().find(|s| s.slave_id == "alice").unwrap();
+    assert_eq!(bob_peer.conflicts.get("src"), Some(&1));
+    assert!(alice_peer.conflicts.is_empty());
+    let master_lines = master_status.lines(5);
+    assert!(master_lines[0].contains("conflicts=1"), "{}", master_lines[0]);
+    let bob_master_line = master_lines.iter().find(|l| l.contains("slave=bob")).unwrap();
+    assert!(bob_master_line.contains("conflicts=1"), "{bob_master_line}");
+    assert!(bob_master_line.contains("checkout_conflicts=src:1"), "{bob_master_line}");
+    let alice_master_line = master_lines.iter().find(|l| l.contains("slave=alice")).unwrap();
+    assert!(!alice_master_line.contains("conflicts="), "{alice_master_line}");
+
+    // Removing the sidecar and rescanning clears conflicts on both Bob and Master.
+    let bob_src = c.slave_checkout_paths(BOB, "src").1;
+    fs::remove_dir_all(bob_src.join(RESERVED_CONFLICTS)).unwrap();
+    c.tick_rescans(true);
+    c.quiesce_and_assert_converged(40);
+    let bob_cleared = c.slaves.get_mut(&BOB).unwrap().slave_mut().take_status(LinkState {
+        connected: true,
+        parked: 0,
+        sending: 0,
+        work_depth: 0,
+    });
+    assert_eq!(bob_cleared.conflicts, 0);
+    assert!(bob_cleared.recent_conflicts.is_empty());
+    assert!(!bob_cleared.line(5).contains("conflicts="));
+    let master_cleared = c.master_mut().take_status();
+    assert!(master_cleared.slaves.iter().all(|s| s.conflicts.is_empty()));
+    assert!(master_cleared.lines(5).iter().all(|l| !l.contains("conflicts=")));
+}
+
+#[test]
+fn slice_s8_restart_derives_conflicts_and_newest_five_from_disk() {
+    let mut c = review_cluster();
+    c.quiesce_and_assert_converged(20);
+    c.disconnect_slave(BOB);
+
+    let bob_src = c.slave_checkout_paths(BOB, "src").1;
+    let conflicts_root = bob_src.join(RESERVED_CONFLICTS);
+    let files = [
+        ("src/f1.txt--0123456789abcdef", 1_700_000_001i64),
+        ("src/f2.txt--0123456789abcdef", 1_700_000_002),
+        ("src/f3.txt--0123456789abcdef", 1_700_000_003),
+        ("src/f4.txt--0123456789abcdef", 1_700_000_004),
+        ("src/f5.txt--0123456789abcdef", 1_700_000_005),
+        ("src/f6.txt--0123456789abcdef", 1_700_000_006),
+        ("src/nested/f7.txt--0123456789abcdef", 1_700_000_007),
+    ];
+    for (rel, secs) in files {
+        let full = conflicts_root.join(rel);
+        fs::create_dir_all(full.parent().unwrap()).unwrap();
+        fs::write(&full, rel.as_bytes()).unwrap();
+        filetime::set_file_mtime(&full, FileTime::from_unix_time(secs, 0)).unwrap();
+    }
+
+    // Fresh Slave::open derives count and newest 5 paths purely from disk (no DB table).
+    c.crash_restart_slave(BOB);
+    let bob_status = c.slaves.get_mut(&BOB).unwrap().slave_mut().take_status(LinkState::offline(0));
+    assert_eq!(bob_status.conflicts, 7);
+    assert_eq!(
+        bob_status.recent_conflicts,
+        vec![
+            "/src/nested/f7.txt",
+            "/src/f6.txt",
+            "/src/f5.txt",
+            "/src/f4.txt",
+            "/src/f3.txt",
+        ]
+    );
+    let bob_line = bob_status.line(5);
+    assert!(bob_line.contains("conflicts=7"), "{bob_line}");
+    assert!(bob_line.contains("recent_conflicts=/src/nested/f7.txt,/src/f6.txt,/src/f5.txt,/src/f4.txt,/src/f3.txt"), "{bob_line}");
+
+    // Reconnecting reports the derived count to Master via Subscribe immediately.
+    c.connect_slave(BOB);
+    c.quiesce_and_assert_converged(40);
+    let master_status = c.master_mut().take_status();
+    let bob_peer = master_status.slaves.iter().find(|s| s.slave_id == "bob").unwrap();
+    assert_eq!(bob_peer.conflicts.get("src"), Some(&7));
+    let master_lines = master_status.lines(5);
+    assert!(master_lines[0].contains("conflicts=7"), "{}", master_lines[0]);
+    let bob_master_line = master_lines.iter().find(|l| l.contains("slave=bob")).unwrap();
+    assert!(bob_master_line.contains("conflicts=7 checkout_conflicts=src:7"), "{bob_master_line}");
 }

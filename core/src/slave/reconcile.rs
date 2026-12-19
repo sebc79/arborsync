@@ -324,11 +324,13 @@ impl Slave {
         path: &CanonicalPath,
         seq: u64,
     ) -> Result<ProtocolMessage, SlaveError> {
+        let conflicts = self.checkouts.get(checkout_id).map_or(0, |c| c.conflict_count);
         Ok(ProtocolMessage::RootReport {
             root: index::subtree_root(&self.store, ck, path).map_err(SlaveError::index)?,
             path: path.clone(),
             checkout_id: checkout_id.into(),
             seq,
+            conflicts,
         })
     }
 
@@ -887,6 +889,10 @@ impl Slave {
         let checkout_id = walk.checkout_id;
         let (ck_id, central, seq) = {
             let ck = self.checkouts.get_mut(&checkout_id).unwrap();
+            let (conflicts, recent) = super::scan_conflicts_dir(&ck.local);
+            if conflicts != ck.conflict_count {
+                (ck.conflict_count, ck.recent_conflicts) = (conflicts, recent);
+            }
             ck.last_snapshot_seq = None;
             if ck.is_catching_up() || ck.known_master_seq > ck.synced_seq {
                 ck.pending_root_report = true;

@@ -1,12 +1,14 @@
 use arborsync_core::LocalEvent;
-use arborsync_core::hash::ContentHash;
+use arborsync_core::hash::{ContentHash, SubtreeRoot};
 use arborsync_core::master::Reply;
 use arborsync_core::meta::{FileMetadata, hash_bytes};
-use arborsync_core::protocol::{ProtocolMessage, TransferId, TransferOutcome, TransferResult};
+use arborsync_core::protocol::{
+    CheckoutRef, ProtocolMessage, TransferId, TransferOutcome, TransferResult,
+};
 use arborsync_core::slave::LinkState;
 use arborsync_core::status::{Flow, Health, Queues, classify};
 use arborsync_core::test_support::{
-    ALICE, MTIME, MemoryContent, SyncSandbox, alice_slave, changes_present, p, subscribe,
+    ALICE, MTIME, MemoryContent, SyncSandbox, alice_slave, changes_present, file_meta, p, subscribe,
     two_slave_master,
 };
 
@@ -282,4 +284,73 @@ fn slave_waiting_on_master_bytes_reports_pending_and_stuck() {
         status.line(5),
         "status 5s health=stuck connected=true in=1 out=1 cas_ok=0 cas_rej=0 apply_ok=0 apply_fail=0 bulk_in=0 bulk_out=0 bytes_in=0 bytes_out=0 changes=1 root=0 local=0 rescan=0 flushed=0 pending=1 pending_renames=0 parked=0 sending=0 work=0 last_error=-"
     );
+}
+
+#[test]
+fn conflicts_reported_in_subscribe_and_root_report_surface_in_status() {
+    let sandbox = SyncSandbox::new();
+    let mut master = two_slave_master(&sandbox, MemoryContent::new());
+    master
+        .handle(
+            ALICE,
+            ProtocolMessage::Subscribe {
+                slave_id: "dev-alice".into(),
+                checkouts: vec![CheckoutRef {
+                    id: "src".into(),
+                    central: p("/src"),
+                    case_insensitive: false,
+                    conflicts: 2,
+                }],
+            },
+        )
+        .unwrap();
+    let st = master.take_status();
+    assert_eq!(st.slaves[0].conflicts.get("src"), Some(&2));
+    assert!(st.lines(5)[0].contains("conflicts=2"), "{}", st.lines(5)[0]);
+    assert!(st.lines(5)[1].contains("conflicts=2 checkout_conflicts=src:2"), "{}", st.lines(5)[1]);
+
+    // RootReport updates conflict count and clears it when zero.
+    let seq = master.master_seq().unwrap();
+    master
+        .handle(
+            ALICE,
+            ProtocolMessage::RootReport {
+                checkout_id: "src".into(),
+                path: p("/src"),
+                root: SubtreeRoot::ZERO,
+                seq,
+                conflicts: 3,
+            },
+        )
+        .unwrap();
+    let st = master.take_status();
+    assert_eq!(st.slaves[0].conflicts.get("src"), Some(&3));
+    assert!(st.lines(5)[1].contains("conflicts=3 checkout_conflicts=src:3"), "{}", st.lines(5)[1]);
+
+    master
+        .handle(
+            ALICE,
+            ProtocolMessage::RootReport {
+                checkout_id: "src".into(),
+                path: p("/src"),
+                root: SubtreeRoot::ZERO,
+                seq,
+                conflicts: 0,
+            },
+        )
+        .unwrap();
+    let st = master.take_status();
+    assert!(st.slaves[0].conflicts.is_empty());
+    assert!(!st.lines(5)[0].contains("conflicts="));
+    assert!(!st.lines(5)[1].contains("conflicts="));
+
+    // Slave runtime conflict increments count and records path in status line.
+    let mut slave = alice_slave(&sandbox, MemoryContent::with_bodies(&[b"remote"]));
+    sandbox.tree(&slave.local("src")).file("hello.txt", b"local");
+    slave.note_local("src", LocalEvent::Changed(p("/src/hello.txt"))).unwrap();
+    slave.send(changes_present("src", "/src/hello.txt", 1, file_meta(b"remote")));
+    let slave_st = slave.take_status(online());
+    assert_eq!(slave_st.conflicts, 1);
+    assert_eq!(slave_st.recent_conflicts, vec!["/src/hello.txt"]);
+    assert!(slave_st.line(5).contains("conflicts=1 recent_conflicts=/src/hello.txt"), "{}", slave_st.line(5));
 }

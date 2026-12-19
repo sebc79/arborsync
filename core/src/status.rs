@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::{self, Write as _};
 
 use crate::protocol::{ProtocolMessage, TransferOutcome};
@@ -110,6 +110,7 @@ pub struct PeerLive {
     pub slave_id: String,
     pub checkouts: usize,
     pub queues: Queues,
+    pub conflicts: BTreeMap<String, u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,6 +122,7 @@ pub struct SlavePeerStatus {
     pub flow: Flow,
     pub queues: Queues,
     pub last_error: Option<LastError>,
+    pub conflicts: BTreeMap<String, u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,6 +142,8 @@ pub struct SlaveStatus {
     pub flow: Flow,
     pub queues: Queues,
     pub last_error: Option<LastError>,
+    pub conflicts: u64,
+    pub recent_conflicts: Vec<String>,
 }
 
 pub fn classify(flow: &Flow, queues: &Queues, error_count: u64) -> Health {
@@ -266,13 +270,7 @@ impl StatusLedger {
         let reason = sanitize_reason(&reason.into());
         bump_error_run(&mut self.last_error, &mut self.next_error_gen, &reason);
         if let Some(id) = slave {
-            if let Some(acc) = self.by_slave.get_mut(id) {
-                bump_error(&mut acc.last_error, &reason);
-            } else {
-                let mut acc = PeerAcc::default();
-                bump_error(&mut acc.last_error, &reason);
-                self.by_slave.insert(id.to_string(), acc);
-            }
+            bump_error(&mut self.peer_acc(id).last_error, &reason);
         }
     }
 
@@ -284,27 +282,27 @@ impl StatusLedger {
         let mut slaves = Vec::new();
         let mut queues = Queues::default();
 
+        let mut push = |slave_id: String, connected, checkouts, mut pq: Queues, acc: PeerAcc, conflicts| {
+            pq.fanout_dropped = acc.flow.fanout_dropped;
+            queues.add_assign(&pq);
+            let error_count = acc.last_error.as_ref().map_or(0, |e| e.count);
+            slaves.push(SlavePeerStatus {
+                health: classify(&acc.flow, &pq, error_count),
+                slave_id,
+                connected,
+                checkouts,
+                flow: acc.flow,
+                queues: pq,
+                last_error: acc.last_error,
+                conflicts,
+            });
+        };
         for peer in live {
             let acc = accs.remove(&peer.slave_id).unwrap_or_default();
-            let mut peer_queues = peer.queues;
-            peer_queues.fanout_dropped = acc.flow.fanout_dropped;
-            queues.add_assign(&peer_queues);
-            slaves.push(slave_peer_status(
-                peer.slave_id,
-                true,
-                peer.checkouts,
-                peer_queues,
-                acc,
-            ));
+            push(peer.slave_id, true, peer.checkouts, peer.queues, acc, peer.conflicts);
         }
-
         for (slave_id, acc) in accs {
-            let peer_queues = Queues {
-                fanout_dropped: acc.flow.fanout_dropped,
-                ..Queues::default()
-            };
-            queues.add_assign(&peer_queues);
-            slaves.push(slave_peer_status(slave_id, false, 0, peer_queues, acc));
+            push(slave_id, false, 0, Queues::default(), acc, BTreeMap::new());
         }
 
         slaves.sort_by(|a, b| a.slave_id.cmp(&b.slave_id));
@@ -328,41 +326,57 @@ impl StatusLedger {
             flow,
             queues,
             last_error,
+            conflicts: 0,
+            recent_conflicts: Vec::new(),
         }
+    }
+
+    fn peer_acc(&mut self, id: &str) -> &mut PeerAcc {
+        if !self.by_slave.contains_key(id) {
+            self.by_slave.insert(id.to_string(), PeerAcc::default());
+        }
+        self.by_slave.get_mut(id).expect("inserted")
     }
 
     fn touch(&mut self, slave: Option<&str>, f: impl Fn(&mut Flow)) {
         f(&mut self.aggregate);
         if let Some(id) = slave {
-            if let Some(acc) = self.by_slave.get_mut(id) {
-                f(&mut acc.flow);
-            } else {
-                let mut acc = PeerAcc::default();
-                f(&mut acc.flow);
-                self.by_slave.insert(id.to_string(), acc);
-            }
+            f(&mut self.peer_acc(id).flow);
         }
     }
 }
 
 impl MasterStatus {
     pub fn lines(&self, period_secs: u64) -> Vec<String> {
-        let header = format!(
+        let total_conflicts: u64 = self.slaves.iter().flat_map(|s| s.conflicts.values()).sum();
+        let mut header = format!(
             "status {period_secs}s health={} connected={} {}",
             self.health.as_str(),
             self.connected,
             status_tail(&self.flow, &self.queues, true, &self.last_error),
         );
+        if total_conflicts > 0 {
+            let _ = write!(header, " conflicts={total_conflicts}");
+        }
         let mut out = vec![header];
         for slave in &self.slaves {
-            out.push(format!(
+            let mut line = format!(
                 "status slave={} health={} connected={} checkouts={} {}",
                 slave.slave_id,
                 slave.health.as_str(),
                 slave.connected,
                 slave.checkouts,
                 status_tail(&slave.flow, &slave.queues, true, &slave.last_error),
-            ));
+            );
+            let conflicts: u64 = slave.conflicts.values().sum();
+            if conflicts > 0 {
+                let _ = write!(line, " conflicts={conflicts}");
+                for (i, (ck, n)) in slave.conflicts.iter().enumerate() {
+                    let sep = if i == 0 { " checkout_conflicts=" } else { "," };
+                    let _ = write!(line, "{sep}{ck}:{n}");
+                }
+            }
+            out.push(line);
         }
         out
     }
@@ -370,12 +384,19 @@ impl MasterStatus {
 
 impl SlaveStatus {
     pub fn line(&self, period_secs: u64) -> String {
-        format!(
+        let mut line = format!(
             "status {period_secs}s health={} connected={} {}",
             self.health.as_str(),
             self.connected,
             status_tail(&self.flow, &self.queues, false, &self.last_error),
-        )
+        );
+        if self.conflicts > 0 {
+            let _ = write!(line, " conflicts={}", self.conflicts);
+            if !self.recent_conflicts.is_empty() {
+                let _ = write!(line, " recent_conflicts={}", self.recent_conflicts.join(","));
+            }
+        }
+        line
     }
 }
 
@@ -388,25 +409,6 @@ impl fmt::Display for MasterStatus {
 impl fmt::Display for SlaveStatus {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.line(0))
-    }
-}
-
-fn slave_peer_status(
-    slave_id: String,
-    connected: bool,
-    checkouts: usize,
-    queues: Queues,
-    acc: PeerAcc,
-) -> SlavePeerStatus {
-    let error_count = acc.last_error.as_ref().map_or(0, |e| e.count);
-    SlavePeerStatus {
-        health: classify(&acc.flow, &queues, error_count),
-        slave_id,
-        connected,
-        checkouts,
-        flow: acc.flow,
-        queues,
-        last_error: acc.last_error,
     }
 }
 
@@ -448,7 +450,6 @@ fn note_kind(flow: &mut Flow, msg: &ProtocolMessage) {
         ProtocolMessage::GetChanges { .. } | ProtocolMessage::ChangesResponse { .. } => {
             flow.changes += 1
         }
-        ProtocolMessage::Commit { .. } => {}
         _ => {}
     }
 }
@@ -476,10 +477,7 @@ fn bump_error_run(slot: &mut Option<ErrorRun>, next_gen: &mut u64, reason: &str)
             *next_gen = next_gen.wrapping_add(1);
             *slot = Some(ErrorRun {
                 generation: *next_gen,
-                error: LastError {
-                    reason: reason.to_string(),
-                    count: 1,
-                },
+                error: LastError { reason: reason.to_string(), count: 1 },
             });
         }
     }
@@ -488,12 +486,7 @@ fn bump_error_run(slot: &mut Option<ErrorRun>, next_gen: &mut u64, reason: &str)
 fn bump_error(slot: &mut Option<LastError>, reason: &str) {
     match slot {
         Some(existing) if existing.reason == reason => existing.count += 1,
-        _ => {
-            *slot = Some(LastError {
-                reason: reason.to_string(),
-                count: 1,
-            });
-        }
+        _ => *slot = Some(LastError { reason: reason.to_string(), count: 1 }),
     }
 }
 

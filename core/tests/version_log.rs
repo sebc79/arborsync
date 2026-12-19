@@ -2033,6 +2033,7 @@ fn get_changes_performs_zero_durable_writes_and_disconnect_flushes_synced_seq() 
                         path: p("/src"),
                         root: arborsync_core::hash::SubtreeRoot::from(src_root),
                         seq: mseq,
+                        conflicts: 0,
                     },
                 )
                 .unwrap(),

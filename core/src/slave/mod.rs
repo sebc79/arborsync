@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use crate::apply;
 use crate::config::{ConfigError, LoadedSlave, ReloadError, SlaveReload};
@@ -165,11 +166,14 @@ struct Checkout {
     last_snapshot_seq: Option<u64>,
     plan_gate: PlanGate,
     cycle: CheckoutCycle,
+    conflict_count: u64,
+    recent_conflicts: Vec<(SystemTime, String)>,
 }
 
 impl Checkout {
     fn new(id: CheckoutId, central: CanonicalPath, local: PathBuf, synced_seq: u64) -> Self {
         let case_insensitive = is_case_insensitive_path(&local);
+        let (conflict_count, recent_conflicts) = scan_conflicts_dir(&local);
         Self {
             id,
             central,
@@ -184,6 +188,8 @@ impl Checkout {
             last_snapshot_seq: None,
             plan_gate: PlanGate::Live,
             cycle: CheckoutCycle::default(),
+            conflict_count,
+            recent_conflicts,
         }
     }
 
@@ -663,15 +669,14 @@ impl Slave {
                 .filter(|checkout| !self.denied_centrals.contains(checkout.central()))
                 .map(|checkout| {
                     let id = checkout.id().as_str();
-                    let case_insensitive = self
-                        .checkouts
-                        .get(id)
-                        .map(|c| c.case_insensitive)
-                        .unwrap_or_else(|| is_case_insensitive_path(checkout.local()));
+                    let ck = self.checkouts.get(id);
                     CheckoutRef {
                         id: id.into(),
                         central: checkout.central().clone(),
-                        case_insensitive,
+                        case_insensitive: ck
+                            .map(|c| c.case_insensitive)
+                            .unwrap_or_else(|| is_case_insensitive_path(checkout.local())),
+                        conflicts: ck.map_or(0, |c| c.conflict_count),
                     }
                 })
                 .collect(),
@@ -748,29 +753,22 @@ impl Slave {
     }
 
     pub fn take_status(&mut self, link: LinkState) -> SlaveStatus {
-        let queues = self.queue_snapshot(&link);
-        self.status.take_slave(link.connected, queues)
-    }
-
-    fn queue_snapshot(&self, link: &LinkState) -> Queues {
-        let pending_downloads: usize = self
-            .pending_downloads
-            .values()
-            .map(|dl| dl.waiters.len())
-            .sum();
+        let pending_downloads: usize = self.pending_downloads.values().map(|d| d.waiters.len()).sum();
         let pending_uploads: usize = self.pending_uploads.values().map(Vec::len).sum();
-        Queues {
+        let queues = Queues {
             pending: pending_downloads + pending_uploads,
-            pending_renames: self
-                .checkouts
-                .values()
-                .map(|ck| ck.cycle.in_flight_renames())
-                .sum(),
+            pending_renames: self.checkouts.values().map(|ck| ck.cycle.in_flight_renames()).sum(),
             parked: link.parked,
             sending: link.sending,
             work: link.work_depth,
             ..Queues::default()
-        }
+        };
+        let mut status = self.status.take_slave(link.connected, queues);
+        status.conflicts = self.checkouts.values().map(|c| c.conflict_count).sum();
+        let mut recent: Vec<_> = self.checkouts.values().flat_map(|c| c.recent_conflicts.iter()).collect();
+        recent.sort_by(|a, b| b.0.cmp(&a.0));
+        status.recent_conflicts = recent.into_iter().take(5).map(|(_, p)| p.clone()).collect();
+        status
     }
 
     pub fn control_socket(&self) -> &std::path::Path {
@@ -1566,15 +1564,12 @@ impl Slave {
         let (local, relative) = self.checkout_target(checkout_id, path)?;
         if let Some(existing) = self.detect_on_disk_case_collision(checkout_id, path)? {
             let sidecar = conflict_sidecar_path(&local, path, &new.content_hash());
+            let is_new = fs::symlink_metadata(&sidecar).is_err();
             apply::write_incoming_sidecar(&sidecar, new, source)?;
-            log::warn!(
-                "case-insensitive collision on checkout {}: incoming {} collides with existing '{}'; diverted to {} ({})",
-                checkout_id,
-                path.as_str(),
-                existing,
-                sidecar.display(),
-                RESERVED_CONFLICTS
-            );
+            log::warn!("case-insensitive collision on checkout {checkout_id}: {} vs '{existing}'", path.as_str());
+            if !new.is_dir() {
+                self.record_conflict(checkout_id, path, is_new);
+            }
             return Ok(());
         }
         let prepared = apply::PreparedEntry::from_source(new.clone(), source);
@@ -1729,7 +1724,7 @@ impl Slave {
     }
 
     pub(super) fn preserve_displaced(
-        &self,
+        &mut self,
         checkout_id: &str,
         path: &CanonicalPath,
         old: &apply::SwappedOut,
@@ -1764,32 +1759,51 @@ impl Slave {
                 return Ok(());
             }
         }
-        let local = &self.checkout(checkout_id)?.local;
-        let sidecar = conflict_sidecar_path(local, path, &verified.content_hash());
-        apply::write_sidecar(old.tmp_path(), &sidecar, verified.kind())?;
+        self.save_conflict_sidecar(checkout_id, path, old.tmp_path(), verified.kind(), &verified.content_hash())
+    }
+
+    fn save_conflict_sidecar(
+        &mut self,
+        checkout_id: &str,
+        path: &CanonicalPath,
+        src: &Path,
+        kind: EntryKind,
+        hash: &ContentHash,
+    ) -> Result<(), SlaveError> {
+        let sidecar = conflict_sidecar_path(&self.checkout(checkout_id)?.local, path, hash);
+        let is_new = fs::symlink_metadata(&sidecar).is_err();
+        apply::write_sidecar(src, &sidecar, kind)?;
+        self.record_conflict(checkout_id, path, is_new);
         Ok(())
     }
 
+    fn record_conflict(&mut self, checkout_id: &str, path: &CanonicalPath, is_new: bool) {
+        log::warn!("conflict saved for checkout={checkout_id} path={}", path.as_str());
+        let subscribed = self.subscribed;
+        if let Some(ck) = self.checkouts.get_mut(checkout_id) {
+            if is_new {
+                ck.conflict_count += 1;
+            } else if let Some(i) = ck.recent_conflicts.iter().position(|(_, p)| p == path.as_str()) {
+                ck.recent_conflicts.remove(i);
+            }
+            ck.recent_conflicts.insert(0, (SystemTime::now(), path.as_str().to_string()));
+            ck.recent_conflicts.truncate(5);
+            ck.pending_root_report |= subscribed;
+        }
+    }
+
     fn sidecar_dir_tree(
-        &self,
+        &mut self,
         checkout_id: &str,
         dir_path: &CanonicalPath,
         host_dir: &Path,
     ) -> Result<(), SlaveError> {
-        let local = self.checkout(checkout_id)?.local.clone();
         let mut stack: Vec<(Option<CanonicalPath>, PathBuf)> =
             vec![(Some(dir_path.clone()), host_dir.to_path_buf())];
         while let Some((canon_dir, cur_host)) = stack.pop() {
             let rd = match fs::read_dir(&cur_host) {
                 Ok(rd) => rd,
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                    ) =>
-                {
-                    continue;
-                }
+                Err(err) if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => continue,
                 Err(err) => return Err(SlaveError::io(&cur_host)(err)),
             };
             for entry in rd {
@@ -1835,8 +1849,7 @@ impl Slave {
                         crate::path::join_central(dir_path, &lossy)
                             .unwrap_or_else(|_| dir_path.clone())
                     });
-                    let sidecar = conflict_sidecar_path(&local, &sidecar_key, &live.content_hash());
-                    apply::write_sidecar(&child_host, &sidecar, live.kind())?;
+                    self.save_conflict_sidecar(checkout_id, &sidecar_key, &child_host, live.kind(), &live.content_hash())?;
                 }
             }
         }
@@ -2002,4 +2015,32 @@ fn stat_for_target(
 
 fn is_reserved(central: &CanonicalPath, path: &CanonicalPath) -> bool {
     strip_central(central, path).is_ok_and(|relative| relative.has_reserved_root_name())
+}
+
+pub(super) fn scan_conflicts_dir(local: &Path) -> (u64, Vec<(SystemTime, String)>) {
+    let root = local.join(RESERVED_CONFLICTS);
+    let (mut stack, mut count, mut recent) = (vec![root.clone()], 0u64, Vec::new());
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for path in rd.flatten().map(|e| e.path()) {
+            let Ok(md) = fs::symlink_metadata(&path) else { continue };
+            if md.file_type().is_dir() {
+                stack.push(path);
+                continue;
+            }
+            count += 1;
+            let rel = path.strip_prefix(&root).unwrap_or(&path).to_string_lossy();
+            let display = format!("/{}", match rel.rsplit_once("--") {
+                Some((h, x)) if x.len() == 16 && x.bytes().all(|b| b.is_ascii_hexdigit()) => h,
+                _ => &rel,
+            });
+            let mtime = md.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            let pos = recent.partition_point(|(t, p): &(SystemTime, String)| (*t, p.as_str()) > (mtime, display.as_str()));
+            if pos < 5 {
+                recent.insert(pos, (mtime, display));
+                recent.truncate(5);
+            }
+        }
+    }
+    (count, recent)
 }

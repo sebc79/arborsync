@@ -462,6 +462,7 @@ pub fn subscribe_with_case(
                 id: (*id).into(),
                 central: p(central),
                 case_insensitive,
+                conflicts: 0,
             })
             .collect(),
     }
@@ -983,6 +984,7 @@ pub fn root_report(ck: &str, path: &str, root: SubtreeRoot, seq: u64) -> Protoco
         path: p(path),
         root,
         seq,
+        conflicts: 0,
     }
 }
 

@@ -61,6 +61,7 @@ pub(super) struct LiveSlave {
     pub(super) peer: [u8; 32],
     pub(super) session_id: Option<u64>,
     pub(super) checkouts: HashMap<CheckoutName, CanonicalPath>,
+    pub(super) conflicts: HashMap<CheckoutName, u64>,
     pub(super) pending_notify_seq: Option<u64>,
     pub(super) generation: u64,
     pub(super) outbox_notify: Arc<Notify>,
@@ -140,6 +141,7 @@ impl Roster {
                 peer,
                 session_id,
                 checkouts,
+                conflicts: HashMap::new(),
                 pending_notify_seq: None,
                 generation,
                 outbox_notify,
@@ -177,14 +179,20 @@ impl Roster {
     }
 
     pub(super) fn drop_checkout(&mut self, slave: &SlaveId, checkout: &CheckoutName) {
-        let Some(central) = self
-            .by_slave
-            .get_mut(slave)
-            .and_then(|live| live.checkouts.remove(checkout))
-        else {
-            return;
-        };
+        let Some(live) = self.by_slave.get_mut(slave) else { return };
+        let Some(central) = live.checkouts.remove(checkout) else { return };
+        live.conflicts.remove(checkout);
         self.remove_interest(&central, slave, checkout);
+    }
+
+    pub(super) fn set_conflicts(&mut self, slave: &SlaveId, checkout: &CheckoutName, count: u64) {
+        if let Some(live) = self.by_slave.get_mut(slave) {
+            if count == 0 {
+                live.conflicts.remove(checkout);
+            } else {
+                live.conflicts.insert(checkout.clone(), count);
+            }
+        }
     }
 
     pub(super) fn disconnect_peer(&mut self, peer: &[u8; 32]) {

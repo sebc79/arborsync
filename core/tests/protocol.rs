@@ -11,8 +11,8 @@ use arborsync_core::protocol::{
 use arborsync_core::test_support::p;
 
 #[test]
-fn preamble_is_ascii_arborsync_v11() {
-    assert_eq!(PROTOCOL_PREAMBLE, b"arborsync-v11");
+fn preamble_is_ascii_arborsync_v12() {
+    assert_eq!(PROTOCOL_PREAMBLE, b"arborsync-v12");
 }
 
 #[test]
@@ -100,6 +100,7 @@ fn root_report_and_root_ack_round_trip_with_seq() {
             path: p("/src"),
             root: SubtreeRoot::ZERO,
             seq: 42,
+            conflicts: 3,
         },
         ProtocolMessage::RootAck {
             checkout_id: "src".into(),
@@ -138,7 +139,7 @@ fn wire_paths_and_names_are_parsed_not_trusted() {
 }
 
 #[test]
-fn envelope_version_constant_is_eleven() {
+fn envelope_version_constant_is_twelve() {
     let env = Envelope {
         version: PROTOCOL_VERSION,
         msg: ProtocolMessage::Error {
@@ -146,7 +147,7 @@ fn envelope_version_constant_is_eleven() {
             message: "y".into(),
         },
     };
-    assert_eq!(env.version, 11);
+    assert_eq!(env.version, 12);
 }
 
 #[test]

@@ -1,4 +1,4 @@
-# ArborSync Protocol & Data Specification (v11)
+# ArborSync Protocol & Data Specification (v12)
 
 This document is the normative specification for ArborSync's architecture, data model, wire protocol, merge semantics, content-addressed transfer layer, apply safety, and preview mode.
 
@@ -157,7 +157,7 @@ The pull-based change feed (`GetChanges` / `ChangesResponse`) is the **sole** re
 A slave initiates a **Path-Ordered Re-Snapshot (`since_seq = 0`)** in four cases:
 1. **Initial sync** (`synced_seq == 0`).
 2. **Lagging past tombstone GC**: If `0 < since_seq < oldest_retained_seq`, master replies `ChangesResponse { truncated: true, .. }`, and the slave immediately starts a snapshot from `since_seq = 0, after_path: None`.
-3. **Genuine local drift**: Slaves send seq-tagged `RootReport { checkout_id, path, root, seq: synced_seq }`. Master checks `matched = (seq == master_seq && roots_match(root, master_root))` (skipping subtree root lookup when `seq != master_seq`) and replies `RootAck { checkout_id, path, matched, seq: master_seq }`.
+3. **Genuine local drift**: Slaves send seq-tagged `RootReport { checkout_id, path, root, seq: synced_seq, conflicts }`. Master checks `matched = (seq == master_seq && roots_match(root, master_root))` (skipping subtree root lookup when `seq != master_seq`), updates the slave's in-memory per-checkout conflict count, and replies `RootAck { checkout_id, path, matched, seq: master_seq }`.
    - `ack.seq > checkout.synced_seq`: master is ahead; pull incrementally from `synced_seq` (no snapshot).
    - `matched && ack.seq == checkout.synced_seq`: converged; master records `SLAVE_SYNCED_SEQ[(peer, checkout_id)] = master_seq` in memory.
    - `!matched && ack.seq == checkout.synced_seq` while the checkout is idle: initiate a snapshot from `since_seq = 0, after_path: None` (at most once per `seq`).
@@ -219,24 +219,25 @@ Incremental tombstones and snapshot-synthesized deletes follow the exact same ru
 - **New files in a deleted or moved folder**: When master deleted a previously synced directory, the slave moves **all** remaining local files and symlinks inside it that differ from `LAST_SYNCED` or have no `LAST_SYNCED` row (including newly created offline files and non-UTF-8 entries) into `.arborsync-conflicts/` preserving their relative paths, then removes the entire directory tree and clears all index, `LAST_SYNCED`, and dirty state under that prefix. Those files are **not** pushed and the folder is **not** recreated on master.
 - **Unindexed standalone files outside deleted folders**: If `last_synced` is `None` for a standalone path (not inside a deleted directory), a remote `ChangeKind::Deleted` does not delete the unindexed local entry; it remains on disk to be committed to master.
 
-### 5.3 Conflict Sidecars
-- On any content/kind conflict (via `TransferOutcome::Rejected` on push, incoming divergence on pull, or delete-wins under §5.2), **master wins the live path**.
-- The losing local copy is preserved atomically under:
+### 5.3 Conflict Sidecars & Status Visibility
+- On any content/kind conflict (via `TransferOutcome::Rejected` on push, incoming divergence on pull, delete-wins under §5.2, or case-insensitive collision under §2.3), **master wins the live path**.
+- The losing copy is preserved atomically under:
   ```
-  <checkout>/.arborsync-conflicts/<relative_path>.<first_12_hex_of_content_hash>
+  <checkout>/.arborsync-conflicts/<canonical_relative>--<first_16_hex_of_content_hash>
   ```
 - Conflict sidecars live inside the reserved `.arborsync-conflicts` tree and are never synced back to master.
+- **Visibility**: Every conflict file a slave creates is logged at `warn` level with its checkout id and original canonical path, tracked in memory (`conflict_count` and newest 5 original paths — derived directly from `<checkout>/.arborsync-conflicts/` at startup and refreshed on rescan, with no database table), displayed in `SlaveStatus` (`conflicts=<n> recent_conflicts=<p1>,...` when `conflicts > 0`), and reported per checkout to master via `Subscribe` (`CheckoutRef.conflicts`) and `RootReport` (`conflicts`) so `MasterStatus` displays per-slave and per-checkout conflict counts (`conflicts=<n>` and `checkout_conflicts=<ck>:<n>,...`).
 
 ### 5.4 Moves
 Changes do not follow moves. A folder or file move is treated as a delete at the old path plus creates at the new path; offline edits, new files, and deletes under the old path follow §5.2 (offline edits and new files under the old path are preserved in `.arborsync-conflicts/`, nothing is recreated at the old path, and an offline delete inside a moved folder is lost so the file reappears under the new folder).
 
 ---
 
-## 6. Content-Addressed FastCDC Transfers (Protocol v11)
+## 6. Content-Addressed FastCDC Transfers (Protocol v12)
 
 ### 6.1 Wire Framing & Limits
-- `PROTOCOL_VERSION = 11`, `PROTOCOL_PREAMBLE = b"arborsync-v11"`.
-- Control stream: `u32be length || bincode(Envelope { version: 11, msg: ProtocolMessage })`. Maximum frame size: **`MAX_CONTROL_FRAME = 2 MiB`** (`CHANGES_PAGE_MAX_BYTES = 1 MiB`). Oversized frames, mismatched versions, or trailing bytes terminate the connection.
+- `PROTOCOL_VERSION = 12`, `PROTOCOL_PREAMBLE = b"arborsync-v12"`.
+- Control stream: `u32be length || bincode(Envelope { version: 12, msg: ProtocolMessage })`. Maximum frame size: **`MAX_CONTROL_FRAME = 2 MiB`** (`CHANGES_PAGE_MAX_BYTES = 1 MiB`). Oversized frames, mismatched versions, or trailing bytes terminate the connection.
 - Bulk stream: `u32be header_len || bincode(BulkHeader { content_hash, chunk_count, size }) || framed_chunks...`.
   - Transport chunks are `u32be len || bytes` (`len <= MAX_BULK_CHUNK = 16 MiB`) whose concatenation has exact length `header.size` and contains chunk records `ChunkHash[32] || u32be chunk_len || chunk_bytes[chunk_len]` (`CHUNK_RECORD_HEADER_LEN = 36`).
 

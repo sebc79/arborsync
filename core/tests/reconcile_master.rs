@@ -30,6 +30,7 @@ fn root_report_matching_empty_src_at_current_seq_is_acked() {
                     path: p("/src"),
                     root: empty_dir_node().into(),
                     seq,
+                    conflicts: 0,
                 },
             )
             .unwrap(),
@@ -66,6 +67,7 @@ fn root_report_with_lagging_seq_is_unmatched_even_when_root_matches() {
                     path: p("/src"),
                     root: empty_dir_node().into(),
                     seq: seq - 1,
+                    conflicts: 0,
                 },
             )
             .unwrap(),
@@ -110,6 +112,7 @@ fn root_report_wrong_root_after_file_is_unmatched() {
                     path: p("/src"),
                     root: empty_dir_node().into(),
                     seq,
+                    conflicts: 0,
                 },
             )
             .unwrap(),
@@ -134,6 +137,7 @@ fn root_report_wrong_root_after_file_is_unmatched() {
                     path: p("/src"),
                     root: subtree.into(),
                     seq,
+                    conflicts: 0,
                 },
             )
             .unwrap(),
@@ -176,6 +180,7 @@ fn root_report_under_the_checkout_is_acked_and_a_sibling_is_rejected() {
                     path: p("/src/nested"),
                     root: empty_dir_node().into(),
                     seq,
+                    conflicts: 0,
                 },
             )
             .unwrap(),
@@ -204,6 +209,7 @@ fn root_report_under_the_checkout_is_acked_and_a_sibling_is_rejected() {
                     path: p("/other"),
                     root: empty_dir_node().into(),
                     seq,
+                    conflicts: 0,
                 },
             )
             .unwrap(),
@@ -226,6 +232,7 @@ fn root_report_without_subscribe_is_an_error() {
                     path: p("/src"),
                     root: empty_dir_node().into(),
                     seq: 0,
+                    conflicts: 0,
                 },
             )
             .unwrap(),
