@@ -1,5 +1,5 @@
 //! Dedicated integration tests for master seq monotonicity, tombstones,
-//! seq-only CAS (including ABA rejection), `CHANGE_LOG` prefix pagination,
+//! seq-only CAS and three-way merge, `CHANGE_LOG` prefix pagination,
 //! tombstone GC horizon truncation, and `--safe` preview/plan mode.
 
 use std::collections::BTreeMap;
@@ -381,11 +381,12 @@ fn tombstone_gc_truncation_falls_back_to_merkle_without_resurrecting_delete() {
 }
 
 // =========================================================================
-// Test 3: Seq-only CAS rejects ABA cycles and malformed Commit ops
+// Test 3: Seq-only CAS merges reverted live == base, rejects stale delete,
+//         concurrent content divergence, and malformed Commit ops
 // =========================================================================
 
 #[test]
-fn seq_only_cas_rejects_aba_cycle_despite_equal_live_and_base_metadata() {
+fn seq_only_cas_merges_reverted_live_eq_base_and_rejects_stale_delete_or_divergence() {
     let sandbox = SyncSandbox::new();
     let mut master = two_slave_master(&sandbox, MemoryContent::new());
     master.sub_alice();
@@ -423,27 +424,7 @@ fn seq_only_cas_rejects_aba_cycle_despite_equal_live_and_base_metadata() {
     assert_eq!(master.meta(&p("/src/aba.txt")).unwrap(), Some(meta_a.clone()));
     assert_eq!(master.entry_seq("/src/aba.txt"), Some(s3));
 
-    // 3. Stale slave commit with base_seq = s1 and base = A MUST BE REJECTED as ABA
-    //    even though live == base!
-    let (o_aba, rej_seq) = commit_file_with(
-        &mut master,
-        ALICE,
-        "src",
-        "/src/aba.txt",
-        b"B",
-        Some(meta_a.clone()),
-        Some(s1),
-    );
-    assert_eq!(
-        o_aba,
-        TransferOutcome::Rejected(Some(meta_a.clone())),
-        "ABA cycle (base_seq={s1} != live_seq={s3}) must reject even when live == base"
-    );
-    assert_eq!(rej_seq, s3, "CAS reject must report live_seq");
-    assert_eq!(sandbox.read_central("src/aba.txt"), b"A");
-    assert_eq!(master.master_seq().unwrap(), s3);
-
-    // 4. Stale delete with base_seq = s1 must also be rejected!
+    // 3. Stale delete with base_seq = s1 MUST still be rejected!
     assert!(matches!(
         master.handle(ALICE, commit_delete("src", "/src/aba.txt", Some(s1))).unwrap(),
         MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
@@ -452,20 +433,47 @@ fn seq_only_cas_rejects_aba_cycle_despite_equal_live_and_base_metadata() {
             ..
         })) if cur == meta_a && master_seq == s3
     ));
+    assert_eq!(sandbox.read_central("src/aba.txt"), b"A");
+    assert_eq!(master.master_seq().unwrap(), s3);
 
-    // 5. Commit with current base_seq = s3 succeeds cleanly.
-    let (o_ok, s4) = commit_file_with(
+    // 4. Stale slave commit with base_seq = s1 and base = A when live == base
+    //    merges cleanly via 3-way merge to yield slave's "B"!
+    let (o_merged, s4) = commit_file_with(
         &mut master,
         ALICE,
         "src",
         "/src/aba.txt",
         b"B",
-        Some(meta_a),
-        Some(s3),
+        Some(meta_a.clone()),
+        Some(s1),
     );
-    assert!(matches!(o_ok, TransferOutcome::Accepted(_)));
+    assert!(
+        matches!(o_merged, TransferOutcome::Accepted(_)),
+        "live == base 3-way merge must accept slave's new value: {o_merged:?}"
+    );
     assert!(s4 > s3);
     assert_eq!(sandbox.read_central("src/aba.txt"), b"B");
+    assert_eq!(master.entry_seq("/src/aba.txt"), Some(s4));
+
+    // 5. Concurrent content divergence (base = A at s1, live = B at s4, new = C) MUST be rejected!
+    let meta_b = file_meta(b"B");
+    let (o_conflict, rej_seq) = commit_file_with(
+        &mut master,
+        ALICE,
+        "src",
+        "/src/aba.txt",
+        b"C",
+        Some(meta_a),
+        Some(s1),
+    );
+    assert_eq!(
+        o_conflict,
+        TransferOutcome::Rejected(Some(meta_b)),
+        "concurrent content divergence must reject with current live metadata"
+    );
+    assert_eq!(rej_seq, s4, "CAS reject must report live_seq");
+    assert_eq!(sandbox.read_central("src/aba.txt"), b"B");
+    assert_eq!(master.master_seq().unwrap(), s4);
 
     // 6. Malformed Commit ops (empty or >2 ops) fail cleanly with InvalidCommit.
     for ops in [

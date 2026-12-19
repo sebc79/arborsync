@@ -102,7 +102,7 @@ fn snapshot_sweep_does_not_drop_offline_edited_file_and_announces_cas() {
     std::fs::write(slave.local("src").join("hello.txt"), b"edited-offline").unwrap();
 
     let seq = slave.synced_seq("src").unwrap();
-    let reqs = slave.send(root_ack("src", "/src", false, empty_dir_node().into(), seq));
+    let reqs = slave.send(root_ack("src", "/src", false, seq));
     assert!(matches!(
         &reqs[..],
         [ProtocolMessage::GetChanges { checkout_id, since_seq: 0, .. }] if checkout_id == "src"
@@ -125,7 +125,7 @@ fn snapshot_sweep_drops_synced_unchanged_file_and_dir_absent_on_master() {
     slave.seed_remote_dir("src", "/src/nested");
 
     let seq = slave.synced_seq("src").unwrap();
-    let reqs = slave.send(root_ack("src", "/src", false, empty_dir_node().into(), seq));
+    let reqs = slave.send(root_ack("src", "/src", false, seq));
     assert!(matches!(&reqs[..], [ProtocolMessage::GetChanges { since_seq: 0, .. }]));
     let out = slave.send_and_drain(snap_resp(vec![], seq, seq));
     assert!(out.iter().all(|m| !matches!(m, ProtocolMessage::Commit { .. })));
@@ -140,7 +140,7 @@ fn root_ack_matched_true_emits_no_get_changes() {
     let sandbox = SyncSandbox::new();
     let mut slave = alice_slave(&sandbox, MemoryContent::new());
     slave.send(sub_ack());
-    assert!(slave.send(root_ack("src", "/src", true, empty_dir_node().into(), 0)).is_empty());
+    assert!(slave.send(root_ack("src", "/src", true, 0)).is_empty());
 }
 
 #[test]
@@ -149,7 +149,7 @@ fn root_ack_matched_false_at_same_seq_triggers_snapshot_from_zero() {
     let mut slave = alice_slave(&sandbox, MemoryContent::new());
     slave.send(sub_ack());
     assert!(matches!(
-        &slave.send(root_ack("src", "/src", false, empty_dir_node().into(), 0))[..],
+        &slave.send(root_ack("src", "/src", false, 0))[..],
         [ProtocolMessage::GetChanges { checkout_id, since_seq: 0, .. }] if checkout_id == "src"
     ));
 }
@@ -162,7 +162,7 @@ fn snapshot_master_only_file_pulls_without_conflict_sidecar() {
     slave.send(sub_ack());
 
     let new = file_meta(hello);
-    let _ = slave.send(root_ack("src", "/src", false, empty_dir_node().into(), 0));
+    let _ = slave.send(root_ack("src", "/src", false, 0));
     let _ = slave.send(snap_resp(
         vec![ChangeEntry {
             path: p("/src/hello.txt"),
@@ -185,7 +185,7 @@ fn snapshot_kind_change_file_to_dir_replaces_the_local_file() {
     slave.seed_remote_file("src", "/src/hello.txt", b"hello");
 
     let seq = slave.synced_seq("src").unwrap();
-    let _ = slave.send(root_ack("src", "/src", false, empty_dir_node().into(), seq));
+    let _ = slave.send(root_ack("src", "/src", false, seq));
     let _ = slave.send(snap_resp(
         vec![ChangeEntry {
             path: p("/src/hello.txt"),
@@ -208,7 +208,7 @@ fn snapshot_slave_only_nested_dir_announces_parent_before_child_without_duplicat
     let _ = slave.settle_offers(rescan_msgs);
     slave.reset_session_state();
 
-    let _ = slave.send(root_ack("src", "/src", false, empty_dir_node().into(), 0));
+    let _ = slave.send(root_ack("src", "/src", false, 0));
     let out = slave.send_and_drain(snap_resp(vec![], 0, 0));
     let announced: Vec<_> = slave
         .settle_offers(out)
@@ -226,7 +226,7 @@ fn snapshot_skips_reserved_names_on_non_root_checkout() {
     let sandbox = SyncSandbox::new();
     let real = b"real";
     let mut slave = alice_slave(&sandbox, MemoryContent::with_bodies(&[real]));
-    let _ = slave.send(root_ack("src", "/src", false, empty_dir_node().into(), 0));
+    let _ = slave.send(root_ack("src", "/src", false, 0));
     let _ = slave.send(snap_resp(
         vec![
             ChangeEntry {

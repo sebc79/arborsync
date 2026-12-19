@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 
 use crate::crawl::{RescanStat, RescanStated, RescanWalk, STEP_BUDGET, WalkError, Walked};
-use crate::hash::SubtreeRoot;
 use crate::hashing::{HashKey, HashPlan};
 use crate::index;
 use crate::merkle::file_node;
@@ -459,7 +458,6 @@ impl Slave {
         checkout_id: &str,
         path: CanonicalPath,
         matched: bool,
-        _master_root: SubtreeRoot,
         seq: u64,
     ) -> Result<Reply, SlaveError> {
         let central = self.checkout(checkout_id)?.central.clone();

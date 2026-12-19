@@ -38,13 +38,11 @@ fn root_report_matching_empty_src_at_current_seq_is_acked() {
             checkout_id,
             path,
             matched,
-            master_root,
             seq: ack_seq,
         } => {
             assert_eq!(checkout_id, "src");
             assert_eq!(path, p("/src"));
             assert!(matched);
-            assert_eq!(master_root, empty_dir_node().into());
             assert_eq!(ack_seq, seq);
         }
         other => panic!("expected RootAck, got {other:?}"),
@@ -118,12 +116,34 @@ fn root_report_wrong_root_after_file_is_unmatched() {
     ) {
         ProtocolMessage::RootAck {
             matched,
-            master_root,
             seq: ack_seq,
             ..
         } => {
             assert!(!matched);
-            assert_eq!(master_root, subtree.into());
+            assert_eq!(ack_seq, seq);
+        }
+        other => panic!("expected RootAck, got {other:?}"),
+    }
+
+    match send(
+        master
+            .handle(
+                ALICE,
+                ProtocolMessage::RootReport {
+                    checkout_id: "src".into(),
+                    path: p("/src"),
+                    root: subtree.into(),
+                    seq,
+                },
+            )
+            .unwrap(),
+    ) {
+        ProtocolMessage::RootAck {
+            matched,
+            seq: ack_seq,
+            ..
+        } => {
+            assert!(matched);
             assert_eq!(ack_seq, seq);
         }
         other => panic!("expected RootAck, got {other:?}"),

@@ -986,18 +986,11 @@ pub fn root_report(ck: &str, path: &str, root: SubtreeRoot, seq: u64) -> Protoco
     }
 }
 
-pub fn root_ack(
-    ck: &str,
-    path: &str,
-    matched: bool,
-    master_root: SubtreeRoot,
-    seq: u64,
-) -> ProtocolMessage {
+pub fn root_ack(ck: &str, path: &str, matched: bool, seq: u64) -> ProtocolMessage {
     ProtocolMessage::RootAck {
         checkout_id: ck.into(),
         path: p(path),
         matched,
-        master_root,
         seq,
     }
 }

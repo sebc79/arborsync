@@ -25,7 +25,7 @@ pub enum CasMergeDecision {
         merged: FileMetadata,
         needs_content: bool,
     },
-    /// True conflict (both sides changed content, kind mismatch, ABA cycle, or
+    /// True conflict (both sides changed content, kind mismatch, or
     /// create/delete conflict).
     Reject { current: Option<FileMetadata> },
 }
@@ -34,7 +34,8 @@ pub enum CasMergeDecision {
 ///
 /// Treats **content** (`size` + `content_hash`), **mode**, and **mtime** as
 /// separate three-way merge fields against `base`:
-/// - Rejects ABA (`live == base` despite `base_seq != live_seq`) as conflict.
+/// - When `live == base` (master changed and reverted to `base`), the three-way
+///   merge yields the slave's `new` value cleanly.
 /// - If master only changed metadata (`mode`/`mtime`) while slave changed
 ///   content, slave's content wins and master's changed metadata is preserved.
 /// - If slave only changed metadata while master changed content, master's
@@ -52,16 +53,17 @@ pub fn merge_cas(
     let (Some(base), Some(live)) = (base, current) else {
         return reject();
     };
-    if live == base {
-        return reject();
-    }
     if live.kind() != base.kind() || new.kind() != base.kind() {
         return reject();
     }
     match live.kind() {
         EntryKind::Dir => {
-            let slave_mode_changed = new.mode() != base.mode();
-            if !slave_mode_changed || live.mode() == new.mode() {
+            if live.mode() == base.mode() {
+                CasMergeDecision::Accept {
+                    merged: new.clone(),
+                    needs_content: false,
+                }
+            } else if new.mode() == base.mode() || live.mode() == new.mode() {
                 CasMergeDecision::Accept {
                     merged: live.clone(),
                     needs_content: false,
@@ -275,18 +277,36 @@ mod tests {
     }
 
     #[test]
-    fn merge_cas_merges_content_and_metadata_independently_and_rejects_aba() {
+    fn merge_cas_merges_content_and_metadata_independently_including_live_eq_base() {
         let h1 = ContentHash::from_bytes([1; 32]);
         let h2 = ContentHash::from_bytes([2; 32]);
         let h3 = ContentHash::from_bytes([3; 32]);
         let base = FileMetadata::file(2, 100, 0o100644, h1);
 
-        // 0. ABA: live == base despite seq mismatch -> Reject!
+        // 0. Master reverted to base (live == base despite seq mismatch) -> 3-way merge yields new.
         let slave_edit = FileMetadata::file(11, 200, 0o100644, h2);
         assert_eq!(
             merge_cas(Some(&base), Some(&base), &slave_edit),
-            CasMergeDecision::Reject {
-                current: Some(base.clone()),
+            CasMergeDecision::Accept {
+                merged: slave_edit.clone(),
+                needs_content: true,
+            }
+        );
+        let slave_meta_only = base.clone().with_mode(0o100755).with_mtime(250);
+        assert_eq!(
+            merge_cas(Some(&base), Some(&base), &slave_meta_only),
+            CasMergeDecision::Accept {
+                merged: slave_meta_only,
+                needs_content: false,
+            }
+        );
+        let dir_base = FileMetadata::directory(100, 0o040755);
+        let dir_chmod = FileMetadata::directory(200, 0o040700);
+        assert_eq!(
+            merge_cas(Some(&dir_base), Some(&dir_base), &dir_chmod),
+            CasMergeDecision::Accept {
+                merged: dir_chmod,
+                needs_content: false,
             }
         );
 

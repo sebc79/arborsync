@@ -7,7 +7,7 @@ license.workspace = true
 description = "Shared types, path-Merkle, storage, and framing for ArborSync"
 
 [features]
-test-support = []
+test-support = ["dep:tempfile"]
 
 [dependencies]
 bincode.workspace = true
@@ -22,7 +22,7 @@ ring.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 serde.workspace = true
-tempfile.workspace = true
+tempfile = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
@@ -32,3 +32,4 @@ yamux.workspace = true
 
 [dev-dependencies]
 arborsync-core = { path = ".", features = ["test-support"] }
+tempfile.workspace = true

@@ -990,6 +990,10 @@ fn handle_rename_rejects_content_mismatch_instead_of_indexing_stale_bytes() {
 
 #[test]
 fn unreadable_central_file_on_watch_event_does_not_delete_or_fanout() {
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipping unreadable-central-file check under root (geteuid() == 0)");
+        return;
+    }
     let sandbox = SyncSandbox::new();
     let mut master = two_slave_master(&sandbox, MemoryContent::new());
     master.sub_both();

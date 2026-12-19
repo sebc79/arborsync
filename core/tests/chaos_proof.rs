@@ -1497,3 +1497,214 @@ fn review2_probe_staging_retention() {
     assert_eq!(du(&bob_src.join(".arborsync-tmp")), (0, 0), "bob .arborsync-tmp leaked");
     assert_eq!(du(&alice_src.join(".arborsync-tmp")), (0, 0), "alice .arborsync-tmp leaked");
 }
+
+// ---- third-review probes ----
+fn review3_force_truncate(c: &mut ChaosCluster) {
+    // Expire every tombstone so an offline slave's synced_seq falls below oldest_retained.
+    let n = c.master_store.as_ref().unwrap().gc_tombstones(u64::MAX, 0, u64::MAX).unwrap();
+    eprintln!("PROBE3 gc removed {n} tombstones");
+}
+
+#[test]
+fn review3_probe_truncated_catchup_mixed_offline_edits() {
+    let mut c = review_cluster();
+    c.quiesce_and_assert_converged(20);
+    for name in ["keep", "edit_slave", "edit_master", "del_master", "del_slave"] {
+        c.local_write(Target::Master, &p(&format!("/src/{name}.txt")), WriteKind::File(b"base"));
+    }
+    c.local_write(Target::Master, &p("/src/gone/inner.txt"), WriteKind::File(b"base"));
+    c.local_write(Target::Master, &p("/src/tomb_seed.txt"), WriteKind::File(b"x"));
+    c.quiesce_and_assert_converged(40);
+    c.disconnect_slave(BOB);
+    // Master side while Bob is away.
+    c.local_write(Target::Master, &p("/src/edit_master.txt"), WriteKind::File(b"master-new"));
+    c.local_delete(Target::Master, &p("/src/del_master.txt"));
+    c.local_delete(Target::Master, &p("/src/tomb_seed.txt"));
+    c.local_delete(Target::Master, &p("/src/gone"));
+    c.quiesce_online(30);
+    review3_force_truncate(&mut c);
+    // Bob side while away.
+    c.local_write(Target::Slave(BOB, "src"), &p("/src/edit_slave.txt"), WriteKind::File(b"bob-new"));
+    c.local_write(Target::Slave(BOB, "src"), &p("/src/new_slave.txt"), WriteKind::File(b"bob-created"));
+    c.local_delete(Target::Slave(BOB, "src"), &p("/src/del_slave.txt"));
+    c.local_write(Target::Slave(BOB, "src"), &p("/src/gone/bob_added.txt"), WriteKind::File(b"bob-in-deleted-dir"));
+    c.connect_slave(BOB);
+    c.quiesce_and_assert_converged(80);
+    let r = |rel: &str| fs::read(c.central_root.join(rel)).ok().map(|b| String::from_utf8_lossy(&b).into_owned());
+    let got = (
+        r("src/keep.txt"),
+        r("src/edit_slave.txt"),
+        r("src/edit_master.txt"),
+        r("src/del_master.txt"),
+        r("src/del_slave.txt"),
+        r("src/new_slave.txt"),
+        r("src/gone/bob_added.txt"),
+        r("src/gone/inner.txt"),
+    );
+    eprintln!("PROBE3 truncated catch-up master state: {got:?}");
+    assert_eq!(got.0.as_deref(), Some("base"));
+    assert_eq!(got.1.as_deref(), Some("bob-new"), "offline slave edit lost on truncated catch-up");
+    assert_eq!(got.2.as_deref(), Some("master-new"));
+    assert_eq!(got.3, None, "master delete resurrected on truncated catch-up");
+    assert_eq!(got.4, None, "offline slave delete lost on truncated catch-up");
+    assert_eq!(got.5.as_deref(), Some("bob-created"));
+    assert_eq!(got.6.as_deref(), Some("bob-in-deleted-dir"), "new file in master-deleted dir lost");
+    assert_eq!(got.7, None, "master-deleted dir child resurrected");
+}
+
+#[test]
+fn review3_probe_truncated_catchup_slave_edit_of_master_deleted_file() {
+    let mut c = review_cluster();
+    c.quiesce_and_assert_converged(20);
+    c.local_write(Target::Master, &p("/src/contested.txt"), WriteKind::File(b"base"));
+    c.quiesce_and_assert_converged(40);
+    c.disconnect_slave(BOB);
+    c.local_delete(Target::Master, &p("/src/contested.txt"));
+    c.quiesce_online(30);
+    review3_force_truncate(&mut c);
+    c.local_write(Target::Slave(BOB, "src"), &p("/src/contested.txt"), WriteKind::File(b"bob-edit"));
+    c.connect_slave(BOB);
+    c.quiesce_and_assert_converged(80);
+    let bob_src = c.slave_checkout_paths(BOB, "src").1;
+    fn find(d: &Path, needle: &[u8]) -> Vec<PathBuf> { let mut v = vec![]; if let Ok(rd) = fs::read_dir(d) { for e in rd.flatten() { let p = e.path(); if p.is_dir() { v.extend(find(&p, needle)); } else if fs::read(&p).ok().as_deref() == Some(needle) { v.push(p); } } } v }
+    let central = find(&c.central_root, b"bob-edit");
+    let bob = find(&bob_src, b"bob-edit");
+    eprintln!("PROBE3 edit-vs-delete truncated: bob-edit bytes at master {central:?}, bob {bob:?}");
+    assert!(!central.is_empty() || !bob.is_empty(), "offline edit silently destroyed");
+}
+
+#[test]
+fn review3_probe_incremental_vs_truncated_same_outcome() {
+    // Same offline history as above but without truncation: outcome should match.
+    let mut c = review_cluster();
+    c.quiesce_and_assert_converged(20);
+    c.local_write(Target::Master, &p("/src/contested.txt"), WriteKind::File(b"base"));
+    c.quiesce_and_assert_converged(40);
+    c.disconnect_slave(BOB);
+    c.local_delete(Target::Master, &p("/src/contested.txt"));
+    c.quiesce_online(30);
+    c.local_write(Target::Slave(BOB, "src"), &p("/src/contested.txt"), WriteKind::File(b"bob-edit"));
+    c.connect_slave(BOB);
+    c.quiesce_and_assert_converged(80);
+    let bob_src = c.slave_checkout_paths(BOB, "src").1;
+    fn find(d: &Path, needle: &[u8]) -> Vec<PathBuf> { let mut v = vec![]; if let Ok(rd) = fs::read_dir(d) { for e in rd.flatten() { let p = e.path(); if p.is_dir() { v.extend(find(&p, needle)); } else if fs::read(&p).ok().as_deref() == Some(needle) { v.push(p); } } } v }
+    eprintln!("PROBE3 edit-vs-delete incremental: bob-edit bytes at master {:?}, bob {:?}", find(&c.central_root, b"bob-edit"), find(&bob_src, b"bob-edit"));
+}
+
+#[test]
+fn review3_probe_persistent_root_mismatch_resnapshots() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut c = review_cluster();
+    for i in 0..200 {
+        c.local_write(Target::Master, &p(&format!("/src/bulk/f{i:03}.txt")), WriteKind::File(b"x"));
+    }
+    c.quiesce_and_assert_converged(40);
+    let bob_src = c.slave_checkout_paths(BOB, "src").1;
+    let secret = bob_src.join("secret.txt");
+    fs::write(&secret, b"unreadable").unwrap();
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).unwrap();
+    c.notify_local(Target::Slave(BOB, "src"), LocalEvent::Metadata(p("/src/secret.txt")));
+    c.quiesce_online(30);
+    let before = c.trace.len();
+    for i in 0..10 {
+        c.local_write(Target::Master, &p(&format!("/src/tick{i}.txt")), WriteKind::File(b"t"));
+        c.quiesce_online(30);
+    }
+    let tail = &c.trace[before..];
+    let gets = tail.iter().filter(|l| l.contains("M<-S(") && l.contains("GetChanges")).count();
+    let reports = tail.iter().filter(|l| l.contains("M<-S(") && l.contains("RootReport")).count();
+    let pages = tail.iter().filter(|l| l.starts_with("S(") && l.contains("ChangesResponse")).count();
+    eprintln!("PROBE3 persistent-mismatch: 10 master writes -> {gets} GetChanges, {reports} RootReports, {pages} ChangesResponses");
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o644)).unwrap();
+}
+
+fn review3_dir_move_case(by_alice: bool, truncate: bool) {
+    let mut c = review_cluster();
+    c.quiesce_and_assert_converged(20);
+    for n in ["edited", "untouched", "deleted"] {
+        c.local_write(Target::Master, &p(&format!("/src/a/{n}.txt")), WriteKind::File(b"base"));
+    }
+    c.quiesce_and_assert_converged(40);
+    c.disconnect_slave(BOB);
+    if by_alice {
+        let s = c.slave_checkout_paths(ALICE, "src").1;
+        fs::rename(s.join("a"), s.join("b")).unwrap();
+        c.notify_local(Target::Slave(ALICE, "src"), LocalEvent::Renamed { from: p("/src/a"), to: p("/src/b") });
+    } else {
+        fs::rename(c.central_root.join("src/a"), c.central_root.join("src/b")).unwrap();
+        c.notify_local(Target::Master, LocalEvent::Renamed { from: p("/src/a"), to: p("/src/b") });
+    }
+    c.quiesce_online(30);
+    if truncate { review3_force_truncate(&mut c); }
+    c.local_write(Target::Slave(BOB, "src"), &p("/src/a/edited.txt"), WriteKind::File(b"bob-edit"));
+    c.local_write(Target::Slave(BOB, "src"), &p("/src/a/new.txt"), WriteKind::File(b"bob-new"));
+    c.local_delete(Target::Slave(BOB, "src"), &p("/src/a/deleted.txt"));
+    c.connect_slave(BOB);
+    c.quiesce_and_assert_converged(80);
+    fn walk(d: &Path, root: &Path, out: &mut Vec<String>) { if let Ok(rd) = fs::read_dir(d) { let mut v: Vec<_> = rd.flatten().collect(); v.sort_by_key(|e| e.path()); for e in v { let p = e.path(); if p.is_dir() { walk(&p, root, out); } else { out.push(format!("{}={}", p.strip_prefix(root).unwrap().display(), String::from_utf8_lossy(&fs::read(&p).unwrap_or_default()))); } } } }
+    let mut m = vec![]; walk(&c.central_root.join("src"), &c.central_root, &mut m);
+    let bob_src = c.slave_checkout_paths(BOB, "src").1;
+    let mut b = vec![]; walk(&bob_src.join(".arborsync-conflicts"), &bob_src, &mut b);
+    eprintln!("PROBE3 dir-move by_alice={by_alice} truncate={truncate}\n  master: {m:?}\n  bob conflicts: {b:?}");
+}
+
+#[test] fn review3_probe_offline_edit_in_master_moved_dir() { review3_dir_move_case(false, false); }
+#[test] fn review3_probe_offline_edit_in_slave_moved_dir() { review3_dir_move_case(true, false); }
+#[test] fn review3_probe_offline_edit_in_moved_dir_truncated() { review3_dir_move_case(false, true); }
+
+#[test]
+#[ignore = "fixed in S2: atomic save rename onto existing target"]
+fn review3_probe_atomic_save_over_existing_file() {
+    // Editor/agent "safe save": write temp file, rename over the existing target.
+    let mut c = review_cluster();
+    c.local_write(Target::Master, &p("/src/notes.md"), WriteKind::File(b"v1"));
+    c.quiesce_and_assert_converged(40);
+    let bob_src = c.slave_checkout_paths(BOB, "src").1;
+    for round in 0..3 {
+        let body = format!("v{} from bob", round + 2);
+        c.local_write(Target::Slave(BOB, "src"), &p("/src/.notes.md.tmp"), WriteKind::File(body.as_bytes()));
+        if std::env::var("PROBE_SYNC_TMP").is_ok() { c.quiesce_and_assert_converged(60); }
+        let t0 = c.trace.len();
+        fs::rename(bob_src.join(".notes.md.tmp"), bob_src.join("notes.md")).unwrap();
+        c.notify_local(Target::Slave(BOB, "src"), LocalEvent::Renamed { from: p("/src/.notes.md.tmp"), to: p("/src/notes.md") });
+        c.quiesce_online(10);
+        for l in c.trace[t0..].iter().take(40) { eprintln!("  T {l}"); }
+        c.quiesce_and_assert_converged(60);
+        let central = fs::read(c.central_root.join("src/notes.md")).ok().map(|b| String::from_utf8_lossy(&b).into_owned());
+        let alice = fs::read(c.slave_checkout_paths(ALICE, "src").1.join("notes.md")).ok().map(|b| String::from_utf8_lossy(&b).into_owned());
+        let conflicts = bob_src.join(".arborsync-conflicts").exists() || c.central_root.join(".arborsync-conflicts").exists();
+        let tmp_left = c.central_root.join("src/.notes.md.tmp").exists();
+        let rd = |p: PathBuf| fs::read(p).ok().map(|b| String::from_utf8_lossy(&b).into_owned());
+        let mut cf = vec![]; fn walk2(d: &Path, out: &mut Vec<String>) { if let Ok(rd) = fs::read_dir(d) { for e in rd.flatten() { let p = e.path(); if p.is_dir() { walk2(&p, out) } else { out.push(format!("{}={}", p.display(), String::from_utf8_lossy(&fs::read(&p).unwrap_or_default()))) } } } }
+        walk2(&bob_src.join(".arborsync-conflicts"), &mut cf);
+        eprintln!("PROBE3 detail: central tmp {:?}, bob notes {:?}, bob tmp {:?}, bob conflicts {cf:?}", rd(c.central_root.join("src/.notes.md.tmp")), rd(bob_src.join("notes.md")), rd(bob_src.join(".notes.md.tmp")));
+        eprintln!("PROBE3 atomic-save round {round}: central {central:?}, alice {alice:?}, conflicts {conflicts}, tmp on central {tmp_left}");
+        assert_eq!(central.as_deref(), Some(body.as_str()));
+        assert!(!conflicts, "atomic save produced a conflict");
+    }
+}
+
+#[test]
+#[ignore = "fixed in S2: atomic save rename onto existing target"]
+fn review3_probe_atomic_save_real_mtime() {
+    let mut c = review_cluster();
+    c.local_write(Target::Master, &p("/src/notes.md"), WriteKind::File(b"v1"));
+    c.quiesce_and_assert_converged(40);
+    let bob_src = c.slave_checkout_paths(BOB, "src").1;
+    fs::write(bob_src.join(".notes.md.tmp"), b"v2 from bob").unwrap();
+    c.notify_local(Target::Slave(BOB, "src"), LocalEvent::Changed(p("/src/.notes.md.tmp")));
+    fs::rename(bob_src.join(".notes.md.tmp"), bob_src.join("notes.md")).unwrap();
+    c.notify_local(Target::Slave(BOB, "src"), LocalEvent::Renamed { from: p("/src/.notes.md.tmp"), to: p("/src/notes.md") });
+    c.quiesce_online(60);
+    let rd = |p: PathBuf| fs::read(p).ok().map(|b| String::from_utf8_lossy(&b).into_owned());
+    let net = c.network.len();
+    eprintln!("PROBE3 real-mtime: network {net}, central notes {:?} tmp {:?}; bob notes {:?} tmp {:?}; consistency {:?}",
+        rd(c.central_root.join("src/notes.md")), rd(c.central_root.join("src/.notes.md.tmp")),
+        rd(bob_src.join("notes.md")), rd(bob_src.join(".notes.md.tmp")), c.check_consistency(false).err());
+    std::thread::sleep(Duration::from_millis(1500));
+    c.tick_rescans(true);
+    c.quiesce_online(60);
+    eprintln!("PROBE3 real-mtime after 1.5s + rescan: central notes {:?} tmp {:?}; bob notes {:?} tmp {:?}; consistency {:?}",
+        rd(c.central_root.join("src/notes.md")), rd(c.central_root.join("src/.notes.md.tmp")),
+        rd(bob_src.join("notes.md")), rd(bob_src.join(".notes.md.tmp")), c.check_consistency(false).err());
+}

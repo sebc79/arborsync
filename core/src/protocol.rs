@@ -5,9 +5,9 @@ use crate::hash::{ContentHash, FileNode, SubtreeRoot};
 use crate::meta::FileMetadata;
 use crate::path::CanonicalPath;
 
-pub const PROTOCOL_VERSION: u16 = 8;
+pub const PROTOCOL_VERSION: u16 = 9;
 /// Protocol identifier label (transport sessions negotiate per-transport TLS ALPN).
-pub const PROTOCOL_PREAMBLE: &[u8] = b"arborsync-v8";
+pub const PROTOCOL_PREAMBLE: &[u8] = b"arborsync-v9";
 /// Maximum control frame (header + bincode body). Larger → disconnect.
 pub const MAX_CONTROL_FRAME: usize = 2 * 1024 * 1024;
 /// Target encoded-byte budget for one `ChangesResponse` page (~1 MiB, comfortably
@@ -207,7 +207,6 @@ pub enum ProtocolMessage {
         checkout_id: String,
         path: CanonicalPath,
         matched: bool,
-        master_root: SubtreeRoot,
         seq: u64,
     },
     Commit {

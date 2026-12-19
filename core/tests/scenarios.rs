@@ -350,7 +350,7 @@ fn slave_rescan_then_reconcile_announces_a_file_the_watcher_never_saw() {
     // triggers a Feed Snapshot from seq=0 whose sweep re-announces the unsynced local file.
     slave.reset_session_state();
     assert!(matches!(
-        &slave.send(root_ack("src", "/src", false, empty_dir_node().into(), 0))[..],
+        &slave.send(root_ack("src", "/src", false, 0))[..],
         [ProtocolMessage::GetChanges { checkout_id, since_seq: 0, .. }] if checkout_id == "src"
     ));
     let snap_reply = slave.send_and_drain(ProtocolMessage::ChangesResponse {

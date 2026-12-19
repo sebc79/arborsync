@@ -1,5 +1,5 @@
 use arborsync_core::LocalEvent;
-use arborsync_core::hash::{ContentHash, SubtreeRoot};
+use arborsync_core::hash::ContentHash;
 use arborsync_core::master::Reply;
 use arborsync_core::meta::{FileMetadata, hash_bytes};
 use arborsync_core::protocol::{ProtocolMessage, TransferId, TransferOutcome, TransferResult};
@@ -223,7 +223,6 @@ fn slave_changes_and_root_report_increment_counters() {
             checkout_id: "src".into(),
             path: p("/src"),
             matched: false,
-            master_root: SubtreeRoot::ZERO,
             seq: 0,
         })
         .unwrap()

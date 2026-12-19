@@ -1,4 +1,4 @@
-# ArborSync Protocol & Data Specification (v8)
+# ArborSync Protocol & Data Specification (v9)
 
 This document is the normative specification for ArborSync's architecture, data model, wire protocol, merge semantics, content-addressed transfer layer, apply safety, and preview mode.
 
@@ -151,7 +151,7 @@ The pull-based change feed (`GetChanges` / `ChangesResponse`) is the **sole** re
 A slave initiates a **Feed Snapshot from `seq = 0`** in four cases:
 1. **Initial sync** (`synced_seq == 0`).
 2. **Lagging past tombstone GC**: If `0 < since_seq < oldest_retained_seq`, master replies `ChangesResponse { truncated: true, .. }`, and the slave drains any active wave and restarts a feed snapshot from `since_seq = 0`.
-3. **Genuine local drift**: Slaves send seq-tagged `RootReport { checkout_id, path, root, seq: synced_seq }`. Master checks `matched = (seq == master_seq && roots_match(root, master_root))` and replies `RootAck { checkout_id, path, matched, master_root, seq: master_seq }`.
+3. **Genuine local drift**: Slaves send seq-tagged `RootReport { checkout_id, path, root, seq: synced_seq }`. Master checks `matched = (seq == master_seq && roots_match(root, master_root))` (skipping subtree root lookup when `seq != master_seq`) and replies `RootAck { checkout_id, path, matched, seq: master_seq }`.
    - `ack.seq > checkout.synced_seq`: master is ahead; pull incrementally from `synced_seq` (no snapshot).
    - `matched && ack.seq == checkout.synced_seq`: converged; master records `SLAVE_SYNCED_SEQ[(peer, checkout_id)] = master_seq` and runs tombstone GC.
    - `!matched && ack.seq == checkout.synced_seq` while the checkout is idle: initiate a feed snapshot from `since_seq = 0` (at most once per `seq`).
@@ -174,7 +174,7 @@ Each `LAST_SYNCED` row on slave records `(node: FileNode, content_hash, meta: Op
 - **Put**:
   - Idempotent no-op if `current == Some(&new)` (`Accepted` at `live_seq`).
   - Fast path if creating (`current == None && base_seq == None && base == None`) or updating at exact version (`current.is_some() && base_seq == ENTRY_SEQ[path]`).
-  - Concurrent update (`base_seq.is_some() && current.is_some()` with `base_seq != live_seq`): delegates to pure `merge_cas(base, live, new)`, which rejects ABA cycles (`live == base` despite `base_seq != live_seq`) and resolves disjoint content/metadata edits (see §5.1).
+  - Concurrent update (`base_seq.is_some() && current.is_some()` with `base_seq != live_seq`): delegates to pure `merge_cas(base, live, new)`, which performs a three-way merge over content and metadata (yielding `new` when `live == base`, and resolving disjoint content/metadata edits; see §5.1).
   - Any other mismatch returns `TransferOutcome::Rejected(current)`.
 - **Delete**: Idempotent `Accepted` if already absent; otherwise requires `base_seq.is_some() && base_seq == ENTRY_SEQ[path]` (and no children for directories), else `Rejected(Some(current))`.
 - **Rename**: Idempotent `Accepted` if `from` is already absent and `to == Some(&to_new)`; otherwise requires `from_seq == ENTRY_SEQ[from]`, `to` absent (`current_to == None`, `to_seq == None`, `to_base == None`), and unchanged kind and content, else `Rejected`.
@@ -189,8 +189,8 @@ ArborSync merges concurrent changes using the common ancestor (`base = last_sync
 
 ### 5.1 Independent Field Merge (`merge_cas` & Inbound Rules)
 On master `Commit` when `base_seq != ENTRY_SEQ[path]`, `merge_cas(base, live, new)` enforces:
-- **ABA & structural rejection**: Rejects if `base` or `live` is `None`, if `live == base` (ABA cycle), or if `EntryKind` changed on either side.
-- **Directories**: Accepts `live` if slave did not change `mode` or both sides set the same `mode`; rejects conflicting directory mode changes.
+- **Structural rejection & `live == base` merge**: Rejects if `base` or `live` is `None`, or if `EntryKind` changed on either side. When `live == base` (master changed an entry and reverted it back to `base`), the three-way merge yields the slave's `new` value cleanly.
+- **Directories**: Accepts `new` if master did not change `mode` (`live.mode == base.mode`), accepts `live` if slave did not change `mode` or both sides set the same `mode`, and rejects conflicting directory mode changes.
 - **Regular files & symlinks**:
   - **Content**: If only one side changed `(size, content_hash)` relative to `base`, take that side's content (slave-only metadata edits against master content edits need no upload). If both changed content identically, no conflict. If both changed content differently, reject as conflict.
   - **Mode**: If only slave changed `mode` relative to `base`, take slave's `mode`; otherwise master's (`live`) `mode` wins.
@@ -213,11 +213,11 @@ On slave inbound `ChangeKind::Present`: identical `FileNode` refreshes `last_syn
 
 ---
 
-## 6. Content-Addressed FastCDC Transfers (Protocol v8)
+## 6. Content-Addressed FastCDC Transfers (Protocol v9)
 
 ### 6.1 Wire Framing & Limits
-- `PROTOCOL_VERSION = 8`, `PROTOCOL_PREAMBLE = b"arborsync-v8"`.
-- Control stream: `u32be length || bincode(Envelope { version: 8, msg: ProtocolMessage })`. Maximum frame size: **`MAX_CONTROL_FRAME = 2 MiB`** (`CHANGES_PAGE_MAX_BYTES = 1 MiB`). Oversized frames, mismatched versions, or trailing bytes terminate the connection.
+- `PROTOCOL_VERSION = 9`, `PROTOCOL_PREAMBLE = b"arborsync-v9"`.
+- Control stream: `u32be length || bincode(Envelope { version: 9, msg: ProtocolMessage })`. Maximum frame size: **`MAX_CONTROL_FRAME = 2 MiB`** (`CHANGES_PAGE_MAX_BYTES = 1 MiB`). Oversized frames, mismatched versions, or trailing bytes terminate the connection.
 - Bulk stream: `u32be header_len || bincode(BulkHeader { content_hash, chunk_count, size }) || framed_chunks...`.
   - Transport chunks are `u32be len || bytes` (`len <= MAX_BULK_CHUNK = 16 MiB`) whose concatenation has exact length `header.size` and contains chunk records `ChunkHash[32] || u32be chunk_len || chunk_bytes[chunk_len]` (`CHUNK_RECORD_HEADER_LEN = 36`).
 

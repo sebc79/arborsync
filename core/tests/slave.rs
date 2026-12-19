@@ -5,7 +5,7 @@ use arborsync_core::LocalEvent;
 use arborsync_core::config::ReloadError;
 use arborsync_core::hash::ContentHash;
 use arborsync_core::hashing::{HashDone, HashKey, HashOutcome, HashPlan};
-use arborsync_core::merkle::{dir_node, empty_dir_node, file_node};
+use arborsync_core::merkle::{dir_node, file_node};
 use arborsync_core::meta::{EntryKind, FileMetadata, hash_bytes};
 use arborsync_core::path::{RESERVED_CONFLICTS, conflict_sidecar_path};
 use arborsync_core::protocol::{CommitOp, ProtocolMessage};
@@ -1163,7 +1163,7 @@ fn hot_removed_checkout_does_not_abort_in_flight_hash_batch_handle_or_bulk() {
     for msg in [
         changes_present("src", "/src/late.txt", 1, stale),
         changes_deleted("src", "/src/late.txt", 2),
-        root_ack("src", "/src", true, empty_dir_node().into(), 0),
+        root_ack("src", "/src", true, 0),
     ] {
         assert!(slave.send(msg).is_empty());
     }

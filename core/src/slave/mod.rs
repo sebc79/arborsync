@@ -975,13 +975,11 @@ impl Slave {
                 checkout_id,
                 path,
                 matched,
-                master_root,
                 seq,
             } => Ok(SlaveStep::Reply(self.on_root_ack(
                 &checkout_id,
                 path,
                 matched,
-                master_root,
                 seq,
             )?)),
             ProtocolMessage::TransferResult(result) => self.on_transfer_result(result),

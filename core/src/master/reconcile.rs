@@ -109,15 +109,13 @@ impl Master {
             Err(msg) => return Ok(msg),
         };
         let master_seq = self.master_seq()?;
-        let master_root = index::subtree_root(&self.store, &CheckoutId::master(), &path)
-            .map_err(MasterError::index)?;
-        let matched = seq == master_seq
-            && roots_match_for_checkout(
-                &session.central,
-                &path,
-                Some(root),
-                Some(master_root),
-            );
+        let matched = if seq == master_seq {
+            let master_root = index::subtree_root(&self.store, &CheckoutId::master(), &path)
+                .map_err(MasterError::index)?;
+            roots_match_for_checkout(&session.central, &path, Some(root), Some(master_root))
+        } else {
+            false
+        };
         if matched && path == session.central {
             self.store
                 .record_slave_synced_seq(session.slave.as_str(), &checkout_id, master_seq)
@@ -128,7 +126,6 @@ impl Master {
             checkout_id,
             path,
             matched,
-            master_root,
             seq: master_seq,
         })
     }

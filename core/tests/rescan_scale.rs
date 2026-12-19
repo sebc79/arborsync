@@ -4,7 +4,6 @@ use std::time::Instant;
 
 use arborsync_core::config::CheckoutConfig;
 use arborsync_core::keys::format_hex_key;
-use arborsync_core::merkle::empty_dir_node;
 use arborsync_core::path::CanonicalPath;
 use arborsync_core::protocol::ProtocolMessage;
 use arborsync_core::slave::Slave;
@@ -72,7 +71,6 @@ fn measure(n: usize) {
                 checkout_id: "src".into(),
                 path: CanonicalPath::parse("/src").unwrap(),
                 matched: false,
-                master_root: empty_dir_node().into(),
                 seq: 0,
             })
             .unwrap(),
