@@ -157,60 +157,61 @@ impl Slave {
         }
     }
 
-    pub(super) fn on_subscribe_ack(&mut self, master_seq: u64) -> Result<Vec<ProtocolMessage>, SlaveError> {
+    pub(super) fn on_subscribe_ack(&mut self, master_seq: u64, master_epoch: u64) -> Result<Vec<ProtocolMessage>, SlaveError> {
         self.subscribed = true;
         self.clear_all_inflight();
         self.rescan_queue.clear();
         self.pending_hash.clear();
-        for ck in self.checkouts.values_mut() {
-            ck.observer.reset();
-        }
+        for ck in self.checkouts.values_mut() { ck.observer.reset(); }
         let ids = self.sorted_checkout_ids();
-        let mut out = Vec::new();
-        let mut live_ids = Vec::new();
+        let (mut out, mut live_ids) = (Vec::new(), Vec::new());
 
         for id in &ids {
-            let (ck_id, synced_seq) = {
-                let ck = self.checkouts.get_mut(id).unwrap();
-                ck.known_master_seq = ck.known_master_seq.max(master_seq);
-                ck.reset_catchup();
-                (ck.id.clone(), ck.synced_seq)
+            let ck = self.checkouts.get(id).unwrap();
+            let (ck_id, old_epoch, old_synced) = (ck.id.clone(), ck.master_epoch, ck.synced_seq);
+            let saved_plan = self.store.saved_plan(&ck_id).map_err(SlaveError::index)?;
+            let epoch_changed =
+                (old_epoch != 0 && old_epoch != master_epoch) || (old_epoch == 0 && old_synced > 0);
+            let synced_seq = if epoch_changed {
+                log::warn!("master epoch changed for checkout={id} old_epoch={old_epoch:#x} new_epoch={master_epoch:#x}; resetting sync cursor for full re-snapshot");
+                self.store.reset_checkout_epoch(&ck_id, master_epoch).map_err(SlaveError::index)?;
+                0
+            } else {
+                if old_epoch == 0 && master_epoch != 0 {
+                    self.store.set_synced_state(&ck_id, master_epoch, 0).map_err(SlaveError::index)?;
+                }
+                old_synced
             };
-            let gate = if self.safe_mode {
+            let ck = self.checkouts.get_mut(id).unwrap();
+            if epoch_changed || (old_epoch == 0 && master_epoch != 0) { ck.master_epoch = master_epoch; }
+            ck.synced_seq = synced_seq;
+            ck.known_master_seq = if epoch_changed { master_seq } else { ck.known_master_seq.max(master_seq) };
+            ck.reset_catchup();
+            let gate = if self.safe_mode || (epoch_changed && saved_plan.is_some()) {
                 Some(PlanGate::Previewing { collected: Vec::new() })
             } else {
-                self.store
-                    .saved_plan(&ck_id)
-                    .map_err(SlaveError::index)?
-                    .map(|saved| PlanGate::VerifyingSaved { saved, collected: Vec::new() })
+                saved_plan.map(|saved| PlanGate::VerifyingSaved { saved, collected: Vec::new() })
             };
             if let Some(gate) = gate {
-                self.checkouts.get_mut(id).unwrap().plan_gate = gate;
-                if master_seq > synced_seq {
+                ck.plan_gate = gate;
+                if master_seq > synced_seq || epoch_changed {
                     out.extend(self.pull_changes(id, false));
                 } else {
                     out.extend(self.finish_plan_gate(id, synced_seq, master_seq)?);
                 }
                 continue;
             }
-            live_ids.push(id.clone());
+            live_ids.push((id.clone(), epoch_changed));
         }
 
-        for id in &live_ids {
-            if let Some(req) = self.maybe_request_changes(id, true) {
-                out.push(req);
-            } else {
-                self.start_rescan(id)?;
-            }
+        for (id, force_snapshot) in &live_ids {
+            let req = if *force_snapshot { self.pull_changes(id, true) } else { self.maybe_request_changes(id, true) };
+            if let Some(req) = req { out.push(req); } else { self.start_rescan(id)?; }
         }
         let plan = self.step_crawl(STEP_BUDGET)?;
         self.pending_hash.extend(plan.hash);
-        for id in &live_ids {
-            if let Some(ck) = self
-                .checkouts
-                .get(id)
-                .filter(|ck| ck.observer.is_rescanning() && !ck.is_catching_up())
-            {
+        for (id, _) in &live_ids {
+            if let Some(ck) = self.checkouts.get(id).filter(|ck| ck.observer.is_rescanning() && !ck.is_catching_up()) {
                 out.push(self.root_report(id, &ck.id, &ck.central, ck.synced_seq)?);
             }
         }
@@ -261,7 +262,7 @@ impl Slave {
             if seq > ck.synced_seq {
                 ck.synced_seq = seq;
                 self.store
-                    .set_synced_seq(&ck.id, seq)
+                    .set_synced_state(&ck.id, ck.master_epoch, seq)
                     .map_err(SlaveError::index)?;
             }
         }
@@ -366,24 +367,38 @@ impl Slave {
         checkout_id: &str,
         mut entries: Vec<(ChangeEntry, Option<LastSyncedRow>)>,
     ) -> Result<Vec<ProtocolMessage>, SlaveError> {
-        let mut renames = LocalRenameCtx::default();
-        for (entry, ls) in &entries {
-            if entry.kind == ChangeKind::Deleted {
-                if let Some(hash) = ls.as_ref().and_then(|r| {
-                    r.meta.as_ref().is_none_or(FileMetadata::is_file)
-                        .then(|| r.content_hash.filter(|h| *h != ContentHash::ZERO))
-                        .flatten()
-                }) {
-                    renames.pending_deletes.entry(hash).or_default().push(entry.path.clone());
+        let (ck_id, central) = self.checkout_id_central(checkout_id)?;
+        let (mut adopt, mut renames) = (Vec::new(), LocalRenameCtx::default());
+        for (e, ls) in &mut entries {
+            match &e.kind {
+                ChangeKind::Present(m) if !is_reserved(&central, &e.path) && e.seq > 0 => {
+                    if let Some(r) = ls.as_mut().filter(|r| r.base_seq.is_none() && r.node == file_node(m)) {
+                        (r.base_seq, r.content_hash, r.meta) = (Some(e.seq), Some(m.content_hash()), Some(m.clone()));
+                        adopt.push((&e.path, r.clone()));
+                    }
                 }
+                ChangeKind::Deleted => {
+                    if let Some(h) = ls.as_ref().and_then(|r| {
+                        r.meta.as_ref().is_none_or(FileMetadata::is_file)
+                            .then(|| r.content_hash.filter(|h| *h != ContentHash::ZERO)).flatten()
+                    }) {
+                        renames.pending_deletes.entry(h).or_default().push(e.path.clone());
+                    }
+                }
+                _ => {}
             }
+        }
+        if !adopt.is_empty() {
+            self.store.write_batch(|b| {
+                for (p, r) in &adopt { b.put_last_synced_row(&ck_id, p, r)?; }
+                Ok(())
+            }).map_err(SlaveError::index)?;
         }
         entries.sort_by_key(|(e, _)| match &e.kind {
             ChangeKind::Present(m) if m.is_dir() => (0u8, e.path.depth(), e.seq),
             ChangeKind::Present(_) => (1u8, e.path.depth(), e.seq),
             ChangeKind::Deleted => (2u8, usize::MAX - e.path.depth(), e.seq),
         });
-        let central = self.checkout(checkout_id)?.central.clone();
         let mut out = Vec::new();
         for (entry, last_synced) in entries {
             self.apply_feed_entry(checkout_id, &central, entry, last_synced, &mut renames, &mut out)?;

@@ -221,6 +221,7 @@ pub(super) struct Checkout {
     central: CanonicalPath,
     local: PathBuf,
     case_insensitive: bool,
+    master_epoch: u64,
     synced_seq: u64,
     known_master_seq: u64,
     catchup: Catchup,
@@ -234,7 +235,7 @@ pub(super) struct Checkout {
 }
 
 impl Checkout {
-    fn new(id: CheckoutId, central: CanonicalPath, local: PathBuf, synced_seq: u64) -> Self {
+    fn new(id: CheckoutId, central: CanonicalPath, local: PathBuf, master_epoch: u64, synced_seq: u64) -> Self {
         let case_insensitive = is_case_insensitive_path(&local);
         let (conflict_count, recent_conflicts) = scan_conflicts_dir(&local);
         let observer = Observer::checkout(local.clone(), id.clone(), central.clone());
@@ -243,6 +244,7 @@ impl Checkout {
             central,
             local,
             case_insensitive,
+            master_epoch,
             synced_seq,
             known_master_seq: 0,
             catchup: Catchup::Idle,
@@ -356,15 +358,10 @@ impl Slave {
         let mut checkouts = HashMap::new();
         for loaded in cfg.checkouts() {
             let local = apply::prepare_root(loaded.local())?;
-            let synced_seq = store.synced_seq(loaded.id()).map_err(SlaveError::index)?;
+            let (master_epoch, synced_seq) = store.synced_state(loaded.id()).map_err(SlaveError::index)?;
             checkouts.insert(
                 loaded.id().as_str().to_string(),
-                Checkout::new(
-                    loaded.id().clone(),
-                    loaded.central().clone(),
-                    local,
-                    synced_seq,
-                ),
+                Checkout::new(loaded.id().clone(), loaded.central().clone(), local, master_epoch, synced_seq),
             );
         }
         reject_resolved_overlap(&checkouts)?;
@@ -558,7 +555,9 @@ impl Slave {
                         ..
                     }),
                 ) => {
-                    if *seq > 0 && base.and_then(|b| b.base_seq) == Some(*seq) {
+                    if *seq > 0
+                        && base.is_some_and(|b| b.base_seq == Some(*seq) || (b.base_seq.is_none() && b.node == file_node(m)))
+                    {
                         match live {
                             None => Some((PlanAction::PushDelete, Some(*seq))),
                             Some(l) if file_node(l) == base.unwrap().node => None,
@@ -886,19 +885,8 @@ impl Slave {
             fs::create_dir_all(&configured).map_err(SlaveError::io(&configured))?;
             let local = fs::canonicalize(&configured).map_err(SlaveError::io(&configured))?;
             next_locals.insert(id.clone(), local.clone());
-            let synced_seq = self
-                .store
-                .synced_seq(loaded.id())
-                .map_err(SlaveError::index)?;
-            added.push((
-                id.clone(),
-                Checkout::new(
-                    loaded.id().clone(),
-                    loaded.central().clone(),
-                    local,
-                    synced_seq,
-                ),
-            ));
+            let (master_epoch, synced_seq) = self.store.synced_state(loaded.id()).map_err(SlaveError::index)?;
+            added.push((id.clone(), Checkout::new(loaded.id().clone(), loaded.central().clone(), local, master_epoch, synced_seq)));
         }
         reject_resolved_locals(&next_locals)?;
         for (_, checkout) in &added {
@@ -960,8 +948,8 @@ impl Slave {
 
     fn step_message_inner(&mut self, msg: ProtocolMessage) -> Result<SlaveStep, SlaveError> {
         match msg {
-            ProtocolMessage::SubscribeAck { master_seq, .. } => {
-                Ok(SlaveStep::Reply(Reply::Send(self.on_subscribe_ack(master_seq)?)))
+            ProtocolMessage::SubscribeAck { master_seq, master_epoch, .. } => {
+                Ok(SlaveStep::Reply(Reply::Send(self.on_subscribe_ack(master_seq, master_epoch)?)))
             }
             ProtocolMessage::ChangesAvailable { master_seq } => {
                 Ok(SlaveStep::Reply(Reply::Send(self.on_changes_available(master_seq)?)))
@@ -1172,7 +1160,11 @@ impl Slave {
         };
         let held_plan = match prev {
             PlanGate::Previewing { collected } => {
-                self.compute_plan(checkout_id, &collected, snap_start.is_some())?
+                let fresh = self.compute_plan(checkout_id, &collected, snap_start.is_some())?;
+                if !self.safe_mode {
+                    log::warn!("checkout {checkout_id}: master epoch changed since --safe preview; staying held\n{}", fresh.format_report());
+                }
+                fresh
             }
             PlanGate::VerifyingSaved { saved, collected } => {
                 let fresh = self.compute_plan(checkout_id, &collected, snap_start.is_some())?;

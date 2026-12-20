@@ -1034,6 +1034,7 @@ pub fn subscribe_ack(checkouts: &[(&str, &str, SubtreeRoot)]) -> ProtocolMessage
             })
             .collect(),
         master_seq: 0,
+        master_epoch: 1,
     }
 }
 

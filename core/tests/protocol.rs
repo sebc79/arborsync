@@ -11,8 +11,8 @@ use arborsync_core::protocol::{
 use arborsync_core::test_support::p;
 
 #[test]
-fn preamble_is_ascii_arborsync_v13() {
-    assert_eq!(PROTOCOL_PREAMBLE, b"arborsync-v13");
+fn preamble_is_ascii_arborsync_v14() {
+    assert_eq!(PROTOCOL_PREAMBLE, b"arborsync-v14");
 }
 
 #[test]
@@ -142,7 +142,7 @@ fn wire_paths_and_names_are_parsed_not_trusted() {
 }
 
 #[test]
-fn envelope_version_constant_is_thirteen() {
+fn envelope_version_constant_is_fourteen() {
     let env = Envelope {
         version: PROTOCOL_VERSION,
         msg: ProtocolMessage::Error {
@@ -150,7 +150,16 @@ fn envelope_version_constant_is_thirteen() {
             message: "y".into(),
         },
     };
-    assert_eq!(env.version, 13);
+    assert_eq!(env.version, 14);
+    let ack = ProtocolMessage::SubscribeAck {
+        checkouts: Vec::new(),
+        master_seq: 9,
+        master_epoch: 0x1234_5678_9abc_def0,
+    };
+    let frame = encode_control(&ack).unwrap();
+    let (decoded, consumed) = decode_control(&frame).unwrap();
+    assert_eq!(consumed, frame.len());
+    assert_eq!(decoded, ack);
 }
 
 #[test]

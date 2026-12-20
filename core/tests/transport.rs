@@ -250,14 +250,17 @@ async fn subscribe_over_tls_acks_pinned_slave(kind: TransportKind) {
         Reply::Send(ProtocolMessage::SubscribeAck {
             checkouts,
             master_seq,
+            master_epoch,
         }) => {
             assert_eq!(checkouts.len(), 1);
             assert_eq!(checkouts[0].id, "src");
+            assert_ne!(master_epoch, 0);
             transport::write_frame(
                 &mut server_send,
                 &ProtocolMessage::SubscribeAck {
                     checkouts,
                     master_seq,
+                    master_epoch,
                 },
             )
             .await

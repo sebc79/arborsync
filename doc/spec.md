@@ -95,7 +95,7 @@ All hashes are 32-byte BLAKE3 digests, strongly typed in memory (`ContentHash`, 
   - Empty directory hash is `BLAKE3("")`.
 
 ### 3.3 `StatFingerprint` & Racy-Clean Rule
-Each `META` row (`MetaRow`, schema v7) stores `FileMetadata`, an optional POSIX `StatFingerprint { dev, ino, size, mtime_ns, ctime_ns }`, and `observed_at_ns: i64`.
+Each `META` row (`MetaRow`, schema v8) stores `FileMetadata`, an optional POSIX `StatFingerprint { dev, ino, size, mtime_ns, ctime_ns }`, and `observed_at_ns: i64`.
 
 During rescans and event inspection, ArborSync skips re-hashing a regular file only when:
 1. All five `StatFingerprint` fields match the cached row, **and**
@@ -103,19 +103,21 @@ During rescans and event inspection, ArborSync skips re-hashing a regular file o
 
 Symlinks are always re-read (`readlink`) because target strings are tiny and fast.
 
-### 3.4 Storage & Schema v7
+### 3.4 Storage & Schema v8
 State is stored in an embedded **redb** database (`index.redb` on master, `cache.redb` on slave), partitioned by `CheckoutId` (`""` on master, checkout id on slave):
 
 - **Index tables**: `META`, `DIR_NODES`, `CHILDREN`, `CONTENT_INDEX` (maps `(checkout_id, content_hash, path)` directly to live installed files on disk).
-- **Sync-state tables**: `LAST_SYNCED`, `FSEVENTS_CURSORS`, `SYNCED_SEQ`, `SAVED_PLAN` (slave); `MASTER_SEQ` (stores `seq` and `oldest_retained_seq`), `ENTRY_SEQ`, `TOMBSTONES`, `TOMBSTONES_BY_SEQ`, `CHANGE_LOG`, `SLAVE_SYNCED_SEQ` (master).
+- **Sync-state tables**: `LAST_SYNCED`, `FSEVENTS_CURSORS`, `SYNCED_SEQ` (16-byte `master_epoch (u64le) || synced_seq (u64le)` per checkout), `SAVED_PLAN` (slave); `MASTER_SEQ` (stores `seq`, `master_epoch`, and `oldest_retained_seq`), `ENTRY_SEQ`, `TOMBSTONES`, `TOMBSTONES_BY_SEQ`, `CHANGE_LOG`, `SLAVE_SYNCED_SEQ` (master).
 
-If `RedbStorage::open` detects a `META_SCHEMA_VERSION = 7` mismatch, it drops and recreates all database tables cleanly and rebuilds the index from disk without migrations.
+If `RedbStorage::open` detects a `META_SCHEMA_VERSION = 8` mismatch (or a non-16-byte `SYNCED_SEQ` row), it drops and recreates all database tables cleanly, generates a fresh non-zero `master_epoch`, and rebuilds the index from disk without migrations.
 
 ---
 
 ## 4. Versioning, Tombstones, Pull Feed & Unified `Commit`
 
-### 4.1 Monotonic Sequence, 1:1 Compacted `CHANGE_LOG` & Tombstone-Only GC
+### 4.1 Monotonic Sequence, Master Epoch, 1:1 Compacted `CHANGE_LOG` & Tombstone-Only GC
+Every database creation or schema-mismatch reset writes a fresh CSPRNG non-zero 64-bit **`master_epoch`** under `MASTER_SEQ["master_epoch"]` (preserved across normal restarts). A slave's `synced_seq` and every `LAST_SYNCED.base_seq` are meaningful **only** for the `master_epoch` that issued them; positions from another database are never compared with new seqs.
+
 Every committed mutation on master (from a slave `Commit`, local watcher, or rescan) advances the monotonic 64-bit `MASTER_SEQ` counter in the same redb write transaction as the index update:
 
 - **Live entries**: `ENTRY_SEQ` maps `path -> seq` for every present entry.
@@ -131,7 +133,7 @@ Every committed mutation on master (from a slave `Commit`, local watcher, or res
 Master never pushes unbounded per-file queues to slaves. Instead:
 
 1. When master commits a mutation under a subscribed slave's prefix (from another slave or master-local disk), master marks that slave dirty and emits a single coalesced **`ChangesAvailable { master_seq }`** wake-up.
-2. On `SubscribeAck { checkouts, master_seq }` or `ChangesAvailable { master_seq }`, if `master_seq > checkout.synced_seq` and no `GetChanges` is currently in flight for that checkout, the slave pulls changes via:
+2. On `SubscribeAck { checkouts, master_seq, master_epoch }` or `ChangesAvailable { master_seq }`, if `master_seq > checkout.synced_seq` and no `GetChanges` is currently in flight for that checkout, the slave pulls changes via:
    ```
    GetChanges { checkout_id, since_seq, after_path, max_bytes }
    ```
@@ -150,18 +152,19 @@ Master never pushes unbounded per-file queues to slaves. Instead:
 ### 4.3 Unified Entry Decision, O(page) Re-Snapshot & Seq-Tagged `RootReport`/`RootAck`
 The pull-based change feed (`GetChanges` / `ChangesResponse`) is the **sole** reconciliation mechanism, and **every** feed entry — whether incremental or from a re-snapshot — is decided by **one** unified rule (`apply_feed_entry`) of `(entry, LAST_SYNCED row, local state)` with no snapshot-specific apply branches:
 
-- **`ChangeKind::Present(meta)` with `entry.seq > 0 && last_synced.base_seq == Some(entry.seq)`** (master unchanged since this slave synced it): apply nothing; inspect local state and mark dirty to push if local was edited or deleted offline (or refresh `META` if already equal to `last_synced`).
-- **`ChangeKind::Present(meta)` with `entry.seq != last_synced.base_seq`** (master changed it, or slave never synced it): run the standard inbound merge rules (§5.1).
+- **`ChangeKind::Present(meta)` with `entry.seq > 0` and master unchanged** (`last_synced.base_seq == Some(entry.seq)`, or across a `master_epoch` reset where `last_synced.base_seq == None && last_synced.node == file_node(&meta)` — in which case `apply_change_batch` adopts `base_seq = Some(entry.seq)` in one transaction per page): apply nothing; inspect local state and mark dirty to push if local was edited or deleted offline (or refresh `META` if already equal to `last_synced`).
+- **`ChangeKind::Present(meta)` with master changed or never synced**: run the standard inbound merge rules (§5.1).
 - **`ChangeKind::Deleted`** (both real incremental tombstones and snapshot-missing deletes synthesized by the merge-join): apply the unified delete-wins rule (§5.2).
 
-A slave initiates a **Path-Ordered Re-Snapshot (`since_seq = 0`)** in four cases:
+A slave initiates a **Path-Ordered Re-Snapshot (`since_seq = 0`)** in five cases:
 1. **Initial sync** (`synced_seq == 0`).
-2. **Lagging past tombstone GC**: If `0 < since_seq < oldest_retained_seq`, master replies `ChangesResponse { truncated: true, .. }`, and the slave immediately starts a snapshot from `since_seq = 0, after_path: None`.
-3. **Genuine local drift**: Slaves send seq-tagged `RootReport { checkout_id, path, root, seq: synced_seq, conflicts }`. Master checks `matched = (seq == master_seq && roots_match(root, master_root))` (skipping subtree root lookup when `seq != master_seq`), updates the slave's in-memory per-checkout conflict count, and replies `RootAck { checkout_id, path, matched, seq: master_seq }` (no `master_root`).
+2. **Master epoch change**: On `SubscribeAck { checkouts, master_seq, master_epoch }`, if a checkout's persisted `(master_epoch, synced_seq)` has `(old_epoch != 0 && old_epoch != master_epoch) || (old_epoch == 0 && synced_seq > 0)`, the slave logs a warning and atomically resets that checkout in one redb write transaction (`SYNCED_SEQ[ck] = (master_epoch, 0)`, clears `base_seq = None` on all `LAST_SYNCED` rows for `ck` while preserving `node`, `content_hash`, and `meta`, and removes `SAVED_PLAN[ck]`), then starts a full path-ordered re-snapshot (`since_seq = 0`). If the checkout was started in `--safe` mode or had a pre-reset `SAVED_PLAN`, it computes the fresh snapshot plan and holds without mutating disk or master.
+3. **Lagging past tombstone GC**: If `0 < since_seq < oldest_retained_seq`, master replies `ChangesResponse { truncated: true, .. }`, and the slave immediately starts a snapshot from `since_seq = 0, after_path: None`.
+4. **Genuine local drift**: Slaves send seq-tagged `RootReport { checkout_id, path, root, seq: synced_seq, conflicts }`. Master checks `matched = (seq == master_seq && roots_match(root, master_root))` (skipping subtree root lookup when `seq != master_seq`), updates the slave's in-memory per-checkout conflict count, and replies `RootAck { checkout_id, path, matched, seq: master_seq }` (no `master_root`).
    - `ack.seq > checkout.synced_seq`: master is ahead; pull incrementally from `synced_seq` (no snapshot).
    - `matched && ack.seq == checkout.synced_seq`: converged; master records `SLAVE_SYNCED_SEQ[(peer, checkout_id)] = master_seq` in memory.
    - `!matched && ack.seq == checkout.synced_seq` while the checkout is idle: initiate a snapshot from `since_seq = 0, after_path: None` (at most once per `seq`).
-4. **`--safe` preview/verification**: Builds the `SyncPlan` from incremental feed pages or a path-ordered snapshot (`since_seq = 0`) without mutating disk or sending commits.
+5. **`--safe` preview/verification**: Builds the `SyncPlan` from incremental feed pages or a path-ordered snapshot (`since_seq = 0`) without mutating disk or sending commits.
 
 **O(page) streaming merge-join during re-snapshot**: The slave keeps only `start_seq` (captured on page 1 from `master_seq`) and `merge_cursor: Option<CanonicalPath>` — no checkout-sized `seen` set or absent-path buffer:
 1. For each page `(entries, next_after_path)`, the slave reads only the `LAST_SYNCED` slice under `checkout.central` in `(merge_cursor, next_after_path]` (or all remaining rows on the final page where `next_after_path` is `None`).
@@ -183,7 +186,7 @@ Each `LAST_SYNCED` row on slave records `(node: FileNode, content_hash, meta: Op
 - **Put**:
   - Idempotent no-op if `current == Some(&new)` (`Accepted` at `live_seq`).
   - Fast path if creating (`current == None && base_seq == None && base == None`) or updating at exact version (`current.is_some() && base_seq == ENTRY_SEQ[path]`).
-  - Concurrent update (`base_seq.is_some() && current.is_some()` with `base_seq != live_seq`): delegates to pure `merge_cas(base, live, new)`, which performs a three-way merge over content and metadata (yielding `new` when `live == base`, and resolving disjoint content/metadata edits; see §5.1).
+  - Concurrent update (`base.is_some() && current.is_some()` with `base_seq != live_seq` or `base_seq == None` after an epoch reset): delegates to pure `merge_cas(base, live, new)`, which performs a three-way merge over content and metadata (yielding `new` when `live == base`, and resolving disjoint content/metadata edits; see §5.1).
   - Any other mismatch (or replacing a non-empty directory with a non-directory when children remain outside the commit's deletes, or having a non-directory ancestor not replaced by a directory in the commit) returns `TransferOutcome::Rejected(current)`.
 - **Delete**: Idempotent `Accepted` if already absent; otherwise requires `base_seq.is_some() && base_seq == ENTRY_SEQ[path]` and (for directories) no remaining live children outside the commit's deletes, else `Rejected(Some(current))`.
 
@@ -234,11 +237,11 @@ Changes do not follow moves. A folder or file move is treated as a delete at the
 
 ---
 
-## 6. Content-Addressed FastCDC Transfers (Protocol v13)
+## 6. Content-Addressed FastCDC Transfers (Protocol v14)
 
 ### 6.1 Wire Framing & Limits
-- `PROTOCOL_VERSION = 13`, `PROTOCOL_PREAMBLE = b"arborsync-v13"`.
-- Control stream: `u32be length || bincode(Envelope { version: 13, msg: ProtocolMessage })`. Maximum frame size: **`MAX_CONTROL_FRAME = 2 MiB`** (`CHANGES_PAGE_MAX_BYTES = 1 MiB`). Oversized frames, mismatched versions, or trailing bytes terminate the connection.
+- `PROTOCOL_VERSION = 14`, `PROTOCOL_PREAMBLE = b"arborsync-v14"`.
+- Control stream: `u32be length || bincode(Envelope { version: 14, msg: ProtocolMessage })` (where `SubscribeAck { checkouts, master_seq, master_epoch }` carries the master database's non-zero 64-bit epoch). Maximum frame size: **`MAX_CONTROL_FRAME = 2 MiB`** (`CHANGES_PAGE_MAX_BYTES = 1 MiB`). Oversized frames, mismatched versions, or trailing bytes terminate the connection.
 - Bulk stream: `u32be header_len || bincode(BulkHeader { content_hash, chunk_count, size }) || framed_chunks...`.
   - Transport chunks are `u32be len || bytes` (`len <= MAX_BULK_CHUNK = 16 MiB`) whose concatenation has exact length `header.size` and contains chunk records `ChunkHash[32] || u32be chunk_len || chunk_bytes[chunk_len]` (`CHUNK_RECORD_HEADER_LEN = 36`).
 
@@ -327,4 +330,4 @@ Safe mode lets operators preview all pending sync actions before any local file 
 2. **Verified live execution (subsequent `arborsync slave`)**:
    - On startup, if `SAVED_PLAN` contains a saved plan for a checkout, the slave enters `VerifyingSaved` mode: it pulls the checkout's own change feed (`GetChanges` filtered to `checkout.central`) and recomputes a fresh `SyncPlan` and `StatFingerprint` map.
    - **Match**: If `saved.plan_hash == fresh.plan_hash` and `saved.fingerprints == fresh.fingerprints`, the slave clears `SAVED_PLAN`, transitions to `Live`, and executes the sync. Writes outside the checkout that advance master's global `master_seq` without touching paths in `checkout.central` do **not** invalidate the saved plan.
-   - **Drift**: If any planned path changed on master (new per-entry `seq` or changed action) or locally (`StatFingerprint`), or if any new change appeared inside the checkout since the `--safe` preview, the slave logs a warning with the updated plan, refreshes `SAVED_PLAN`, and **holds** the checkout without mutating disk until the operator re-reviews.
+   - **Drift**: If any planned path changed on master (new per-entry `seq` or changed action) or locally (`StatFingerprint`), if `master_epoch` rotated since the `--safe` preview, or if any new change appeared inside the checkout since the `--safe` preview, the slave logs a warning with the updated plan, refreshes `SAVED_PLAN`, and **holds** the checkout without mutating disk until the operator re-reviews.

@@ -812,7 +812,7 @@ impl Master {
                             live.kind() == announced.kind() && live.content() == announced.content()
                         });
                         (announced.clone(), !announced.is_dir() && !same_content)
-                    } else if op.base_seq.is_some() && current.is_some() {
+                    } else if op.base.is_some() && current.is_some() {
                         match merge_cas(op.base.as_ref(), current.as_ref(), &announced) {
                             CasMergeDecision::Accept { merged, needs_content } => (merged, needs_content),
                             CasMergeDecision::Reject { current } => return reject(op.path, current, live_seq.unwrap_or(0)),

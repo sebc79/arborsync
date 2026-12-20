@@ -320,7 +320,7 @@ fn tombstone_gc_truncation_falls_back_to_merkle_without_resurrecting_delete() {
     assert_eq!(fs::read(local_alice.join("keep.txt")).unwrap(), b"keep-v1");
     assert_eq!(fs::read(local_alice.join("doomed.txt")).unwrap(), b"goodbye");
     let ck_src = CheckoutId::new("src");
-    let alice_synced_before = alice.storage().synced_seq(&ck_src).unwrap();
+    let alice_synced_before = alice.storage().synced_state(&ck_src).unwrap().1;
     assert!(alice_synced_before >= s_doomed);
 
     // Disconnect Alice.
@@ -385,9 +385,12 @@ fn tombstone_gc_truncation_falls_back_to_merkle_without_resurrecting_delete() {
     );
     assert_eq!(fs::read(local_alice.join("keep.txt")).unwrap(), b"keep-v2");
     assert_eq!(
-        alice.storage().synced_seq(&ck_src).unwrap(),
-        master.master_seq().unwrap(),
-        "Alice's synced_seq must advance to master_seq after Merkle convergence"
+        alice.storage().synced_state(&ck_src).unwrap(),
+        (
+            master.storage_handle().master_epoch().unwrap(),
+            master.master_seq().unwrap(),
+        ),
+        "Alice's synced_state must advance to (master_epoch, master_seq) after Merkle convergence"
     );
 }
 
@@ -569,7 +572,12 @@ fn safe_mode_previews_without_mutating_executes_when_unchanged_and_holds_on_drif
             Ok(())
         })
         .unwrap();
-        st.set_synced_seq(&ck_src, s1).unwrap();
+        st.set_synced_state(
+            &ck_src,
+            master.storage_handle().master_epoch().unwrap(),
+            s1,
+        )
+        .unwrap();
     }
 
     let mseq_preview = master.master_seq().unwrap();
@@ -2117,4 +2125,176 @@ fn get_changes_performs_zero_durable_writes_and_disconnect_flushes_synced_seq() 
             .get(&("dev-alice".to_string(), "src".to_string())),
         Some(&mseq)
     );
+}
+
+// =========================================================================
+// Test 12 (Slice U1): --safe mode and pre-reset SAVED_PLAN hold cleanly
+//         across master index rebuilds (master_epoch rotation)
+// =========================================================================
+
+#[test]
+fn safe_mode_and_saved_plan_hold_across_master_index_reset() {
+    let sandbox = SyncSandbox::new();
+    let master_db = sandbox.master_db();
+    let cfg_path = sandbox.write_master_config(vec![
+        slave_acl("dev-alice", ALICE, &["/src"]),
+        slave_acl("backup-1", BACKUP, &["/"]),
+    ]);
+    let open_master = || {
+        TestMaster::new(
+            Master::open(
+                LoadedMaster::load(&cfg_path).unwrap(),
+                RedbStorage::open(&master_db).unwrap(),
+            )
+            .unwrap(),
+            MemoryContent::new(),
+        )
+    };
+    let mut master = open_master();
+    master.sub_backup(&[("root", "/")]);
+
+    let local_alice = sandbox.add_checkout("dev-alice", "src");
+    let cfg_alice = sandbox.write_slave_config(
+        "dev-alice",
+        vec![CheckoutConfig {
+            id: "src".into(),
+            central: "/src".into(),
+            local: local_alice.to_string_lossy().into_owned(),
+        }],
+        vec![format_hex_key(&MASTER_PIN)],
+    );
+    let alice_db = local_alice.parent().unwrap().join("alice-epoch-safe.redb");
+    let ck_src = CheckoutId::new("src");
+
+    // Seed three files and sync Alice cleanly under Epoch 1.
+    for (path, body) in [
+        ("/src/keep.txt", b"keep-v1".as_slice()),
+        ("/src/edit_local.txt", b"local-v1".as_slice()),
+        ("/src/del_master.txt", b"gone-soon".as_slice()),
+    ] {
+        let (out, _) = commit_file_with(&mut master, BACKUP, "root", path, body, None, None);
+        assert!(matches!(out, TransferOutcome::Accepted(_)), "{path}: {out:?}");
+    }
+    let epoch1 = master.storage_handle().master_epoch().unwrap();
+    {
+        let mut alice = TestSlave::new(
+            Slave::open_with_mode(
+                LoadedSlave::load(&cfg_alice).unwrap(),
+                RedbStorage::open(&alice_db).unwrap(),
+                false,
+            )
+            .unwrap(),
+            MemoryContent::new(),
+        );
+        let sub = alice.subscribe();
+        let _ = pump_pair(&sandbox, &mut master, ALICE, &mut alice, vec![sub]);
+        let crawl = alice.finish_crawl().unwrap();
+        let _ = pump_pair(&sandbox, &mut master, ALICE, &mut alice, crawl);
+        assert_eq!(alice.storage().synced_state(&ck_src).unwrap().0, epoch1);
+        master.disconnect(ALICE);
+    }
+
+    // While Alice is offline: master disk changes & master's index.redb is rebuilt (Epoch 2);
+    // Alice also edits /src/edit_local.txt offline.
+    drop(master);
+    fs::remove_file(&master_db).unwrap();
+    fs::remove_file(sandbox.central_root().join("src/del_master.txt")).unwrap();
+    fs::write(sandbox.central_root().join("src/new_master.txt"), b"from-e2").unwrap();
+    fs::write(local_alice.join("edit_local.txt"), b"local-v2").unwrap();
+
+    let mut master = open_master();
+    let epoch2 = master.storage_handle().master_epoch().unwrap();
+    assert_ne!(epoch2, 0);
+    assert_ne!(epoch2, epoch1);
+
+    // 1. Start Alice in --safe mode against Epoch 2: must compute snapshot plan and HOLD with zero disk/master mutations!
+    {
+        let mut alice = TestSlave::new(
+            Slave::open_with_mode(
+                LoadedSlave::load(&cfg_alice).unwrap(),
+                RedbStorage::open(&alice_db).unwrap(),
+                true,
+            )
+            .unwrap(),
+            MemoryContent::new(),
+        );
+        let sub = alice.subscribe();
+        let sent = pump_pair(&sandbox, &mut master, ALICE, &mut alice, vec![sub]);
+        assert!(alice.safe_plans_ready(), "--safe must compute plan and hold after epoch reset");
+        assert!(!sent.iter().any(|m| matches!(m, ProtocolMessage::Commit { .. })));
+        assert!(local_alice.join("del_master.txt").exists(), "--safe must not delete local files");
+        assert!(!local_alice.join("new_master.txt").exists(), "--safe must not pull files");
+        assert_eq!(sandbox.read_central("src/edit_local.txt"), b"local-v1", "--safe must not push edits");
+
+        let plan = alice.plans(Some("src")).into_iter().next().expect("src plan");
+        let actions: BTreeMap<CanonicalPath, PlanAction> =
+            plan.entries.iter().map(|e| (e.path.clone(), e.action)).collect();
+        assert_eq!(actions.get(&p("/src/del_master.txt")), Some(&PlanAction::DeleteLocal));
+        assert_eq!(actions.get(&p("/src/new_master.txt")), Some(&PlanAction::Pull));
+        assert_eq!(actions.get(&p("/src/edit_local.txt")), Some(&PlanAction::PushEdit));
+        assert!(!actions.contains_key(&p("/src/keep.txt")));
+        assert_eq!(alice.storage().synced_state(&ck_src).unwrap(), (epoch2, 0));
+        assert!(alice.storage().saved_plan(&ck_src).unwrap().is_some());
+        master.disconnect(ALICE);
+    }
+
+    // 2. Now rebuild master's index AGAIN (Epoch 3) with the EXACT same central_root files
+    //    while Alice still has the Epoch 2 SAVED_PLAN!
+    //    Starting Alice in NORMAL mode (without --safe) must detect epoch drift and HOLD instead of executing!
+    drop(master);
+    fs::remove_file(&master_db).unwrap();
+    let mut master = open_master();
+    let epoch3 = master.storage_handle().master_epoch().unwrap();
+    assert_ne!(epoch3, 0);
+    assert_ne!(epoch3, epoch2);
+    {
+        let mut alice = TestSlave::new(
+            Slave::open_with_mode(
+                LoadedSlave::load(&cfg_alice).unwrap(),
+                RedbStorage::open(&alice_db).unwrap(),
+                false,
+            )
+            .unwrap(),
+            MemoryContent::new(),
+        );
+        let sub = alice.subscribe();
+        let sent = pump_pair(&sandbox, &mut master, ALICE, &mut alice, vec![sub]);
+        assert!(
+            alice.is_held("src"),
+            "normal start with pre-reset SAVED_PLAN must HOLD on master epoch change"
+        );
+        assert!(!sent.iter().any(|m| matches!(m, ProtocolMessage::Commit { .. })));
+        assert!(local_alice.join("del_master.txt").exists(), "held checkout must not delete local files");
+        assert!(!local_alice.join("new_master.txt").exists(), "held checkout must not pull files");
+        assert_eq!(sandbox.read_central("src/edit_local.txt"), b"local-v1", "held checkout must not push");
+        assert_eq!(alice.storage().synced_state(&ck_src).unwrap(), (epoch3, 0));
+        assert!(alice.storage().saved_plan(&ck_src).unwrap().is_some());
+        master.disconnect(ALICE);
+    }
+
+    // 3. Re-running Alice in normal mode against the SAME Epoch 3 now matches the refreshed SAVED_PLAN and executes cleanly!
+    {
+        let mut alice = TestSlave::new(
+            Slave::open_with_mode(
+                LoadedSlave::load(&cfg_alice).unwrap(),
+                RedbStorage::open(&alice_db).unwrap(),
+                false,
+            )
+            .unwrap(),
+            MemoryContent::new(),
+        );
+        let sub = alice.subscribe();
+        let _ = pump_pair(&sandbox, &mut master, ALICE, &mut alice, vec![sub]);
+        let crawl = alice.finish_crawl().unwrap();
+        let _ = pump_pair(&sandbox, &mut master, ALICE, &mut alice, crawl);
+        assert!(!alice.is_held("src"));
+        assert!(alice.storage().saved_plan(&ck_src).unwrap().is_none());
+        assert!(!local_alice.join("del_master.txt").exists());
+        assert_eq!(fs::read(local_alice.join("new_master.txt")).unwrap(), b"from-e2");
+        assert_eq!(sandbox.read_central("src/edit_local.txt"), b"local-v2");
+        assert_eq!(
+            alice.storage().synced_state(&ck_src).unwrap(),
+            (epoch3, master.master_seq().unwrap())
+        );
+    }
 }

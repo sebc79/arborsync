@@ -2353,7 +2353,6 @@ fn review4_probe_atomic_save_no_extra_bulk() {
 
 // ---- fifth-review probes ----
 #[test]
-#[ignore = "fixed in U1: master epoch"]
 fn review5_probe_master_index_reset_seq_restart() {
     // Simulates a master schema bump / lost index.redb: master_seq restarts from 0 while slaves keep synced_seq.
     let mut c = review_cluster();
@@ -2379,6 +2378,93 @@ fn review5_probe_master_index_reset_seq_restart() {
     let got = fs::read(bob.join("after_reset.txt")).ok();
     eprintln!("PROBE5 master index reset: master_seq {:?}; bob got new file: {:?}; consistency {:?}", c.master.as_ref().unwrap().master_seq().ok(), got.is_some(), c.check_consistency(false).err());
     assert!(got.is_some(), "slave ignored changes after master seq restarted");
+    c.check_consistency(false).unwrap();
+}
+
+#[test]
+fn master_index_reset_preserves_offline_edits_and_conflicts_concurrent_edits() {
+    let mut c = review_cluster();
+    c.local_write(Target::Master, &p("/src/same.txt"), WriteKind::File(b"same-v1"));
+    c.local_write(Target::Master, &p("/src/solo.txt"), WriteKind::File(b"solo-v1"));
+    c.local_write(Target::Master, &p("/src/both.txt"), WriteKind::File(b"both-v1"));
+    c.local_write(Target::Master, &p("/src/bob_del.txt"), WriteKind::File(b"del-by-bob"));
+    c.local_write(Target::Master, &p("/src/master_del.txt"), WriteKind::File(b"del-by-master"));
+    c.local_write(Target::Master, &p("/src/master_del_bob_edit.txt"), WriteKind::File(b"doomed-v1"));
+    c.quiesce_and_assert_converged(40);
+
+    let epoch_before = c.master_store().master_epoch().unwrap();
+    for node in c.slaves.values_mut() { node.connected = false; node.slave_mut().reset_session_state(); }
+    c.network.clear();
+
+    // Offline edits on Bob while disconnected:
+    let (_, bob_src) = c.slave_checkout_paths(BOB, "src");
+    let (_, alice_src) = c.slave_checkout_paths(ALICE, "src");
+    fs::write(bob_src.join("solo.txt"), b"bob-solo-v2").unwrap();
+    fs::write(bob_src.join("both.txt"), b"bob-both-v2").unwrap();
+    fs::remove_file(bob_src.join("bob_del.txt")).unwrap();
+    fs::write(bob_src.join("master_del_bob_edit.txt"), b"bob-doomed-edit").unwrap();
+    fs::write(bob_src.join("bob_new.txt"), b"bob-brand-new").unwrap();
+
+    // Rebuild master's index.redb (rotating master_epoch and restarting seq from 0)
+    // alongside master-side changes on both.txt, master_del*, and master_new.txt.
+    drop(c.master.take());
+    drop(c.master_store.take());
+    let _ = fs::remove_file(c.sandbox.master_db());
+    fs::write(c.central_root.join("src/both.txt"), b"master-both-v3").unwrap();
+    fs::remove_file(c.central_root.join("src/master_del.txt")).unwrap();
+    fs::remove_file(c.central_root.join("src/master_del_bob_edit.txt")).unwrap();
+    fs::write(c.central_root.join("src/master_new.txt"), b"master-brand-new").unwrap();
+
+    c.master_store = Some(RedbStorage::open(&c.sandbox.master_db()).unwrap());
+    let epoch_after = c.master_store().master_epoch().unwrap();
+    assert_ne!(epoch_after, 0);
+    assert_ne!(epoch_after, epoch_before);
+    let cfg = LoadedMaster::load(c.sandbox.master_config_path()).unwrap();
+    c.master = Some(Master::open(cfg, c.master_store().clone()).unwrap());
+    c.record_master_committed();
+
+    // Reconnect Alice and Bob and let the cluster converge.
+    c.connect_slave(ALICE);
+    c.connect_slave(BOB);
+    c.quiesce_and_assert_converged(80);
+
+    // 1. Bob's solo offline edit pushed cleanly to central & Alice with ZERO conflicts for solo.txt!
+    assert_eq!(fs::read(c.central_root.join("src/solo.txt")).unwrap(), b"bob-solo-v2");
+    assert_eq!(fs::read(alice_src.join("solo.txt")).unwrap(), b"bob-solo-v2");
+    assert_eq!(fs::read(bob_src.join("solo.txt")).unwrap(), b"bob-solo-v2");
+
+    // 2. Concurrent edit on both.txt: master wins live; Bob's edit preserved in .arborsync-conflicts/.
+    assert_eq!(fs::read(c.central_root.join("src/both.txt")).unwrap(), b"master-both-v3");
+    assert_eq!(fs::read(alice_src.join("both.txt")).unwrap(), b"master-both-v3");
+    assert_eq!(fs::read(bob_src.join("both.txt")).unwrap(), b"master-both-v3");
+
+    // 3. Offline delete on Bob propagated cleanly; master deletes removed cleanly (and bob's doomed edit sidecared).
+    assert!(!c.central_root.join("src/bob_del.txt").exists());
+    assert!(!alice_src.join("bob_del.txt").exists());
+    assert!(!c.central_root.join("src/master_del.txt").exists());
+    assert!(!bob_src.join("master_del.txt").exists());
+    assert!(!c.central_root.join("src/master_del_bob_edit.txt").exists());
+    assert!(!bob_src.join("master_del_bob_edit.txt").exists());
+    assert_eq!(fs::read(c.central_root.join("src/bob_new.txt")).unwrap(), b"bob-brand-new");
+    assert_eq!(fs::read(bob_src.join("master_new.txt")).unwrap(), b"master-brand-new");
+    assert_eq!(fs::read(bob_src.join("same.txt")).unwrap(), b"same-v1");
+
+    // Verify exact sidecar set on Bob: ONLY bob-both-v2 and bob-doomed-edit (NO sidecar for solo.txt!).
+    let sidecars = collect_sidecar_hashes(&bob_src);
+    let h_both = *blake3::hash(b"bob-both-v2").as_bytes();
+    let h_doomed = *blake3::hash(b"bob-doomed-edit").as_bytes();
+    let h_solo = *blake3::hash(b"bob-solo-v2").as_bytes();
+    assert!(sidecars.contains(&ContentHash::from_bytes(h_both)), "missing sidecar for both.txt: {sidecars:?}");
+    assert!(sidecars.contains(&ContentHash::from_bytes(h_doomed)), "missing sidecar for master_del_bob_edit.txt: {sidecars:?}");
+    assert!(!sidecars.contains(&ContentHash::from_bytes(h_solo)), "solo.txt must not produce a conflict sidecar");
+    assert!(collect_sidecar_hashes(&alice_src).is_empty());
+
+    // Both slaves recorded the new master_epoch and caught up to master_seq.
+    let mseq = c.master.as_ref().unwrap().master_seq().unwrap();
+    let ck_src = CheckoutId::new("src");
+    assert_eq!(c.slaves[&ALICE].store().synced_state(&ck_src).unwrap(), (epoch_after, mseq));
+    assert_eq!(c.slaves[&BOB].store().synced_state(&ck_src).unwrap(), (epoch_after, mseq));
+    c.assert_tmp_empty("master_index_reset_preserves_offline_edits_and_conflicts_concurrent_edits");
 }
 
 #[test]

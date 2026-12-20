@@ -2,15 +2,18 @@ use std::collections::HashMap;
 use std::fs;
 
 use arborsync_core::hash::{ContentHash, DirNode, FileNode};
+use arborsync_core::merkle::file_node;
 use arborsync_core::meta::FileMetadata;
+use arborsync_core::plan::{PlanAction, PlanEntry, SyncPlan};
 use arborsync_core::protocol::{
     CHANGES_PAGE_MAX_BYTES, ChangeKind, MAX_CONTROL_FRAME, ProtocolMessage, encode_control,
 };
-use arborsync_core::storage::{CheckoutId, RedbStorage, TOMBSTONE_MAX_AGE_SECS};
+use arborsync_core::storage::{CheckoutId, LastSyncedRow, RedbStorage, TOMBSTONE_MAX_AGE_SECS};
 use arborsync_core::test_support::p;
 use redb::{Database, ReadableTable, ReadableTableMetadata, TableDefinition};
 
 const META: TableDefinition<&[u8], &[u8]> = TableDefinition::new("meta");
+const SYNCED_SEQ: TableDefinition<&[u8], &[u8]> = TableDefinition::new("synced_seq");
 const TOMBSTONES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("tombstones");
 const TOMBSTONES_BY_SEQ: TableDefinition<&[u8], &[u8]> = TableDefinition::new("tombstones_by_seq");
 const CHANGE_LOG: TableDefinition<&[u8], &[u8]> = TableDefinition::new("change_log");
@@ -355,13 +358,16 @@ fn a_meta_row_from_a_different_schema_clears_and_rebuilds_cache_on_open() {
     let path = dir.path().join("index.redb");
     let ck = CheckoutId::master();
 
-    for unsupported in [1u16, 2u16, 3u16, 4u16, 5u16, 6u16, 99u16] {
-        {
+    for unsupported in [1u16, 2u16, 3u16, 4u16, 5u16, 6u16, 7u16, 99u16] {
+        let prev_epoch = {
             let store = RedbStorage::open(&path).unwrap();
+            let epoch = store.master_epoch().unwrap();
+            assert_ne!(epoch, 0);
             store
                 .write_batch(|batch| batch.put_meta(&ck, &p("/src/foo.rs"), &meta(1)))
                 .unwrap();
-        }
+            epoch
+        };
         let db = Database::open(&path).unwrap();
         let txn = db.begin_write().unwrap();
         {
@@ -380,6 +386,9 @@ fn a_meta_row_from_a_different_schema_clears_and_rebuilds_cache_on_open() {
 
         let store = RedbStorage::open(&path).unwrap();
         assert_eq!(store.get_meta(&ck, &p("/src/foo.rs")).unwrap(), None);
+        let new_epoch = store.master_epoch().unwrap();
+        assert_ne!(new_epoch, 0);
+        assert_ne!(new_epoch, prev_epoch, "schema reset (v{unsupported}) must rotate master_epoch");
     }
 }
 
@@ -813,4 +822,116 @@ fn narrow_checkout_snapshot_pages_by_after_path_and_ignores_other_prefixes() {
     let got: Vec<String> = collected.iter().map(|e| e.path.as_str().to_string()).collect();
     assert_eq!(got, expected);
     assert!(collected.windows(2).all(|w| w[0].path < w[1].path));
+}
+
+#[test]
+fn master_epoch_lifecycle_synced_state_and_reset_checkout_epoch() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("index.redb");
+
+    // 1. Fresh DB generates non-zero master_epoch; reopen preserves exact same epoch.
+    let epoch1 = {
+        let store = RedbStorage::open(&db_path).unwrap();
+        let e = store.master_epoch().unwrap();
+        assert_ne!(e, 0);
+        e
+    };
+    {
+        let reopened = RedbStorage::open(&db_path).unwrap();
+        assert_eq!(reopened.master_epoch().unwrap(), epoch1);
+
+        // 2. synced_state defaults to (0, 0) and round-trips (epoch, seq).
+        let ck_a = CheckoutId::new("a");
+        let ck_b = CheckoutId::new("b");
+        assert_eq!(reopened.synced_state(&ck_a).unwrap(), (0, 0));
+        reopened.set_synced_state(&ck_a, epoch1, 42).unwrap();
+        reopened.set_synced_state(&ck_b, epoch1, 99).unwrap();
+        assert_eq!(reopened.synced_state(&ck_a).unwrap(), (epoch1, 42));
+
+        let m_a = meta(1);
+        let m_b = meta(2);
+        reopened
+            .write_batch(|b| {
+                b.put_last_synced_row(
+                    &ck_a,
+                    &p("/a/f.txt"),
+                    &LastSyncedRow {
+                        node: file_node(&m_a),
+                        content_hash: Some(m_a.content_hash()),
+                        meta: Some(m_a.clone()),
+                        base_seq: Some(10),
+                    },
+                )?;
+                b.put_last_synced_row(
+                    &ck_b,
+                    &p("/b/g.txt"),
+                    &LastSyncedRow {
+                        node: file_node(&m_b),
+                        content_hash: Some(m_b.content_hash()),
+                        meta: Some(m_b.clone()),
+                        base_seq: Some(20),
+                    },
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let plan_a = SyncPlan::build(
+            "a".into(),
+            vec![PlanEntry { path: p("/a/f.txt"), action: PlanAction::Pull, seq: Some(11) }],
+            Default::default(),
+        )
+        .to_saved();
+        let plan_b = SyncPlan::build(
+            "b".into(),
+            vec![PlanEntry { path: p("/b/g.txt"), action: PlanAction::Pull, seq: Some(21) }],
+            Default::default(),
+        )
+        .to_saved();
+        reopened.set_saved_plan(&ck_a, &plan_a).unwrap();
+        reopened.set_saved_plan(&ck_b, &plan_b).unwrap();
+
+        // 3. reset_checkout_epoch resets ONLY ck_a atomically: (new_epoch, 0), base_seq=None
+        //    preserving node/content_hash/meta, and deletes SAVED_PLAN[ck_a].
+        let epoch2 = epoch1 ^ 0x55aa_55aa_55aa_55aa;
+        reopened.reset_checkout_epoch(&ck_a, epoch2).unwrap();
+        assert_eq!(reopened.synced_state(&ck_a).unwrap(), (epoch2, 0));
+        assert_eq!(reopened.saved_plan(&ck_a).unwrap(), None);
+        let row_a = reopened
+            .begin_read()
+            .unwrap()
+            .get_last_synced_row(&ck_a, &p("/a/f.txt"))
+            .unwrap()
+            .expect("LAST_SYNCED row preserved");
+        assert_eq!(row_a.node, file_node(&m_a));
+        assert_eq!(row_a.content_hash, Some(m_a.content_hash()));
+        assert_eq!(row_a.meta, Some(m_a));
+        assert_eq!(row_a.base_seq, None);
+
+        // ck_b must remain untouched.
+        assert_eq!(reopened.synced_state(&ck_b).unwrap(), (epoch1, 99));
+        assert_eq!(reopened.saved_plan(&ck_b).unwrap(), Some(plan_b));
+        let row_b = reopened
+            .begin_read()
+            .unwrap()
+            .get_last_synced_row(&ck_b, &p("/b/g.txt"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(row_b.base_seq, Some(20));
+    }
+
+    // 4. Legacy 8-byte SYNCED_SEQ (v7) with empty META also triggers schema reset and new epoch.
+    {
+        let db = Database::open(&db_path).unwrap();
+        let txn = db.begin_write().unwrap();
+        txn.open_table(SYNCED_SEQ)
+            .unwrap()
+            .insert(b"a".as_slice(), 77u64.to_le_bytes().as_slice())
+            .unwrap();
+        txn.commit().unwrap();
+    }
+    let after_legacy = RedbStorage::open(&db_path).unwrap();
+    let epoch3 = after_legacy.master_epoch().unwrap();
+    assert_ne!(epoch3, 0);
+    assert_ne!(epoch3, epoch1);
+    assert_eq!(after_legacy.synced_state(&CheckoutId::new("a")).unwrap(), (0, 0));
 }

@@ -90,9 +90,11 @@ impl Master {
             });
         }
         let master_seq = self.master_seq()?;
+        let master_epoch = self.store.master_epoch().map_err(MasterError::index)?;
         Ok(Reply::Send(ProtocolMessage::SubscribeAck {
             checkouts: acks,
             master_seq,
+            master_epoch,
         }))
     }
 

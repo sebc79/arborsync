@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use redb::{Database, ReadableTable, TableDefinition};
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 
 use crate::hash::{ContentHash, DirNode, FileNode};
@@ -16,7 +17,7 @@ use crate::protocol::{ChangeEntry, ChangeKind};
 
 /// Layout of stored index rows. Bumped when any row encoding or table invariant changes.
 /// On mismatch, `RedbStorage::open` drops and recreates all tables cleanly.
-pub const META_SCHEMA_VERSION: u16 = 7;
+pub const META_SCHEMA_VERSION: u16 = 8;
 
 /// Maximum time (7 days) a tombstone is retained for offline/lagging slaves before
 /// age-cap GC reclaims it and advances `oldest_retained_seq`.
@@ -113,6 +114,7 @@ const SAVED_PLAN: TableDefinition<&[u8], &[u8]> = TableDefinition::new("saved_pl
 const CONTENT_INDEX: TableDefinition<&[u8], &[u8]> = TableDefinition::new("content_index");
 
 const MASTER_SEQ_KEY: &[u8] = b"seq";
+const MASTER_EPOCH_KEY: &[u8] = b"master_epoch";
 const OLDEST_RETAINED_SEQ_KEY: &[u8] = b"oldest_retained_seq";
 
 /// Page of master change-log entries returned by [`RedbStorage::read_changes_since`].
@@ -133,6 +135,8 @@ pub enum RedbStoreError {
     Bincode(String),
     #[error("stored hash is not 32 bytes")]
     BadHash,
+    #[error("system CSPRNG failed")]
+    Csprng,
 }
 
 impl RedbStoreError {
@@ -215,15 +219,9 @@ impl RedbStorage {
             txn.open_table(table)?;
         }
         let needs_rebuild = {
-            let meta = txn.open_table(META)?;
             let expected = META_SCHEMA_VERSION.to_le_bytes();
-            let mut mismatch = false;
-            if let Some(first) = meta.first()? {
-                if first.1.value().get(..2) != Some(expected.as_slice()) {
-                    mismatch = true;
-                }
-            }
-            mismatch
+            txn.open_table(META)?.first()?.is_some_and(|(_, v)| v.value().get(..2) != Some(expected.as_slice()))
+                || txn.open_table(SYNCED_SEQ)?.first()?.is_some_and(|(_, v)| v.value().len() != 16)
         };
         if needs_rebuild {
             log::warn!(
@@ -233,6 +231,9 @@ impl RedbStorage {
                 let _ = txn.delete_table(table)?;
                 txn.open_table(table)?;
             }
+        }
+        if txn.open_table(MASTER_SEQ)?.get(MASTER_EPOCH_KEY)?.is_none() {
+            txn.open_table(MASTER_SEQ)?.insert(MASTER_EPOCH_KEY, random_nonzero_u64()?.to_le_bytes().as_slice())?;
         }
         txn.commit()?;
         Ok(())
@@ -400,6 +401,10 @@ impl RedbStorage {
 
     pub fn master_seq(&self) -> Result<u64, RedbStoreError> {
         Ok(self.read_opt_u64_table(MASTER_SEQ, MASTER_SEQ_KEY)?.unwrap_or(0))
+    }
+
+    pub fn master_epoch(&self) -> Result<u64, RedbStoreError> {
+        Ok(self.read_opt_u64_table(MASTER_SEQ, MASTER_EPOCH_KEY)?.unwrap_or(0))
     }
 
     pub fn entry_seq(&self, path: &CanonicalPath) -> Result<Option<u64>, RedbStoreError> {
@@ -622,14 +627,38 @@ impl RedbStorage {
         Ok(removed)
     }
 
-    pub fn synced_seq(&self, ck: &CheckoutId) -> Result<u64, RedbStoreError> {
-        Ok(self
-            .read_opt_u64_table(SYNCED_SEQ, ck.as_str().as_bytes())?
-            .unwrap_or(0))
+    pub fn synced_state(&self, ck: &CheckoutId) -> Result<(u64, u64), RedbStoreError> {
+        let txn = self.db.begin_read()?;
+        let Some(table) = open_opt_table(&txn, SYNCED_SEQ)? else { return Ok((0, 0)); };
+        let Some(guard) = table.get(ck.as_str().as_bytes())? else { return Ok((0, 0)); };
+        let arr: [u8; 16] = guard.value().try_into()
+            .map_err(|_| RedbStoreError::Bincode("synced_seq row is not 16 bytes".into()))?;
+        let v = u128::from_le_bytes(arr);
+        Ok((v as u64, (v >> 64) as u64))
     }
 
-    pub fn set_synced_seq(&self, ck: &CheckoutId, seq: u64) -> Result<(), RedbStoreError> {
-        self.write_raw(SYNCED_SEQ, ck.as_str().as_bytes(), Some(&seq.to_le_bytes()))
+    pub fn set_synced_state(&self, ck: &CheckoutId, epoch: u64, seq: u64) -> Result<(), RedbStoreError> {
+        let raw = ((epoch as u128) | ((seq as u128) << 64)).to_le_bytes();
+        self.write_raw(SYNCED_SEQ, ck.as_str().as_bytes(), Some(&raw))
+    }
+
+    pub fn reset_checkout_epoch(&self, ck: &CheckoutId, new_epoch: u64) -> Result<(), RedbStoreError> {
+        let txn = self.db.begin_write()?;
+        {
+            let ck_bytes = ck.as_str().as_bytes();
+            txn.open_table(SYNCED_SEQ)?.insert(ck_bytes, (new_epoch as u128).to_le_bytes().as_slice())?;
+            let mut ls = txn.open_table(LAST_SYNCED)?;
+            let mut updates = Vec::new();
+            for item in ls.range(checkout_bound(ck, 0).as_slice()..checkout_bound(ck, 1).as_slice())? {
+                let (k, v) = item?;
+                let mut row = LastSyncedRow::decode(v.value())?;
+                if row.base_seq.take().is_some() { updates.push((k.value().to_vec(), row.encode()?)); }
+            }
+            for (k, v) in updates { ls.insert(k.as_slice(), v.as_slice())?; }
+            txn.open_table(SAVED_PLAN)?.remove(ck_bytes)?;
+        }
+        txn.commit()?;
+        Ok(())
     }
 
     pub fn saved_plan(&self, ck: &CheckoutId) -> Result<Option<SavedSyncPlan>, RedbStoreError> {
@@ -1332,6 +1361,14 @@ fn decode_u64_le(bytes: &[u8]) -> Result<u64, RedbStoreError> {
     Ok(u64::from_le_bytes(arr))
 }
 
+fn random_nonzero_u64() -> Result<u64, RedbStoreError> {
+    let (rng, mut buf) = (SystemRandom::new(), [0u8; 8]);
+    loop {
+        rng.fill(&mut buf).map_err(|_| RedbStoreError::Csprng)?;
+        if let v @ 1.. = u64::from_le_bytes(buf) { return Ok(v); }
+    }
+}
+
 fn decode_u64_be(bytes: &[u8]) -> Result<u64, RedbStoreError> {
     let arr: [u8; 8] = bytes
         .try_into()
@@ -1929,8 +1966,10 @@ mod prefix_keys {
         let path = p("/src/a.txt");
 
         // Seed a database with an outdated v2 META row plus entries in all cache tables.
-        {
+        let epoch_before = {
             let store = RedbStorage::open(&db_path).unwrap();
+            let epoch = store.master_epoch().unwrap();
+            assert_ne!(epoch, 0);
             store
                 .write_batch(|batch| {
                     batch.put_meta(&ck, &path, &meta(1))?;
@@ -1939,7 +1978,7 @@ mod prefix_keys {
                     Ok(())
                 })
                 .unwrap();
-            store.set_synced_seq(&ck, 77).unwrap();
+            store.set_synced_state(&ck, epoch, 77).unwrap();
             store.set_fsevents_cursor(&ck, 999).unwrap();
 
             // Overwrite the META row with an outdated schema version prefix (v2).
@@ -1951,14 +1990,17 @@ mod prefix_keys {
                 put_row(&mut table, &ck, &path, &stale).unwrap();
             }
             txn.commit().unwrap();
-        }
+            epoch
+        };
 
         // Re-opening must NOT fail; it must clear all rebuildable cache tables cleanly.
         let reopened = RedbStorage::open(&db_path).unwrap();
         assert_eq!(reopened.get_meta(&ck, &path).unwrap(), None);
         assert_eq!(reopened.get_dir_node(&ck, &p("/src")).unwrap(), None);
         assert_eq!(reopened.get_last_synced(&ck, &path).unwrap(), None);
-        assert_eq!(reopened.synced_seq(&ck).unwrap(), 0);
+        assert_eq!(reopened.synced_state(&ck).unwrap(), (0, 0));
+        assert_ne!(reopened.master_epoch().unwrap(), 0);
+        assert_ne!(reopened.master_epoch().unwrap(), epoch_before);
         assert_eq!(reopened.get_fsevents_cursor(&ck).unwrap(), None);
         assert!(
             reopened
