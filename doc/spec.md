@@ -285,8 +285,8 @@ All live filesystem mutations go through the `apply` layer:
 - **Precondition verification**: Conditional create, replace, remove, and rename operations check expected on-disk metadata before committing and report `Diverged` on concurrent modification rather than clobbering.
 - **Single-pass hash verification**: Regular file content is verified once against `FileMetadata.content_hash()` before install.
 
-### 7.2 Symlink-Safe Root Confinement
-Every path operation traverses from the checkout root (or `central_root`) component-by-component without following symlinks (`O_NOFOLLOW` / `openat`). If any intermediate component is a symlink (or attempts to escape the root), the operation fails with `EscapesRoot` and refuses to touch anything outside the root.
+### 7.2 Symlink-Safe Root Confinement (`HostPath`)
+Every filesystem read, stat, hash, chunking, and mutation below a checkout root or `central_root` goes through a single resolver, `HostPath::resolve` (and `HostPath::resolve_in_checkout`, which delegates to it), walking component-by-component from the bound root without following symlinks while preserving on-disk NFC-equivalent spelling for non-ASCII components. Unchecked host-path joins are absent from production code. If any ancestor component is a symlink (or escapes the root), resolution returns `EscapesRoot`: reads, rescans, and local checks treat the path as absent (skipping it and never reading, statting, or hashing through the symlink), and mutations refuse to touch anything outside the root.
 
 ### 7.3 Batched Per-Checkout Slave Sync Cycles
 Each checkout runs an explicit state machine (`Observe -> Diff -> Transfer/Commit -> Apply`) with:

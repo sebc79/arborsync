@@ -24,10 +24,7 @@ use crate::hashing::HashKey;
 use crate::index;
 use crate::merkle::file_node;
 use crate::meta::{self, FileMetadata};
-use crate::path::{
-    CanonicalPath, PathError, canonical_to_host, confine_host, fold_case_nfc, join_central,
-    strip_central,
-};
+use crate::path::{CanonicalPath, HostPath, PathError, fold_case_nfc, join_central, strip_central};
 use crate::protocol::{CommitOp, ProtocolMessage, TransferFailure, TransferId};
 use crate::status::{MasterStatus, PeerLive, Queues, StatusLedger};
 use crate::storage::{
@@ -105,7 +102,8 @@ impl MasterError {
         Self::Index(err)
     }
 
-    fn io(path: &std::path::Path) -> impl Fn(io::Error) -> Self + '_ {
+    fn io<P: AsRef<Path> + ?Sized>(path: &P) -> impl Fn(io::Error) -> Self + '_ {
+        let path = path.as_ref();
         move |source| Self::Io {
             path: path.to_path_buf(),
             source,
@@ -889,9 +887,10 @@ impl Master {
         };
         let mut meta_only_update = false;
         if !needs_content && !target.is_dir() {
-            let host = canonical_to_host(&self.central_root, &path);
-            meta_only_update = apply::content_matches(&host, target.content_hash())
-                .map_err(MasterError::io(&host))?;
+            if let Some(host) = self.central_host(&path) {
+                meta_only_update = apply::content_matches(&host, target.content_hash())
+                    .map_err(MasterError::io(&host))?;
+            }
         }
         if meta_only_update || target.is_dir() {
             let mutation = if meta_only_update {
@@ -1404,7 +1403,7 @@ impl Master {
     ) -> Result<(), MasterError> {
         let root = self.central_root.clone();
         self.write_indexes_with_stats(changes, |path| {
-            let host = canonical_to_host(&root, path);
+            let host = HostPath::resolve(&root, path).ok()?;
             meta::StatFingerprint::from_path(&host).ok().flatten()
         })
     }
@@ -1481,6 +1480,17 @@ impl Master {
         }
     }
 
+    pub(super) fn central_host(&self, path: &CanonicalPath) -> Option<HostPath> {
+        HostPath::resolve(&self.central_root, path).ok()
+    }
+
+    pub(super) fn still_present_central(&self, path: &CanonicalPath) -> Result<bool, MasterError> {
+        match self.central_host(path) {
+            Some(host) => meta::still_present(&host).map_err(MasterError::io(&host)),
+            None => Ok(false),
+        }
+    }
+
     pub(super) fn collect_missing_ancestors(
         &self,
         path: &CanonicalPath,
@@ -1492,7 +1502,7 @@ impl Master {
             if self.meta(&dir)?.is_some() {
                 continue;
             }
-            let host = confine_host(&self.central_root, &dir)?;
+            let host = HostPath::resolve(&self.central_root, &dir).map_err(PathError::from)?;
             let Some(found) = meta::collect_from_path(&host).map_err(MasterError::io(&host))?
             else {
                 continue;
@@ -1510,7 +1520,7 @@ impl Master {
             if self.meta(&dir)?.is_some() {
                 continue;
             }
-            let host = confine_host(&self.central_root, &dir)?;
+            let host = HostPath::resolve(&self.central_root, &dir).map_err(PathError::from)?;
             fs::create_dir_all(&host).map_err(MasterError::io(&host))?;
             let Some(found) = meta::collect_from_path(&host).map_err(MasterError::io(&host))?
             else {

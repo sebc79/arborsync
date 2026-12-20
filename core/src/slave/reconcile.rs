@@ -6,7 +6,7 @@ use crate::hashing::{HashKey, HashPlan};
 use crate::index;
 use crate::merkle::file_node;
 use crate::meta::{self, FileMetadata, Inspected, Observation};
-use crate::path::{CanonicalPath, canonical_to_host, strip_central};
+use crate::path::{CanonicalPath, HostPath};
 use crate::protocol::{CHANGES_PAGE_MAX_BYTES, ChangeEntry, ChangeKind, ProtocolMessage};
 use crate::storage::{CheckoutId, LastSyncedRow};
 
@@ -534,7 +534,9 @@ impl Slave {
         if self.detect_on_disk_case_collision(checkout_id, path)?.is_some() {
             return Ok(None);
         }
-        let host = self.host_for(checkout_id, path)?;
+        let Some(host) = self.resolve_present_host(checkout_id, path)? else {
+            return Ok(None);
+        };
         let prev = self.meta_row(checkout_id, path)?;
         match meta::inspect_for_hash_with_stat(
             &host,
@@ -731,8 +733,9 @@ impl Slave {
             .store
             .get_meta(&ck, &central)
             .map_err(SlaveError::index)?;
-        let root =
-            meta::collect_for_rescan(&local, previous.as_ref()).map_err(SlaveError::io(&local))?;
+        let root_host = HostPath::resolve(&local, &CanonicalPath::root()).expect("root resolves");
+        let root = meta::collect_for_rescan(&root_host, previous.as_ref())
+            .map_err(SlaveError::io(&local))?;
         self.crawl.push_rescan(RescanWalk::begin(
             checkout_id.into(),
             ck,
@@ -855,10 +858,10 @@ impl Slave {
             {
                 continue;
             }
-            let relative = strip_central(&walk.central, path)?;
-            let host = canonical_to_host(&walk.local, &relative);
-            if meta::still_present(&host).map_err(SlaveError::io(&host))? {
-                continue;
+            if let Ok(host) = HostPath::resolve_in_checkout(&walk.local, &walk.central, path) {
+                if meta::still_present(&host).map_err(SlaveError::io(&host))? {
+                    continue;
+                }
             }
             changes.push(index::LeafChange {
                 path,

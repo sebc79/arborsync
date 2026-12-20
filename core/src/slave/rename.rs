@@ -1,8 +1,6 @@
-use std::path::Path;
-
 use crate::index;
 use crate::meta;
-use crate::path::{CanonicalPath, canonical_to_host, strip_central};
+use crate::path::{CanonicalPath, join_central, strip_central};
 use crate::protocol::ProtocolMessage;
 
 use super::cycle::DirtyMode;
@@ -25,10 +23,8 @@ impl Slave {
             }
             return Ok(Vec::new());
         }
-        let from_host = self.host_for(checkout_id, &from)?;
-        let from_present = meta::still_present(&from_host).map_err(SlaveError::io(&from_host))?;
-
-        let host = self.host_for(checkout_id, &to)?;
+        let from_present = self.still_present(checkout_id, &from)?;
+        let to_host = self.resolve_present_host(checkout_id, &to)?;
         let from_prev = self.meta(checkout_id, &from)?;
         let from_row = self.last_synced_row(checkout_id, &from)?;
         let from_seq = from_row.as_ref().and_then(|r| r.base_seq);
@@ -42,18 +38,23 @@ impl Slave {
                 }
                 self.clear_dirty_for_path(checkout_id, &from, false);
             }
-            if meta::still_present(&host).map_err(SlaveError::io(&host))?
-                || self.meta(checkout_id, &to)?.is_some()
-            {
+            let to_present = match &to_host {
+                Some(host) => meta::still_present(host).map_err(SlaveError::io(host))?,
+                None => false,
+            };
+            if to_present || self.meta(checkout_id, &to)?.is_some() {
                 self.mark_dirty(checkout_id, to, DirtyMode::CHANGED);
             }
             return Ok(Vec::new());
         };
         let to_row = self.last_synced_row(checkout_id, &to)?;
 
-        let found = match meta::collect_for_rescan_status(&host, Some(&from_prev))
-            .map_err(SlaveError::io(&host))?
-        {
+        let collected = match &to_host {
+            Some(host) => meta::collect_for_rescan_status(host, Some(&from_prev))
+                .map_err(SlaveError::io(host))?,
+            None => meta::Collected::Absent,
+        };
+        let found = match collected {
             meta::Collected::Present(found) => found,
             meta::Collected::Absent => {
                 self.fallback_rename_dirty(checkout_id, from, to);
@@ -68,7 +69,7 @@ impl Slave {
         };
         let dir_matches = !from_present
             || !found.is_dir()
-            || (found == from_prev && self.dir_index_matches_disk(checkout_id, &from, &host)?);
+            || (found == from_prev && self.dir_index_matches_disk(checkout_id, &from, &to)?);
         let to_compatible = to_row
             .as_ref()
             .and_then(|r| r.meta.as_ref())
@@ -119,7 +120,7 @@ impl Slave {
         &self,
         checkout_id: &str,
         from: &CanonicalPath,
-        to_host: &Path,
+        to: &CanonicalPath,
     ) -> Result<bool, SlaveError> {
         let ck = self.checkout(checkout_id)?.id.clone();
         for (entry_path, indexed_meta) in self
@@ -131,7 +132,10 @@ impl Slave {
                 continue;
             }
             let rel = strip_central(from, &entry_path)?;
-            let child_host = canonical_to_host(to_host, &rel);
+            let target = join_central(to, rel.as_str().trim_start_matches('/'))?;
+            let Some(child_host) = self.resolve_present_host(checkout_id, &target)? else {
+                return Ok(false);
+            };
             match meta::inspect_for_hash(&child_host, Some(&indexed_meta))
                 .map_err(SlaveError::io(&child_host))?
             {

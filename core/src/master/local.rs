@@ -1,10 +1,10 @@
 use std::collections::{BTreeMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::hashing::{HashDone, HashKey, HashNeed, HashOutcome, HashPlan};
 use crate::index;
 use crate::meta::{self, FileMetadata, Inspected, PathPresence, StatFingerprint};
-use crate::path::{CanonicalPath, canonical_to_host};
+use crate::path::{CanonicalPath, HostPath};
 use crate::storage::{CheckoutId, MetaRow, RedbStorage, RedbStoreError};
 use crate::watch::LocalEvent;
 
@@ -29,8 +29,7 @@ impl Master {
             LocalEvent::Changed(path) => self.note_changed(path)?,
             LocalEvent::Metadata(path) => self.note_changed_inner(path, false)?,
             LocalEvent::Removed(path) => {
-                let host = canonical_to_host(&self.central_root, &path);
-                if meta::still_present(&host).map_err(MasterError::io(&host))? {
+                if self.still_present_central(&path)? {
                     self.note_changed(path)?
                 } else {
                     self.note_removed(&path)?;
@@ -104,8 +103,7 @@ impl Master {
                         continue;
                     }
                     let current = self.meta(&path)?;
-                    let host = canonical_to_host(&self.central_root, &path);
-                    let present = meta::still_present(&host).map_err(MasterError::io(&host))?;
+                    let present = self.still_present_central(&path)?;
                     if present || current.as_ref() != done.previous.as_ref() {
                         if recheck_seen.insert(path.clone()) {
                             recheck.push(path);
@@ -202,7 +200,7 @@ impl Master {
         let root = self.central_root.clone();
         self.write_indexes_with_stats(changes, |path| {
             stats.get(path).copied().or_else(|| {
-                let host = canonical_to_host(&root, path);
+                let host = HostPath::resolve(&root, path).ok()?;
                 StatFingerprint::from_path(&host).ok().flatten()
             })
         })?;
@@ -258,7 +256,9 @@ impl Master {
                 let current_row = self.meta_row(path)?;
                 let current_meta = current_row.as_ref().map(|r| &r.meta);
                 let current_stat = current_row.as_ref().and_then(MetaRow::stat_pair);
-                let host = canonical_to_host(&self.central_root, path);
+                let Some(host) = self.central_host(path) else {
+                    continue;
+                };
                 match meta::inspect_for_hash_with_stat(&host, current_meta, current_stat)
                     .map_err(MasterError::io(&host))?
                 {
@@ -309,9 +309,10 @@ impl Master {
             {
                 continue;
             }
-            let host = canonical_to_host(&self.central_root, path);
-            if meta::probe_presence(&host).map_err(MasterError::io(&host))? != PathPresence::Gone {
-                continue;
+            if let Some(host) = self.central_host(path) {
+                if meta::probe_presence(&host).map_err(MasterError::io(&host))? != PathPresence::Gone {
+                    continue;
+                }
             }
             if previous.is_dir() {
                 removed_dirs.insert(path.clone());
@@ -329,9 +330,15 @@ impl Master {
             if current == Some(found) {
                 continue;
             }
-            let host = canonical_to_host(&self.central_root, path);
-            match meta::inspect_for_hash(&host, Some(found)).map_err(MasterError::io(&host))? {
-                Inspected::Absent => {
+            let (inspected, host) = match self.central_host(path) {
+                Some(host) => (
+                    meta::inspect_for_hash(&host, Some(found)).map_err(MasterError::io(&host))?,
+                    Some(host),
+                ),
+                None => (Inspected::Absent, None),
+            };
+            match (inspected, host) {
+                (Inspected::Absent, _) => {
                     if let Some(previous) = current {
                         if !ancestor_removed(path, &removed_dirs) {
                             if previous.is_dir() {
@@ -346,7 +353,7 @@ impl Master {
                         }
                     }
                 }
-                Inspected::Ready(live) if &live == found => {
+                (Inspected::Ready(live), Some(host)) if &live == found => {
                     staged.push(StagedLocal {
                         path: path.clone(),
                         new: Some(live),
@@ -354,7 +361,7 @@ impl Master {
                         stat: StatFingerprint::from_path(&host).ok().flatten(),
                     });
                 }
-                Inspected::Ready(_) | Inspected::NeedHash(_) | Inspected::Skipped => {}
+                _ => {}
             }
         }
 
@@ -364,7 +371,7 @@ impl Master {
     fn enqueue_hash(
         &mut self,
         path: CanonicalPath,
-        host: PathBuf,
+        host: HostPath,
         previous: Option<FileMetadata>,
     ) -> HashNeed {
         let key = HashKey::Central(path);
@@ -391,7 +398,10 @@ impl Master {
         if path.has_reserved_root_name() {
             return Ok(HashPlan::default());
         }
-        let host = canonical_to_host(&self.central_root, &path);
+        let Some(host) = self.central_host(&path) else {
+            self.note_removed(&path)?;
+            return Ok(HashPlan::default());
+        };
         let prev_row = self.meta_row(&path)?;
         let prev_meta = prev_row.as_ref().map(|r| &r.meta);
         let prev_stat = prev_row.as_ref().and_then(MetaRow::stat_pair);
@@ -512,8 +522,9 @@ pub fn survey_central(root: &Path, store: &RedbStorage) -> Result<CentralWalk, M
     let root_prev = read_txn
         .get_meta_row(&ck, &root_path)
         .map_err(MasterError::index)?;
+    let root_host = HostPath::resolve(root, &root_path).expect("root resolves");
     match meta::inspect_for_hash_with_stat(
-        root,
+        &root_host,
         root_prev.as_ref().map(|r| &r.meta),
         root_prev.as_ref().and_then(MetaRow::stat_pair),
     )

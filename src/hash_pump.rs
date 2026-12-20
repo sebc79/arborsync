@@ -145,21 +145,22 @@ impl HashPump {
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
-    use std::path::PathBuf;
+    use std::path::Path;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
-    use arborsync_core::CanonicalPath;
+    use arborsync_core::{CanonicalPath, HostPath};
     use arborsync_core::hash::ContentHash;
     use arborsync_core::meta::FileMetadata;
 
     use super::*;
 
     fn need(name: &str) -> HashNeed {
+        let rel = CanonicalPath::parse(&format!("/{name}")).unwrap();
         HashNeed {
             key: HashKey::Central(CanonicalPath::parse(&format!("/src/{name}")).unwrap()),
-            host: PathBuf::from(name),
+            host: HostPath::resolve(Path::new("/"), &rel).unwrap(),
             previous: None,
             generation: 0,
         }
@@ -254,7 +255,7 @@ mod tests {
     #[tokio::test]
     async fn worker_panic_recovers_without_leaking_inflight_slots() {
         let mut pump = HashPump::with_runner(4, |need| {
-            if need.host.to_string_lossy().starts_with("boom") {
+            if need.host.as_path().to_string_lossy().contains("boom") {
                 panic!("simulated blocking hash panic");
             }
             ok_done(need, 7)

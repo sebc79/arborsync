@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 
 use crate::hash::ContentHash;
-use crate::path::RESERVED_TMP;
+use crate::path::{HostPath, RESERVED_TMP};
 
 /// Default minimum chunk size (16 KiB).
 pub const MIN_CHUNK: usize = 16 * 1024;
@@ -222,11 +222,11 @@ impl FastCdc {
     /// file's whole-file BLAKE3 matches `want_content_hash`.
     pub fn locate_chunks_in_file(
         &self,
-        source_path: &Path,
+        source_path: &HostPath,
         want_content_hash: ContentHash,
         missing: &[ChunkHash],
     ) -> io::Result<Option<LocatedFileChunks>> {
-        let mut file = match crate::apply::open_nofollow_nonblock(source_path) {
+        let mut file = match crate::apply::open_nofollow_nonblock(source_path.as_path()) {
             Ok(f) => f,
             Err(err) if crate::meta::is_missing_or_non_regular(&err) => return Ok(None),
             Err(err) => return Err(err),
@@ -261,7 +261,7 @@ impl FastCdc {
 /// Build a [`BlobManifest`] for a symlink target or regular file on disk.
 /// Returns `Ok(None)` if the entry is absent or its content hash no longer matches `want_hash`.
 pub fn manifest_for_host(
-    host: &Path,
+    host: &HostPath,
     want_hash: ContentHash,
     cdc: FastCdc,
 ) -> io::Result<Option<BlobManifest>> {
@@ -287,7 +287,7 @@ pub fn manifest_for_host(
     if !md.file_type().is_file() {
         return Ok(None);
     }
-    let file = match crate::apply::open_nofollow_nonblock(host) {
+    let file = match crate::apply::open_nofollow_nonblock(host.as_path()) {
         Ok(f) => f,
         Err(err) if crate::meta::is_missing_or_non_regular(&err) => return Ok(None),
         Err(err) => return Err(err),
@@ -443,13 +443,13 @@ impl PartBuilder {
 
     /// Stream-scan `basis_paths` and `pwrite` any chunks matching the manifest directly
     /// at their target offset(s) in this `.part` file (zero fsyncs, bounded RAM).
-    pub fn fill_from_basis(&mut self, basis_paths: &[PathBuf]) -> io::Result<()> {
+    pub fn fill_from_basis(&mut self, basis_paths: &[HostPath]) -> io::Result<()> {
         let cdc = FastCdc::default();
         for basis_path in basis_paths {
             if self.pending.is_empty() {
                 break;
             }
-            let basis_file = match crate::apply::open_nofollow_nonblock(basis_path) {
+            let basis_file = match crate::apply::open_nofollow_nonblock(basis_path.as_path()) {
                 Ok(f) => f,
                 Err(err)
                     if crate::meta::is_missing_or_non_regular(&err)
@@ -631,7 +631,11 @@ mod tests {
         assert!(manifest.chunks.len() >= 4);
 
         // Seed a basis file containing only the first block.
-        let basis_path = dir.path().join("basis.bin");
+        let basis_path = HostPath::resolve(
+            dir.path(),
+            &crate::path::CanonicalPath::parse("/basis.bin").unwrap(),
+        )
+        .unwrap();
         fs::write(&basis_path, &block).unwrap();
 
         let mut part = PartBuilder::create(dir.path(), &manifest).unwrap().unwrap();

@@ -13,12 +13,10 @@ use filetime::FileTime;
 use crate::cdc::{StagedPart, unique_part_path, wipe_tmp_dir};
 use crate::hash::ContentHash;
 use crate::meta::{
-    self, DirMetadata, EntryKind, FileMetadata, Observation, RegularFileMetadata, StatFingerprint,
-    SymlinkMetadata, VerifiedMetadata, hash_bytes, hash_file,
+    self, DirMetadata, EntryKind, FileMetadata, Observation, RegularFileMetadata, SymlinkMetadata,
+    VerifiedMetadata, hash_bytes, hash_file,
 };
-use crate::path::{
-    CanonicalPath, RESERVED_TMP, is_reserved_root_entry, resolve_disk_spelling,
-};
+use crate::path::{CanonicalPath, EscapesRoot, HostPath, RESERVED_TMP, is_reserved_root_entry};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ApplyError {
@@ -36,11 +34,14 @@ pub enum ApplyError {
     EscapesRoot,
 }
 
-fn host_in_root(root: &Path, path: &CanonicalPath) -> Result<PathBuf, ApplyError> {
-    resolve_disk_spelling(root, path).map_err(|_| ApplyError::EscapesRoot)
+impl From<EscapesRoot> for ApplyError {
+    fn from(_: EscapesRoot) -> Self {
+        Self::EscapesRoot
+    }
 }
 
-fn at(path: &Path) -> impl Fn(io::Error) -> ApplyError + '_ {
+fn at<P: AsRef<Path> + ?Sized>(path: &P) -> impl Fn(io::Error) -> ApplyError + '_ {
+    let path = path.as_ref();
     move |source| ApplyError::Io {
         path: path.to_path_buf(),
         source,
@@ -175,10 +176,11 @@ fn stage_bytes_to_part(
 /// `.part` file) and verify its BLAKE3 hash against `want`.
 pub(crate) fn stage_verified_from_path(
     stage_root: &Path,
-    src_path: &Path,
+    src_path: impl AsRef<Path>,
     target_kind: EntryKind,
     want: ContentHash,
 ) -> Result<Option<LiveSource<'static>>, ApplyError> {
+    let src_path = src_path.as_ref();
     let md = match fs::symlink_metadata(src_path) {
         Ok(md) => md,
         Err(err) if meta::is_absent_err(&err) => return Ok(None),
@@ -267,37 +269,19 @@ pub(crate) fn stage_verified_from_path(
 
 /// Expected on-disk state for a conditional filesystem mutation.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ExpectedEntry {
-    /// Entry must match `FileMetadata` (for directories, `DirMetadata::eq`
-    /// compares only normalized mode bits, ignoring POSIX directory mtime).
-    Exact(FileMetadata),
-    /// Entry must match a POSIX [`StatFingerprint`] exactly.
-    #[allow(dead_code)]
-    Fingerprint(StatFingerprint),
-}
+pub struct ExpectedEntry(FileMetadata);
 
 impl ExpectedEntry {
     pub fn from_meta(meta: &FileMetadata) -> Self {
-        Self::Exact(meta.clone())
-    }
-
-    #[allow(dead_code)]
-    pub fn from_stat(fp: StatFingerprint) -> Self {
-        Self::Fingerprint(fp)
+        Self(meta.clone())
     }
 
     pub fn expects_dir(&self) -> bool {
-        matches!(self, Self::Exact(meta) if meta.is_dir())
+        self.0.is_dir()
     }
 
-    pub fn matches(&self, target: &Path, observed: &VerifiedMetadata) -> bool {
-        match self {
-            Self::Exact(want) => want == observed.as_meta(),
-            Self::Fingerprint(want) => StatFingerprint::from_path(target)
-                .ok()
-                .flatten()
-                .is_some_and(|cur| cur == *want),
-        }
+    pub fn matches(&self, observed: &VerifiedMetadata) -> bool {
+        self.0 == *observed.as_meta()
     }
 }
 
@@ -412,7 +396,7 @@ impl SwappedOut {
 
     /// Fully observe the swapped-out entry on disk without reusing cached hashes.
     pub fn observe(&self) -> io::Result<Observation> {
-        let obs = meta::observe_path(&self.tmp_path)?;
+        let obs = meta::observe_isolated_path(&self.tmp_path)?;
         match (obs, self.orig_dir_mode) {
             (Observation::Present(meta), Some(orig_mode)) if meta.is_dir() => {
                 let restored_mode = (meta.mode() & !0o7777) | (orig_mode & 0o7777);
@@ -737,28 +721,9 @@ fn rename_entry_with_dir_widen(
 fn move_to_tmp(target: &Path, root: &Path, prefix: &str) -> Result<Option<SwappedOut>, ApplyError> {
     let dst = tmp_path(root, prefix)?;
     let _widen_parent = widen_parent(target)?;
-    let orig_dir_mode = match fs::rename(target, &dst) {
-        Ok(()) => None,
+    let orig_dir_mode = match rename_entry_with_dir_widen(target, &dst, None, true) {
+        Ok(orig) => orig,
         Err(err) if meta::is_absent_err(&err) => return Ok(None),
-        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-            let md = match fs::symlink_metadata(target) {
-                Ok(md) => md,
-                Err(meta_err) if meta::is_absent_err(&meta_err) => return Ok(None),
-                Err(meta_err) => return Err(at(target)(meta_err)),
-            };
-            if !md.file_type().is_dir() {
-                return Err(at(target)(err));
-            }
-            let orig = make_dir_owner_rwx(target)?;
-            match fs::rename(target, &dst) {
-                Ok(()) => Some(orig),
-                Err(retry_err) if meta::is_absent_err(&retry_err) => return Ok(None),
-                Err(retry_err) => {
-                    let _ = fs::set_permissions(target, Permissions::from_mode(orig & 0o7777));
-                    return Err(at(target)(retry_err));
-                }
-            }
-        }
         Err(err) => return Err(at(target)(err)),
     };
     Ok(Some(SwappedOut {
@@ -999,13 +964,13 @@ fn stage_prepared(root: &Path, entry: PreparedEntry<'_>) -> Result<StagedEntry, 
     }
 }
 
-fn observe_for_divergence(target: &Path) -> Result<ObservedEntry, ApplyError> {
+fn observe_for_divergence(target: &HostPath) -> Result<ObservedEntry, ApplyError> {
     let obs = meta::observe_path(target).map_err(at(target))?;
     Ok(ObservedEntry::from_observation(obs))
 }
 
 fn verify_expected(
-    target: &Path,
+    target: &HostPath,
     expected: &ExpectedEntry,
     require_empty_dir: bool,
 ) -> Result<Result<VerifiedMetadata, ObservedEntry>, ApplyError> {
@@ -1013,17 +978,17 @@ fn verify_expected(
     let Observation::Present(verified) = obs else {
         return Ok(Err(ObservedEntry::from_observation(obs)));
     };
-    if !expected.matches(target, &verified) {
+    if !expected.matches(&verified) {
         return Ok(Err(ObservedEntry::Present(verified)));
     }
-    if require_empty_dir && expected.expects_dir() && !dir_is_empty(target)? {
+    if require_empty_dir && expected.expects_dir() && !dir_is_empty(target.as_path())? {
         return Ok(Err(ObservedEntry::NonEmptyDir(verified)));
     }
     Ok(Ok(verified))
 }
 
 fn apply_meta_verified(
-    target: &Path,
+    target: &HostPath,
     new: &FileMetadata,
     expected: Option<&ExpectedEntry>,
 ) -> Result<MutationResult, ApplyError> {
@@ -1033,14 +998,14 @@ fn apply_meta_verified(
             let Observation::Present(verified) = obs else {
                 return Ok(MutationResult::Diverged(ObservedEntry::from_observation(obs)));
             };
-            if !verified.is_dir() || expected.is_some_and(|e| !e.matches(target, &verified)) {
+            if !verified.is_dir() || expected.is_some_and(|e| !e.matches(&verified)) {
                 return Ok(MutationResult::Diverged(ObservedEntry::Present(verified)));
             }
-            apply_mode_and_mtime(target, new)?;
+            apply_mode_and_mtime(target.as_path(), new)?;
             Ok(MutationResult::Applied(Applied::none()))
         }
         FileMetadata::File(file_meta) => {
-            let (mut file, fmd) = match meta::open_regular_nofollow(target) {
+            let (mut file, fmd) = match meta::open_regular_nofollow(target.as_path()) {
                 Ok(pair) => pair,
                 Err(err) if meta::is_missing_or_non_regular(&err) => {
                     return Ok(MutationResult::Diverged(observe_for_divergence(target)?));
@@ -1057,7 +1022,7 @@ fn apply_meta_verified(
                 fmd.mode(),
                 actual_hash,
             ));
-            if expected.is_some_and(|e| !e.matches(target, &observed))
+            if expected.is_some_and(|e| !e.matches(&observed))
                 || fmd.len() != file_meta.size()
                 || actual_hash != file_meta.content_hash()
             {
@@ -1074,13 +1039,13 @@ fn apply_meta_verified(
             let Observation::Present(verified) = obs else {
                 return Ok(MutationResult::Diverged(ObservedEntry::from_observation(obs)));
             };
-            if expected.is_some_and(|e| !e.matches(target, &verified))
+            if expected.is_some_and(|e| !e.matches(&verified))
                 || !verified.as_meta().is_symlink()
                 || verified.content() != Some((sym_meta.size(), sym_meta.content_hash()))
             {
                 return Ok(MutationResult::Diverged(ObservedEntry::Present(verified)));
             }
-            set_symlink_mtime(target, sym_meta.mtime_ns())?;
+            set_symlink_mtime(target.as_path(), sym_meta.mtime_ns())?;
             Ok(MutationResult::Applied(Applied::none()))
         }
     }
@@ -1122,11 +1087,12 @@ pub(crate) fn mutate(
     path: &CanonicalPath,
     mutation: Mutation<'_>,
 ) -> Result<MutationResult, ApplyError> {
-    let target = host_in_root(root, path)?;
+    let target = HostPath::resolve(root, path)?;
+    let target_path = target.as_path();
     match mutation {
         Mutation::Create(entry) => {
             if matches!(entry, PreparedEntry::MetaOnly(_)) {
-                return Err(at(&target)(io::Error::new(
+                return Err(at(target_path)(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "cannot Create with MetaOnly",
                 )));
@@ -1134,7 +1100,7 @@ pub(crate) fn mutate(
             if path.as_str() == "/" {
                 return Ok(MutationResult::Diverged(observe_for_divergence(&target)?));
             }
-            if let Some(parent) = target.parent() {
+            if let Some(parent) = target_path.parent() {
                 if !ensure_parents(parent)? {
                     return Ok(MutationResult::Diverged(ObservedEntry::NonDirAncestor));
                 }
@@ -1142,11 +1108,11 @@ pub(crate) fn mutate(
             match entry {
                 PreparedEntry::Dir(meta) => {
                     let meta = FileMetadata::from(meta);
-                    let _widen = widen_parent(&target)?;
-                    match fs::create_dir(&target) {
+                    let _widen = widen_parent(target_path)?;
+                    match fs::create_dir(target_path) {
                         Ok(()) => {
-                            apply_mode_and_mtime(&target, &meta)?;
-                            sync_parent(&target)?;
+                            apply_mode_and_mtime(target_path, &meta)?;
+                            sync_parent(target_path)?;
                             Ok(MutationResult::Applied(Applied::none()))
                         }
                         Err(err) if is_exists_err(&err) => {
@@ -1155,16 +1121,16 @@ pub(crate) fn mutate(
                         Err(err) if is_not_dir_err(&err) => {
                             Ok(MutationResult::Diverged(ObservedEntry::NonDirAncestor))
                         }
-                        Err(err) => Err(at(&target)(err)),
+                        Err(err) => Err(at(target_path)(err)),
                     }
                 }
                 PreparedEntry::File(..) | PreparedEntry::Symlink(..) => {
                     let mut staged = stage_prepared(root, entry)?;
-                    let _widen = widen_parent(&target)?;
-                    match rename_noreplace(staged.path(), &target, false) {
+                    let _widen = widen_parent(target_path)?;
+                    match rename_noreplace(staged.path(), target_path, false) {
                         Ok(()) => {
                             staged.disarm();
-                            sync_parent(&target)?;
+                            sync_parent(target_path)?;
                             Ok(MutationResult::Applied(Applied::none()))
                         }
                         Err(err) if is_exists_err(&err) => {
@@ -1173,7 +1139,7 @@ pub(crate) fn mutate(
                         Err(err) if is_not_dir_err(&err) => {
                             Ok(MutationResult::Diverged(ObservedEntry::NonDirAncestor))
                         }
-                        Err(err) => Err(at(&target)(err)),
+                        Err(err) => Err(at(target_path)(err)),
                     }
                 }
                 PreparedEntry::MetaOnly(_) => unreachable!(),
@@ -1206,9 +1172,9 @@ pub(crate) fn mutate(
             let new_meta = new.meta();
             let new_is_dir = new_meta.is_dir();
             let mut staged = stage_prepared(root, new)?;
-            let _widen = widen_parent(&target)?;
+            let _widen = widen_parent(target_path)?;
 
-            let old = match swap_staged_into(root, &mut staged, &target) {
+            let old = match swap_staged_into(root, &mut staged, target_path) {
                 Ok(old) => old,
                 Err(ApplyError::Io { source, .. }) if meta::is_absent_err(&source) => {
                     return Ok(MutationResult::Diverged(ObservedEntry::Absent));
@@ -1218,14 +1184,14 @@ pub(crate) fn mutate(
             if let Some(old_entry) = &old {
                 let old_obs = old_entry.observe().map_err(at(old_entry.tmp_path()))?;
                 let still_matches = match &old_obs {
-                    Observation::Present(v) if expected.matches(old_entry.tmp_path(), v) => {
+                    Observation::Present(v) if expected.matches(v) => {
                         !expected.expects_dir() || dir_is_empty(old_entry.tmp_path())?
                     }
                     _ => false,
                 };
                 if !still_matches {
                     // Concurrent modification raced between pre-check and swap: restore once.
-                    let _ = exchange_with_dir_widen(old_entry.tmp_path(), &target);
+                    let _ = exchange_with_dir_widen(old_entry.tmp_path(), target_path);
                     return Ok(MutationResult::Diverged(match old_obs {
                         Observation::Present(v) if expected.expects_dir() && v.is_dir() => {
                             ObservedEntry::NonEmptyDir(v)
@@ -1235,9 +1201,9 @@ pub(crate) fn mutate(
                 }
             }
             if new_is_dir {
-                apply_mode_and_mtime(&target, &new_meta)?;
+                apply_mode_and_mtime(target_path, &new_meta)?;
             }
-            sync_parent(&target)?;
+            sync_parent(target_path)?;
             Ok(MutationResult::Applied(Applied::with_old(old)))
         }
 
@@ -1250,10 +1216,10 @@ pub(crate) fn mutate(
                 Err(obs) => return Ok(MutationResult::Diverged(obs)),
             };
             if expected.expects_dir() {
-                let _widen = widen_parent(&target)?;
-                return match fs::remove_dir(&target) {
+                let _widen = widen_parent(target_path)?;
+                return match fs::remove_dir(target_path) {
                     Ok(()) => {
-                        sync_parent(&target)?;
+                        sync_parent(target_path)?;
                         Ok(MutationResult::Applied(Applied::none()))
                     }
                     Err(err) if is_not_empty_err(&err) => Ok(MutationResult::Diverged(
@@ -1265,24 +1231,26 @@ pub(crate) fn mutate(
                     Err(err) if is_not_dir_err(&err) => {
                         Ok(MutationResult::Diverged(observe_for_divergence(&target)?))
                     }
-                    Err(err) => Err(at(&target)(err)),
+                    Err(err) => Err(at(target_path)(err)),
                 };
             }
-            let Some(mut old) = move_to_tmp(&target, root, "trash-")? else {
+            let Some(mut old) = move_to_tmp(target_path, root, "trash-")? else {
                 return Ok(MutationResult::Diverged(ObservedEntry::Absent));
             };
             let old_obs = old.observe().map_err(at(old.tmp_path()))?;
             let valid = matches!(
                 &old_obs,
-                Observation::Present(v) if expected.matches(old.tmp_path(), v)
+                Observation::Present(v) if expected.matches(v)
             );
             if !valid {
-                let _widen = widen_parent(&target).ok().flatten();
+                let _widen = widen_parent(target_path).ok().flatten();
                 let is_dir = matches!(&old_obs, Observation::Present(v) if v.is_dir());
-                if rename_noreplace(old.tmp_path(), &target, is_dir).is_ok() {
+                if rename_noreplace(old.tmp_path(), target_path, is_dir).is_ok() {
                     if let Some(orig_mode) = old.orig_dir_mode {
-                        let _ =
-                            fs::set_permissions(&target, Permissions::from_mode(orig_mode & 0o7777));
+                        let _ = fs::set_permissions(
+                            target_path,
+                            Permissions::from_mode(orig_mode & 0o7777),
+                        );
                     }
                     old.armed = false;
                 }
@@ -1290,7 +1258,7 @@ pub(crate) fn mutate(
                     old_obs,
                 )));
             }
-            sync_parent(&target)?;
+            sync_parent(target_path)?;
             Ok(MutationResult::Applied(Applied::with_old(Some(old))))
         }
 
@@ -1302,14 +1270,14 @@ pub(crate) fn mutate(
                 return match entry {
                     PreparedEntry::Dir(meta) => {
                         let meta = FileMetadata::from(meta);
-                        create_dir_all_with_mode(&target, meta.mode() & 0o7777)?;
-                        apply_mode_and_mtime(&target, &meta)?;
+                        create_dir_all_with_mode(target_path, meta.mode() & 0o7777)?;
+                        apply_mode_and_mtime(target_path, &meta)?;
                         Ok(MutationResult::Applied(Applied::none()))
                     }
                     _ => Err(ApplyError::EscapesRoot),
                 };
             }
-            if let Some(parent) = target.parent() {
+            if let Some(parent) = target_path.parent() {
                 if !ensure_parents(parent)? {
                     return Err(at(parent)(io::Error::new(
                         io::ErrorKind::AlreadyExists,
@@ -1319,44 +1287,44 @@ pub(crate) fn mutate(
             }
             if let PreparedEntry::Dir(dir_meta) = entry {
                 let meta = FileMetadata::from(dir_meta);
-                return match fs::symlink_metadata(&target) {
+                return match fs::symlink_metadata(target_path) {
                     Ok(md) if md.file_type().is_dir() => {
-                        apply_mode_and_mtime(&target, &meta)?;
+                        apply_mode_and_mtime(target_path, &meta)?;
                         Ok(MutationResult::Applied(Applied::none()))
                     }
                     Ok(_) => {
                         let mut staged = stage_prepared(root, PreparedEntry::Dir(dir_meta))?;
-                        let _widen = widen_parent(&target)?;
-                        let old = swap_staged_into(root, &mut staged, &target)?;
-                        apply_mode_and_mtime(&target, &meta)?;
-                        sync_parent(&target)?;
+                        let _widen = widen_parent(target_path)?;
+                        let old = swap_staged_into(root, &mut staged, target_path)?;
+                        apply_mode_and_mtime(target_path, &meta)?;
+                        sync_parent(target_path)?;
                         Ok(MutationResult::Applied(Applied::with_old(old)))
                     }
                     Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                        let _widen = widen_parent(&target)?;
-                        fs::create_dir(&target).map_err(at(&target))?;
-                        apply_mode_and_mtime(&target, &meta)?;
-                        sync_parent(&target)?;
+                        let _widen = widen_parent(target_path)?;
+                        fs::create_dir(target_path).map_err(at(target_path))?;
+                        apply_mode_and_mtime(target_path, &meta)?;
+                        sync_parent(target_path)?;
                         Ok(MutationResult::Applied(Applied::none()))
                     }
-                    Err(err) => Err(at(&target)(err)),
+                    Err(err) => Err(at(target_path)(err)),
                 };
             }
 
             // ForceInstall for File or Symlink: stage -> noreplace or atomic swap -> sync parent.
             let mut staged = stage_prepared(root, entry)?;
-            let _widen = widen_parent(&target)?;
+            let _widen = widen_parent(target_path)?;
             for attempt in 0..4 {
-                match rename_noreplace(staged.path(), &target, false) {
+                match rename_noreplace(staged.path(), target_path, false) {
                     Ok(()) => {
                         staged.disarm();
-                        sync_parent(&target)?;
+                        sync_parent(target_path)?;
                         return Ok(MutationResult::Applied(Applied::none()));
                     }
                     Err(err) if is_exists_err(&err) => {
-                        match swap_staged_into(root, &mut staged, &target) {
+                        match swap_staged_into(root, &mut staged, target_path) {
                             Ok(old) => {
-                                sync_parent(&target)?;
+                                sync_parent(target_path)?;
                                 return Ok(MutationResult::Applied(Applied::with_old(old)));
                             }
                             Err(ApplyError::Io { source, .. })
@@ -1367,10 +1335,10 @@ pub(crate) fn mutate(
                             Err(swap_err) => return Err(swap_err),
                         }
                     }
-                    Err(err) => return Err(at(&target)(err)),
+                    Err(err) => return Err(at(target_path)(err)),
                 }
             }
-            Err(at(&target)(io::Error::other(
+            Err(at(target_path)(io::Error::other(
                 "target path changed repeatedly during ForceInstall",
             )))
         }
@@ -1385,22 +1353,22 @@ pub(crate) fn mutate(
                 return Ok(MutationResult::Applied(Applied::with_old(old)));
             }
             if !recursive {
-                let md = match fs::symlink_metadata(&target) {
+                let md = match fs::symlink_metadata(target_path) {
                     Ok(md) => md,
                     Err(err) if meta::is_absent_err(&err) => {
                         return Ok(MutationResult::Applied(Applied::none()));
                     }
-                    Err(err) => return Err(at(&target)(err)),
+                    Err(err) => return Err(at(target_path)(err)),
                 };
                 if md.file_type().is_dir() {
                     let orig = FileMetadata::directory(
                         md.mtime() * 1_000_000_000 + md.mtime_nsec(),
                         md.mode(),
                     );
-                    let _widen = widen_parent(&target)?;
-                    return match fs::remove_dir(&target) {
+                    let _widen = widen_parent(target_path)?;
+                    return match fs::remove_dir(target_path) {
                         Ok(()) => {
-                            sync_parent(&target)?;
+                            sync_parent(target_path)?;
                             Ok(MutationResult::Applied(Applied::none()))
                         }
                         Err(err) if is_not_empty_err(&err) => Ok(MutationResult::Diverged(
@@ -1409,13 +1377,13 @@ pub(crate) fn mutate(
                         Err(err) if meta::is_absent_err(&err) => {
                             Ok(MutationResult::Applied(Applied::none()))
                         }
-                        Err(err) => Err(at(&target)(err)),
+                        Err(err) => Err(at(target_path)(err)),
                     };
                 }
             }
-            let old = move_to_tmp(&target, root, "trash-")?;
+            let old = move_to_tmp(target_path, root, "trash-")?;
             if old.is_some() {
-                sync_parent(&target)?;
+                sync_parent(target_path)?;
             }
             Ok(MutationResult::Applied(Applied::with_old(old)))
         }
@@ -1434,8 +1402,9 @@ pub(crate) fn mutate_rename(
     expected_to: Option<ExpectedEntry>,
     to_new: &FileMetadata,
 ) -> Result<RenameMutationResult, ApplyError> {
-    let from_host = host_in_root(root, from)?;
-    let to_host = host_in_root(root, to)?;
+    let from_host = HostPath::resolve(root, from)?;
+    let to_host = HostPath::resolve(root, to)?;
+    let (from_path, to_path) = (from_host.as_path(), to_host.as_path());
 
     if let Err(obs) = verify_expected(&from_host, &expected_from, false)? {
         return Ok(RenameMutationResult::DivergedFrom(obs));
@@ -1445,36 +1414,36 @@ pub(crate) fn mutate_rename(
             return Ok(RenameMutationResult::DivergedTo(obs));
         }
     }
-    if let Some(parent) = to_host.parent() {
+    if let Some(parent) = to_path.parent() {
         if !ensure_parents(parent)? {
             return Ok(RenameMutationResult::DivergedTo(
                 ObservedEntry::NonDirAncestor,
             ));
         }
     }
-    let _widen_from = widen_parent(&from_host)?;
-    let _widen_to = widen_parent(&to_host)?;
+    let _widen_from = widen_parent(from_path)?;
+    let _widen_to = widen_parent(to_path)?;
     let is_dir = expected_from.expects_dir();
     let replace = expected_to.is_some();
-    match rename_entry_with_dir_widen(&from_host, &to_host, Some(is_dir), replace) {
+    match rename_entry_with_dir_widen(from_path, to_path, Some(is_dir), replace) {
         Ok(_) => {
             if !is_dir && !replace {
-                let post_obs = meta::observe_path(&to_host).map_err(at(&to_host))?;
+                let post_obs = meta::observe_path(&to_host).map_err(at(to_path))?;
                 let matched = matches!(
                     &post_obs,
-                    Observation::Present(v) if expected_from.matches(&to_host, v)
+                    Observation::Present(v) if expected_from.matches(v)
                 );
                 if !matched {
-                    let _ = rename_noreplace(&to_host, &from_host, false);
+                    let _ = rename_noreplace(to_path, from_path, false);
                     return Ok(RenameMutationResult::DivergedFrom(
                         ObservedEntry::from_observation(post_obs),
                     ));
                 }
             }
-            apply_entry_meta(&to_host, to_new)?;
-            sync_parent(&to_host)?;
-            if from_host.parent() != to_host.parent() {
-                sync_parent(&from_host)?;
+            apply_entry_meta(to_path, to_new)?;
+            sync_parent(to_path)?;
+            if from_path.parent() != to_path.parent() {
+                sync_parent(from_path)?;
             }
             Ok(RenameMutationResult::Applied)
         }
@@ -1493,7 +1462,7 @@ pub(crate) fn mutate_rename(
                 },
             ))
         }
-        Err(err) => Err(at(&to_host)(err)),
+        Err(err) => Err(at(to_path)(err)),
     }
 }
 
@@ -1503,7 +1472,7 @@ pub(crate) fn mutate_rename(
 
 /// True when the live file or symlink target hashes to `want`, without
 /// reading a regular file into one buffer.
-pub fn content_matches(host: &Path, want: ContentHash) -> io::Result<bool> {
+pub fn content_matches(host: &HostPath, want: ContentHash) -> io::Result<bool> {
     match fs::symlink_metadata(host) {
         Err(err) if meta::is_absent_err(&err) => Ok(false),
         Err(err) => Err(err),
@@ -2060,7 +2029,8 @@ mod tests {
         assert_eq!(fs::read(root.join("f.txt")).unwrap(), b"aaaa");
 
         // Replace with matching precondition atomically swaps new bytes into place.
-        let actual_m1 = collect_from_path(&root.join("f.txt")).unwrap().unwrap();
+        let f_host = HostPath::resolve(&root, &p("/f.txt")).unwrap();
+        let actual_m1 = collect_from_path(&f_host).unwrap().unwrap();
         let MutationResult::Applied(applied) = mutate(
             &root,
             &p("/f.txt"),
@@ -2080,30 +2050,8 @@ mod tests {
         drop(applied);
         assert!(!old_tmp.exists(), "SwappedOut auto-cleans on Drop");
 
-        // StatFingerprint precondition catches divergence too.
-        let fp = StatFingerprint::from_path(&root.join("f.txt"))
-            .unwrap()
-            .unwrap();
-        let stale_fp = StatFingerprint {
-            ctime_ns: fp.ctime_ns - 1,
-            ..fp
-        };
-        assert!(matches!(
-            mutate(
-                &root,
-                &p("/f.txt"),
-                Mutation::Replace {
-                    expected: ExpectedEntry::from_stat(stale_fp),
-                    new: PreparedEntry::from_source(m1.clone(), LiveSource::Bytes(b"aaaa")),
-                },
-            )
-            .unwrap(),
-            MutationResult::Diverged(ObservedEntry::Present(_))
-        ));
-        assert_eq!(fs::read(root.join("f.txt")).unwrap(), b"bbbb");
-
         // Conditional Remove succeeds when matching.
-        let actual_m2 = collect_from_path(&root.join("f.txt")).unwrap().unwrap();
+        let actual_m2 = collect_from_path(&f_host).unwrap().unwrap();
         assert!(matches!(
             mutate(
                 &root,

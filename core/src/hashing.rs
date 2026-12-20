@@ -1,8 +1,7 @@
 use std::io;
-use std::path::PathBuf;
 
 use crate::meta::{self, FileMetadata, StatFingerprint};
-use crate::path::CanonicalPath;
+use crate::path::{CanonicalPath, HostPath};
 use crate::protocol::ProtocolMessage;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -14,7 +13,7 @@ pub enum HashKey {
 #[derive(Clone, Debug)]
 pub struct HashNeed {
     pub key: HashKey,
-    pub host: PathBuf,
+    pub host: HostPath,
     pub previous: Option<FileMetadata>,
     pub generation: u64,
 }

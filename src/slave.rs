@@ -1199,7 +1199,13 @@ mod tests {
                 job: FulfillJob {
                     content_hash: key,
                     missing: Vec::new(),
-                    sources: vec![PathBuf::from("/tmp/a.txt")],
+                    sources: vec![
+                        arborsync_core::HostPath::resolve(
+                            std::path::Path::new("/tmp"),
+                            &arborsync_core::CanonicalPath::parse("/a.txt").unwrap(),
+                        )
+                        .unwrap(),
+                    ],
                 },
                 size: None,
             },

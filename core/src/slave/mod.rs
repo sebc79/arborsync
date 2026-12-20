@@ -19,9 +19,8 @@ use crate::index;
 use crate::merkle::file_node;
 use crate::meta::{self, EntryKind, FileMetadata, Observation};
 use crate::path::{
-    CanonicalPath, PathError, RESERVED_CONFLICTS, canonical_to_host, confine_host,
-    conflict_sidecar_path, find_on_disk_case_collision, is_case_insensitive_path,
-    local_paths_overlap, resolve_disk_spelling, strip_central,
+    CanonicalPath, HostPath, PathError, RESERVED_CONFLICTS, conflict_sidecar_path,
+    find_on_disk_case_collision, is_case_insensitive_path, local_paths_overlap, strip_central,
 };
 use crate::plan::{PlanAction, PlanEntry, SavedSyncPlan, SyncPlan};
 use crate::protocol::{
@@ -100,7 +99,8 @@ impl SlaveError {
         Self::Index(err)
     }
 
-    fn io(path: &std::path::Path) -> impl Fn(io::Error) -> Self + '_ {
+    fn io<P: AsRef<Path> + ?Sized>(path: &P) -> impl Fn(io::Error) -> Self + '_ {
+        let path = path.as_ref();
         move |source| Self::Io {
             path: path.to_path_buf(),
             source,
@@ -538,8 +538,10 @@ impl Slave {
                 },
             };
             if let Some((action, seq)) = planned {
-                let host = self.host_for(checkout_id, &path)?;
-                let fp = meta::StatFingerprint::from_path(&host).map_err(SlaveError::io(&host))?;
+                let fp = match self.resolve_present_host(checkout_id, &path)? {
+                    Some(host) => meta::StatFingerprint::from_path(&host).map_err(SlaveError::io(&host))?,
+                    None => None,
+                };
                 fingerprints.insert(path.clone(), fp);
                 entries.push(PlanEntry { path, action, seq });
             }
@@ -1428,15 +1430,12 @@ impl Slave {
                         ck.known_master_seq = ck.known_master_seq.max(master_seq);
                     }
                 }
-                if check_recreated && current.is_none() {
-                    let host = self.host_for(&checkout_id, &path)?;
-                    if meta::still_present(&host).map_err(SlaveError::io(&host))? {
-                        self.put_last_synced_row(&checkout_id, &path, None)?;
-                        self.mark_dirty(&checkout_id, path, DirtyMode::CHANGED);
-                        return Ok(SlaveStep::Reply(Reply::Send(
-                            self.advance_cycles_to_pending()?,
-                        )));
-                    }
+                if check_recreated && current.is_none() && self.still_present(&checkout_id, &path)? {
+                    self.put_last_synced_row(&checkout_id, &path, None)?;
+                    self.mark_dirty(&checkout_id, path, DirtyMode::CHANGED);
+                    return Ok(SlaveStep::Reply(Reply::Send(
+                        self.advance_cycles_to_pending()?,
+                    )));
                 }
                 let keep_strict_descendants = current.as_ref().is_some_and(FileMetadata::is_dir);
                 self.clear_dirty_for_path(&checkout_id, &path, keep_strict_descendants);
@@ -1554,7 +1553,9 @@ impl Slave {
             .collect();
         ancestors.reverse();
         for anc in ancestors {
-            let anc_host = self.host_for(checkout_id, &anc)?;
+            let Some(anc_host) = self.resolve_present_host(checkout_id, &anc)? else {
+                continue;
+            };
             if let Ok(md) = fs::symlink_metadata(&anc_host) {
                 if !md.file_type().is_dir() {
                     self.remove_path_with_policy(checkout_id, &anc, SidecarPolicy::AlwaysIfDiffers)?;
@@ -1607,11 +1608,33 @@ impl Slave {
         self.status.bulk_out(None, bytes);
     }
 
-    fn host_for(&self, checkout_id: &str, path: &CanonicalPath) -> Result<PathBuf, SlaveError> {
+    fn host_for(&self, checkout_id: &str, path: &CanonicalPath) -> Result<HostPath, SlaveError> {
         let checkout = self.checkout(checkout_id)?;
-        let relative = strip_central(&checkout.central, path)?;
-        Ok(resolve_disk_spelling(&checkout.local, &relative)
-            .unwrap_or_else(|_| canonical_to_host(&checkout.local, &relative)))
+        Ok(HostPath::resolve_in_checkout(&checkout.local, &checkout.central, path)
+            .map_err(PathError::from)?)
+    }
+
+    pub(super) fn resolve_present_host(
+        &self,
+        checkout_id: &str,
+        path: &CanonicalPath,
+    ) -> Result<Option<HostPath>, SlaveError> {
+        match self.host_for(checkout_id, path) {
+            Ok(host) => Ok(Some(host)),
+            Err(SlaveError::Path(PathError::EscapesRoot)) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    pub(super) fn still_present(
+        &self,
+        checkout_id: &str,
+        path: &CanonicalPath,
+    ) -> Result<bool, SlaveError> {
+        match self.resolve_present_host(checkout_id, path)? {
+            Some(host) => meta::still_present(&host).map_err(SlaveError::io(&host)),
+            None => Ok(false),
+        }
     }
 
     /// Fully observe `path` on disk without ever reusing cached hashes.
@@ -1623,7 +1646,9 @@ impl Slave {
         if self.detect_on_disk_case_collision(checkout_id, path)?.is_some() {
             return Ok(Observation::Absent);
         }
-        let host = self.host_for(checkout_id, path)?;
+        let Some(host) = self.resolve_present_host(checkout_id, path)? else {
+            return Ok(Observation::Absent);
+        };
         meta::observe_path(&host).map_err(SlaveError::io(&host))
     }
 
@@ -1632,7 +1657,9 @@ impl Slave {
         checkout_id: &str,
         path: &CanonicalPath,
     ) -> Result<SlaveError, SlaveError> {
-        let host = self.host_for(checkout_id, path)?;
+        let host = self
+            .resolve_present_host(checkout_id, path)?
+            .map_or_else(|| PathBuf::from(path.as_str()), HostPath::into_path_buf);
         Ok(SlaveError::Io {
             path: host,
             source: io::Error::new(
@@ -1815,7 +1842,7 @@ impl Slave {
                         .to_str()
                         .and_then(|s| crate::path::join_central(parent, s).ok())
                 });
-                let live = match meta::observe_path(&child_host)
+                let live = match meta::observe_isolated_path(&child_host)
                     .map_err(SlaveError::io(&child_host))?
                 {
                     Observation::Absent => continue,
@@ -1912,8 +1939,8 @@ impl Slave {
             {
                 continue;
             }
-            let relative = strip_central(&central, &dir)?;
-            let host = confine_host(&local, &relative)?;
+            let host = HostPath::resolve_in_checkout(&local, &central, &dir)
+                .map_err(PathError::from)?;
             fs::create_dir_all(&host).map_err(SlaveError::io(&host))?;
             let Some(found) = meta::collect_from_path(&host).map_err(SlaveError::io(&host))? else {
                 continue;
@@ -2008,8 +2035,7 @@ fn stat_for_target(
     path: &CanonicalPath,
 ) -> Option<meta::StatFingerprint> {
     let (local, central) = target?;
-    let rel = strip_central(central, path).ok()?;
-    let host = resolve_disk_spelling(local, &rel).unwrap_or_else(|_| canonical_to_host(local, &rel));
+    let host = HostPath::resolve_in_checkout(local, central, path).ok()?;
     meta::StatFingerprint::from_path(&host).ok().flatten()
 }
 
@@ -2043,4 +2069,35 @@ pub(super) fn scan_conflicts_dir(local: &Path) -> (u64, Vec<(SystemTime, String)
         }
     }
     (count, recent)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{MemoryContent, SyncSandbox, p};
+
+    #[test]
+    fn host_for_refuses_path_under_symlinked_folder() {
+        let sandbox = SyncSandbox::new();
+        let src_dir = sandbox.add_checkout("dev-bob", "src");
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("f.txt"), b"secret").unwrap();
+        std::os::unix::fs::symlink(outside.path(), src_dir.join("d")).unwrap();
+
+        let store = RedbStorage::open(&sandbox.slave_db("dev-bob")).unwrap();
+        let slave = sandbox.open_slave_with_store(
+            "dev-bob",
+            &[("src", "/src", &src_dir)],
+            store,
+            MemoryContent::new(),
+        );
+
+        let err = slave
+            .host_for("src", &p("/src/d/f.txt"))
+            .expect_err("host_for must reject path under symlinked folder");
+        assert!(
+            matches!(err, SlaveError::Path(PathError::EscapesRoot)),
+            "expected EscapesRoot, got {err:?}"
+        );
+    }
 }

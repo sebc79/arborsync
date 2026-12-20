@@ -209,7 +209,8 @@ fn unmodified_echo_is_silent_then_immediate_mtime_and_mode_edits_announce() {
     // An immediate mtime-only edit announces right away without any suppression window.
     let local = slave.local("src");
     sandbox.tree(&local).set_mtime_ns("hello.txt", MTIME + 1_000_000_000);
-    let disk = collect_from_path(&local.join("hello.txt")).unwrap().unwrap();
+    let hello_hp = arborsync_core::HostPath::resolve(&local, &p("/hello.txt")).unwrap();
+    let disk = collect_from_path(&hello_hp).unwrap().unwrap();
     assert_eq!(disk.content_hash(), hash_bytes(hello));
     assert_ne!(file_node(&disk), applied_node);
     let mtime_msgs = slave.note_local("src", LocalEvent::Changed(p("/src/hello.txt"))).unwrap();
@@ -315,7 +316,9 @@ fn master_rescan_fans_out_a_file_the_watcher_never_saw() {
         ChangeEntry { path, kind: ChangeKind::Present(new), .. }
             if path == &p("/src/missed.txt") && new.content_hash() == hash_bytes(b"missed")
     )));
-    let disk = collect_from_path(&sandbox.central_root().join("src/missed.txt")).unwrap().unwrap();
+    let missed_hp =
+        arborsync_core::HostPath::resolve(&sandbox.central_root(), &p("/src/missed.txt")).unwrap();
+    let disk = collect_from_path(&missed_hp).unwrap().unwrap();
     assert_eq!(master.meta(&p("/src/missed.txt")).unwrap(), Some(disk));
 
     std::fs::remove_file(sandbox.central_root().join("src/missed.txt")).unwrap();

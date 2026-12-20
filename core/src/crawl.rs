@@ -1,13 +1,11 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::hashing::{HashKey, HashNeed};
 use crate::meta::{self, FileMetadata, Inspected};
 use crate::path::{
-    CanonicalPath, PathError, canonical_to_host, is_reserved_root_entry, join_central,
-    strip_central,
+    CanonicalPath, HostPath, PathError, is_reserved_root_entry, join_central,
 };
 use crate::storage::{CheckoutId, MetaRow};
 
@@ -41,7 +39,7 @@ pub(crate) struct RescanWalk {
     pub ck: CheckoutId,
     pub local: PathBuf,
     pub central: CanonicalPath,
-    pending: Vec<(CanonicalPath, PathBuf)>,
+    pending: Vec<(CanonicalPath, HostPath)>,
     open: Option<OpenDir>,
     inflight_stat: usize,
     pub found: BTreeMap<CanonicalPath, RescanEntry>,
@@ -50,7 +48,7 @@ pub(crate) struct RescanWalk {
 
 struct OpenDir {
     rel: CanonicalPath,
-    remaining: Vec<(String, PathBuf)>,
+    remaining: Vec<(String, HostPath)>,
 }
 
 pub struct RescanStat {
@@ -58,7 +56,7 @@ pub struct RescanStat {
     checkout_id: String,
     child: CanonicalPath,
     rel_child: CanonicalPath,
-    host: PathBuf,
+    host: HostPath,
     prior: Option<MetaRow>,
 }
 
@@ -69,7 +67,7 @@ pub struct RescanStated {
 
 impl RescanStat {
     pub fn host(&self) -> &Path {
-        &self.host
+        self.host.as_path()
     }
 
     pub fn checkout_id(&self) -> &str {
@@ -180,16 +178,16 @@ impl RescanWalk {
             } else {
                 join_central(&central, start_rel.as_str().trim_start_matches('/'))?
             };
-            found.insert(
-                start_path,
-                RescanEntry {
-                    meta,
-                    expected: start_previous,
-                },
-            );
-            let start_host = crate::path::resolve_disk_spelling(&local, &start_rel)
-                .unwrap_or_else(|_| canonical_to_host(&local, &start_rel));
-            pending.push((start_rel, start_host));
+            if let Ok(start_host) = HostPath::resolve(&local, &start_rel) {
+                found.insert(
+                    start_path,
+                    RescanEntry {
+                        meta,
+                        expected: start_previous,
+                    },
+                );
+                pending.push((start_rel, start_host));
+            }
         }
         Ok(Self {
             id: 0,
@@ -256,10 +254,15 @@ impl RescanWalk {
                 Ok(names) => names,
                 Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
                 Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-                    log::warn!("skipping {}: permission denied", host.display());
+                    log::warn!("skipping {}: permission denied", host.as_path().display());
                     continue;
                 }
-                Err(source) => return Err(WalkError::Io { path: host, source }),
+                Err(source) => {
+                    return Err(WalkError::Io {
+                        path: host.into_path_buf(),
+                        source,
+                    });
+                }
             };
             self.open = Some(OpenDir {
                 rel: rel_dir,
@@ -277,7 +280,7 @@ impl RescanWalk {
         self.inflight_stat = self.inflight_stat.saturating_sub(1);
         let RescanStated { stat, result } = stated;
         let inspected = result.map_err(|source| WalkError::Io {
-            path: stat.host.clone(),
+            path: stat.host.as_path().to_path_buf(),
             source,
         })?;
         let prior_meta = stat.prior.map(|r| r.meta);
@@ -351,16 +354,17 @@ pub(crate) fn walk_children<E>(
     skip_eperm: bool,
     mut on_io: impl FnMut(&Path, io::Error) -> E,
     mut on_path: impl FnMut(PathError) -> E,
-    mut visit: impl FnMut(CanonicalPath, PathBuf) -> Result<bool, E>,
+    mut visit: impl FnMut(CanonicalPath, HostPath) -> Result<bool, E>,
 ) -> Result<(), E> {
-    let mut pending = vec![start.clone()];
-    while let Some(dir) = pending.pop() {
-        let rel = strip_central(central, &dir).map_err(&mut on_path)?;
-        let host = canonical_to_host(root, &rel);
-        let entries = match read_dir_names(&host, skip_reserved_at_root && rel.as_str() == "/") {
+    let Ok(start_host) = HostPath::resolve_in_checkout(root, central, start) else {
+        return Ok(());
+    };
+    let mut pending = vec![(start.clone(), start_host)];
+    while let Some((dir, host)) = pending.pop() {
+        let entries = match read_dir_names(&host, skip_reserved_at_root && &dir == central) {
             Ok(entries) => entries,
             Err(err) if skip_eperm && err.kind() == io::ErrorKind::PermissionDenied => {
-                log::warn!("skipping {}: permission denied", host.display());
+                log::warn!("skipping {}: permission denied", host.as_path().display());
                 continue;
             }
             Err(err)
@@ -372,34 +376,29 @@ pub(crate) fn walk_children<E>(
             {
                 continue;
             }
-            Err(err) => return Err(on_io(&host, err)),
+            Err(err) => return Err(on_io(host.as_path(), err)),
         };
         for (name, host_child) in entries {
             let child = join_central(&dir, &name).map_err(&mut on_path)?;
-            if visit(child.clone(), host_child)? {
-                pending.push(child);
+            if visit(child.clone(), host_child.clone())? {
+                pending.push((child, host_child));
             }
         }
     }
     Ok(())
 }
 
-fn read_dir_names(
-    host: &std::path::Path,
-    at_root: bool,
-) -> Result<Vec<(String, PathBuf)>, io::Error> {
+fn read_dir_names(host: &HostPath, at_root: bool) -> Result<Vec<(String, HostPath)>, io::Error> {
     let mut names = Vec::new();
-    for entry in fs::read_dir(host)? {
-        let entry = entry?;
-        let raw = entry.file_name();
+    for (raw, child) in host.read_dir()? {
         let Some(name) = raw.to_str() else {
-            log::warn!("skipping non-UTF-8 name under {}", host.display());
+            log::warn!("skipping non-UTF-8 name under {}", host.as_path().display());
             continue;
         };
         if at_root && is_reserved_root_entry(name) {
             continue;
         }
-        names.push((name.to_string(), entry.path()));
+        names.push((name.to_string(), child));
     }
     Ok(names)
 }

@@ -478,7 +478,11 @@ async fn tcp_bulk_rejects_trailing_bytes() {
 
 async fn write_bulk_stream_from_file(kind: TransportKind) {
     let dir = tempfile::tempdir().unwrap();
-    let file_path = dir.path().join("stream.bin");
+    let file_path = arborsync_core::HostPath::resolve(
+        dir.path(),
+        &arborsync_core::CanonicalPath::parse("/stream.bin").unwrap(),
+    )
+    .unwrap();
     let body: Vec<u8> = (0..(600 * 1024)).map(|i| ((i * 17) % 251) as u8).collect();
     std::fs::write(&file_path, &body).unwrap();
     let manifest = FastCdc::default().chunk_bytes(&body);

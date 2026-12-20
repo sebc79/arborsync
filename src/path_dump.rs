@@ -11,8 +11,7 @@ use arborsync_core::keys::format_hex_key;
 use arborsync_core::merkle::file_node;
 use arborsync_core::meta::{self, EntryKind, FileMetadata};
 use arborsync_core::path::{
-    CanonicalPath, canonical_to_host, host_to_canonical, local_to_canonical,
-    resolve_existing_ancestor, strip_central,
+    CanonicalPath, HostPath, host_to_canonical, local_to_canonical, resolve_existing_ancestor,
 };
 use arborsync_core::storage::{CheckoutId, RedbStorage};
 use arborsync_core::{LoadedMaster, LoadedSlave};
@@ -92,7 +91,7 @@ pub fn run(config: Option<PathBuf>, path: PathBuf) -> anyhow::Result<()> {
     println!("db={}", db_path.display());
     println!("snapshot={snapshot_label}");
     println!("checkout={checkout_label}");
-    print_record(&snap, &central, &host)
+    print_record(&snap, &central, host.as_ref())
 }
 
 fn fetch_snapshot(
@@ -163,16 +162,22 @@ fn fetch_snapshot(
 fn print_record(
     snap: &PathIndexSnapshot,
     central: &CanonicalPath,
-    host: &Path,
+    host: Option<&HostPath>,
 ) -> anyhow::Result<()> {
     let indexed = &snap.indexed;
     let dir_node = snap.dir_node;
     let last_synced = snap.last_synced;
     let last_content = snap.last_content;
-    let disk = read_disk(host)?;
+    let disk = match host {
+        Some(h) => read_disk(h)?,
+        None => Disk::Absent,
+    };
 
     println!("central={}", central.as_str());
-    println!("host={}", host.display());
+    println!(
+        "host={}",
+        host.map_or_else(|| "absent".into(), |h| h.as_path().display().to_string())
+    );
     match &disk {
         Disk::Absent => println!("disk=absent"),
         Disk::Skipped { reason } => println!("disk=skipped reason={reason}"),
@@ -226,7 +231,7 @@ enum Disk {
     Here(FileMetadata),
 }
 
-fn read_disk(host: &Path) -> anyhow::Result<Disk> {
+fn read_disk(host: &HostPath) -> anyhow::Result<Disk> {
     match fs::symlink_metadata(host) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Disk::Absent),
         Err(err) => Ok(Disk::Error {
@@ -240,7 +245,7 @@ fn read_disk(host: &Path) -> anyhow::Result<Disk> {
                 });
             }
             match meta::collect_from_path(host)
-                .with_context(|| format!("stat {}", host.display()))?
+                .with_context(|| format!("stat {}", host.as_path().display()))?
             {
                 Some(found) => Ok(Disk::Here(found)),
                 None => Ok(Disk::Skipped {
@@ -271,21 +276,22 @@ fn kind_name(kind: EntryKind) -> &'static str {
     }
 }
 
-fn master_path(root: &Path, arg: &Path) -> anyhow::Result<(CanonicalPath, PathBuf)> {
+fn master_path(root: &Path, arg: &Path) -> anyhow::Result<(CanonicalPath, Option<HostPath>)> {
     let host = normalize_host(arg)?;
-    if host.starts_with(root) {
-        let central = host_to_canonical(root, &host)
-            .with_context(|| format!("{} is under {}", host.display(), root.display()))?;
-        return Ok((central, host));
-    }
-    let central = canonical_arg(arg)?;
-    Ok((central.clone(), canonical_to_host(root, &central)))
+    let central = if host.starts_with(root) {
+        host_to_canonical(root, &host)
+            .with_context(|| format!("{} is under {}", host.display(), root.display()))?
+    } else {
+        canonical_arg(arg)?
+    };
+    let resolved = HostPath::resolve(root, &central).ok();
+    Ok((central, resolved))
 }
 
 fn slave_path(
     cfg: &LoadedSlave,
     arg: &Path,
-) -> anyhow::Result<(CheckoutId, CanonicalPath, PathBuf, PathBuf)> {
+) -> anyhow::Result<(CheckoutId, CanonicalPath, Option<HostPath>, PathBuf)> {
     let host = normalize_host(arg)?;
     let mut best: Option<(usize, &arborsync_core::config::LoadedCheckout)> = None;
     for checkout in cfg.checkouts() {
@@ -306,7 +312,8 @@ fn slave_path(
                 checkout.id().as_str()
             )
         })?;
-        return Ok((checkout.id().clone(), central, host, local));
+        let resolved = HostPath::resolve_in_checkout(&local, checkout.central(), &central).ok();
+        return Ok((checkout.id().clone(), central, resolved, local));
     }
     let central = canonical_arg(arg)?;
     let checkout = cfg
@@ -316,9 +323,8 @@ fn slave_path(
         .max_by_key(|checkout| checkout.central().as_str().len())
         .with_context(|| format!("{} is not in a checkout", central.as_str()))?;
     let local = existing_root(checkout.local());
-    let relative = strip_central(checkout.central(), &central)?;
-    let host = canonical_to_host(&local, &relative);
-    Ok((checkout.id().clone(), central, host, local))
+    let resolved = HostPath::resolve_in_checkout(&local, checkout.central(), &central).ok();
+    Ok((checkout.id().clone(), central, resolved, local))
 }
 
 fn canonical_arg(arg: &Path) -> anyhow::Result<CanonicalPath> {

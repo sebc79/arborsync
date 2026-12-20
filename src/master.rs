@@ -1341,13 +1341,13 @@ mod tests {
         let (tx, rx) = unbounded_channel();
         let stale_need = HashNeed {
             key: HashKey::Central(p("/src/swap")),
-            host: root.join("src/swap"),
+            host: arborsync_core::HostPath::resolve(&root, &p("/src/swap")).unwrap(),
             previous: None,
             generation: 0,
         };
         let extra_need = HashNeed {
             key: HashKey::Central(p("/src/extra.txt")),
-            host: root.join("src/extra.txt"),
+            host: arborsync_core::HostPath::resolve(&root, &p("/src/extra.txt")).unwrap(),
             previous: None,
             generation: 0,
         };

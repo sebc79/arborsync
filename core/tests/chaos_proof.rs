@@ -24,7 +24,7 @@ use arborsync_core::master::{Master, MasterStep, Reply as MasterReply, recompute
 use arborsync_core::merkle::{DirChild, dir_node, empty_dir_node, file_node};
 use arborsync_core::meta::{self, EntryKind, FileMetadata, hash_bytes};
 use arborsync_core::path::{
-    CanonicalPath, EntryName, RESERVED_CONFLICTS, RESERVED_TMP, canonical_to_host,
+    CanonicalPath, EntryName, HostPath, RESERVED_CONFLICTS, RESERVED_TMP, canonical_to_host,
     is_reserved_root_entry, join_central, strip_central,
 };
 use arborsync_core::protocol::{
@@ -768,26 +768,27 @@ fn has_non_dir_ancestor_on_disk(root: &Path, rel: &CanonicalPath) -> bool {
 }
 
 fn walk_live_disk(root: &Path, central: &CanonicalPath) -> BTreeMap<CanonicalPath, FileMetadata> {
-    fn rec(dir_host: &Path, dir_canon: &CanonicalPath, at_root: bool, out: &mut BTreeMap<CanonicalPath, FileMetadata>) {
+    fn rec(root: &Path, central: &CanonicalPath, dir_host: &Path, dir_canon: &CanonicalPath, at_root: bool, out: &mut BTreeMap<CanonicalPath, FileMetadata>) {
         let Ok(entries) = fs::read_dir(dir_host) else { return };
         for entry in entries.flatten() {
             let name = entry.file_name();
             let Some(ns) = name.to_str() else { continue };
             if at_root && is_reserved_root_entry(ns) { continue; }
             let Ok(cc) = join_central(dir_canon, ns) else { continue };
-            let ch = entry.path();
+            let Ok(ch) = HostPath::resolve_in_checkout(root, central, &cc) else { continue };
             if let Ok(Some(m)) = meta::collect_from_path(&ch) {
                 let is_dir = m.is_dir();
                 out.insert(cc.clone(), m);
-                if is_dir { rec(&ch, &cc, false, out); }
+                if is_dir { rec(root, central, ch.as_path(), &cc, false, out); }
             }
         }
     }
     let mut out = BTreeMap::new();
-    if let Ok(Some(m)) = meta::collect_from_path(root) {
+    let root_hp = HostPath::resolve(root, &CanonicalPath::root()).unwrap();
+    if let Ok(Some(m)) = meta::collect_from_path(&root_hp) {
         let is_dir = m.is_dir();
         out.insert(central.clone(), m);
-        if is_dir { rec(root, central, true, &mut out); }
+        if is_dir { rec(root, central, root, central, true, &mut out); }
     }
     out
 }
@@ -797,7 +798,8 @@ fn collect_sidecar_hashes(root: &Path) -> HashSet<ContentHash> {
         let Ok(entries) = fs::read_dir(dir) else { return };
         for entry in entries.flatten() {
             let path = entry.path();
-            if let Ok(Some(m)) = meta::collect_from_path(&path) {
+            let hp = HostPath::resolve(&path, &CanonicalPath::root()).unwrap();
+            if let Ok(Some(m)) = meta::collect_from_path(&hp) {
                 if m.is_dir() { rec(&path, out); } else { out.insert(m.content_hash()); }
             }
         }
@@ -1920,4 +1922,73 @@ fn slice_s8_restart_derives_conflicts_and_newest_five_from_disk() {
     assert!(master_lines[0].contains("conflicts=7"), "{}", master_lines[0]);
     let bob_master_line = master_lines.iter().find(|l| l.contains("slave=bob")).unwrap();
     assert!(bob_master_line.contains("conflicts=7 checkout_conflicts=src:7"), "{bob_master_line}");
+}
+
+// ---- fourth-review probes ----
+#[test]
+fn review4_probe_symlinked_ancestor_on_slave_does_not_leak_outside_root() {
+    let mut c = review_cluster();
+    c.local_write(Target::Master, &p("/src/d/f.txt"), WriteKind::File(b"inside"));
+    c.local_write(Target::Master, &p("/src/d/g.txt"), WriteKind::File(b"inside-g"));
+    c.quiesce_and_assert_converged(40);
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join("f.txt"), b"SECRET-OUTSIDE").unwrap();
+    fs::write(outside.path().join("g.txt"), b"inside-g").unwrap();
+    let bob_src = c.slave_checkout_paths(BOB, "src").1;
+    c.disconnect_slave(BOB);
+    fs::remove_dir_all(bob_src.join("d")).unwrap();
+    unix_symlink(outside.path(), bob_src.join("d")).unwrap();
+    c.local_write(Target::Master, &p("/src/d/g.txt"), WriteKind::File(b"master-g2"));
+    c.quiesce_online(20);
+    c.connect_slave(BOB);
+    for _ in 0..3 { c.tick_rescans(true); c.quiesce_online(40); }
+    fn grep(d: &Path, needle: &[u8], out: &mut Vec<PathBuf>) { if let Ok(rd) = fs::read_dir(d) { for e in rd.flatten() { let p = e.path(); let ft = e.file_type().unwrap(); if ft.is_dir() { grep(&p, needle, out) } else if ft.is_file() && fs::read(&p).ok().as_deref() == Some(needle) { out.push(p) } } } }
+    let mut leaked = vec![]; grep(&c.central_root, b"SECRET-OUTSIDE", &mut leaked);
+    let alice = c.slave_checkout_paths(ALICE, "src").1; grep(&alice, b"SECRET-OUTSIDE", &mut leaked);
+    let outside_g = fs::read(outside.path().join("g.txt")).ok().map(|b| String::from_utf8_lossy(&b).into_owned());
+    let outside_entries: Vec<_> = fs::read_dir(outside.path()).unwrap().flatten().map(|e| e.file_name()).collect();
+    eprintln!("PROBE4 symlink-ancestor: leaked copies {leaked:?}; outside g.txt now {outside_g:?}; outside entries {outside_entries:?}; consistency {:?}", c.check_consistency(false).err());
+    assert!(leaked.is_empty(), "file outside the checkout root was synced");
+    assert_eq!(outside_g.as_deref(), Some("inside-g"), "sync wrote outside the checkout root");
+}
+
+#[test]
+fn review4_probe_edit_while_upload_in_flight() {
+    let mut c = review_cluster();
+    c.quiesce_and_assert_converged(20);
+    let big: Vec<u8> = (0..3_000_000u32).map(|i| (i.wrapping_mul(2654435761) >> 11) as u8).collect();
+    let mut big2 = big.clone(); big2[1_500_000] ^= 0xff; big2.extend_from_slice(b"tail");
+    for step in 0..12 {
+        let mut c = review_cluster();
+        c.quiesce_and_assert_converged(20);
+        c.local_write(Target::Slave(BOB, "src"), &p("/src/out.bin"), WriteKind::File(&big));
+        for _ in 0..step { if c.network.is_empty() { break; } c.deliver_at(0); }
+        c.local_write(Target::Slave(BOB, "src"), &p("/src/out.bin"), WriteKind::File(&big2));
+        c.quiesce_and_assert_converged(80);
+        let central = fs::read(c.central_root.join("src/out.bin")).unwrap_or_default();
+        let alice = fs::read(c.slave_checkout_paths(ALICE, "src").1.join("out.bin")).unwrap_or_default();
+        assert!(central == big2 && alice == big2, "step {step}: final content wrong (central len {}, alice len {})", central.len(), alice.len());
+    }
+    let _ = &mut c;
+    eprintln!("PROBE4 edit-while-upload: ok for 12 interleavings");
+}
+
+#[test]
+fn review4_probe_build_output_storm() {
+    let mut c = review_cluster();
+    c.quiesce_and_assert_converged(20);
+    for round in 0..3 {
+        for i in 0..400 {
+            c.local_write(Target::Slave(BOB, "src"), &p(&format!("/src/target/r{round}/o{i:03}.o")), WriteKind::File(format!("obj{round}-{i}").as_bytes()));
+        }
+        c.local_delete(Target::Slave(BOB, "src"), &p("/src/target"));
+    }
+    c.local_write(Target::Slave(BOB, "src"), &p("/src/target/final.o"), WriteKind::File(b"final"));
+    let t0 = c.trace.len();
+    c.quiesce_and_assert_converged(120);
+    let msgs = c.trace[t0..].iter().filter(|l| l.contains("<-")).count();
+    let central: Vec<_> = fs::read_dir(c.central_root.join("src/target")).map(|r| r.flatten().map(|e| e.file_name()).collect()).unwrap_or_default();
+    let alice: Vec<_> = fs::read_dir(c.slave_checkout_paths(ALICE, "src").1.join("target")).map(|r| r.flatten().map(|e| e.file_name()).collect()).unwrap_or_default();
+    eprintln!("PROBE4 storm: {msgs} messages to converge; central target/ {central:?}; alice target/ {alice:?}");
+    assert_eq!(central.len(), 1);
 }

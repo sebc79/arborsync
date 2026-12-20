@@ -4,13 +4,13 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
 
 use crate::cdc::{
     self, CHUNK_RECORD_HEADER_LEN, ChunkHash, FastCdc, PartBuilder, StagedPart,
 };
 use crate::hash::ContentHash;
 use crate::meta::{self, hash_bytes};
+use crate::path::HostPath;
 use crate::protocol::{BulkHeader, ProtocolMessage};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,7 +68,7 @@ pub struct FulfillJob {
     pub content_hash: ContentHash,
     pub missing: Vec<ChunkHash>,
     /// Candidate local live files from `CONTENT_INDEX` / pending uploads.
-    pub sources: Vec<PathBuf>,
+    pub sources: Vec<HostPath>,
 }
 
 impl FulfillJob {
@@ -157,7 +157,7 @@ impl ReceiveBulkJob {
 }
 
 fn prepare_chunks_from_source(
-    source: &Path,
+    source: &HostPath,
     want_hash: ContentHash,
     missing: &[ChunkHash],
     cdc: FastCdc,

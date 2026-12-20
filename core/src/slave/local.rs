@@ -124,8 +124,7 @@ impl Slave {
                 }
                 HashOutcome::Absent => {
                     self.finish_rescan_hash(&id, &path, None);
-                    let host = self.host_for(&id, &path)?;
-                    let present = meta::still_present(&host).map_err(SlaveError::io(&host))?;
+                    let present = self.still_present(&id, &path)?;
                     let current = self.meta(&id, &path)?;
                     if !present && current.as_ref() == done.previous.as_ref() {
                         out.extend(self.note_removed(&id, &path)?);
@@ -334,14 +333,16 @@ impl Slave {
                 });
                 continue;
             }
-            let host = self.host_for(&checkout_id, &path)?;
-            match crate::cdc::manifest_for_host(
-                &host,
-                content_hash,
-                crate::cdc::FastCdc::default(),
-            )
-            .map_err(SlaveError::io(&host))?
-            {
+            let manifest = match self.resolve_present_host(&checkout_id, &path)? {
+                Some(host) => crate::cdc::manifest_for_host(
+                    &host,
+                    content_hash,
+                    crate::cdc::FastCdc::default(),
+                )
+                .map_err(SlaveError::io(&host))?,
+                None => None,
+            };
+            match manifest {
                 Some(manifest) => {
                     let hint_path = Some(path.clone());
                     self.pending_uploads.insert(
@@ -379,8 +380,7 @@ impl Slave {
         if is_reserved(&central, path) {
             return Ok(Vec::new());
         }
-        let host = self.host_for(checkout_id, path)?;
-        if meta::still_present(&host).map_err(SlaveError::io(&host))? {
+        if self.still_present(checkout_id, path)? {
             return Ok(Vec::new());
         }
         self.reconcile_delete(checkout_id, path)

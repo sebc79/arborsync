@@ -585,7 +585,11 @@ mod tests {
         let cdc = FastCdc::default();
         let manifest = cdc.chunk_bytes(&body);
         assert!(manifest.chunks.len() > 2);
-        let file_path = src_dir.path().join("big.bin");
+        let file_path = crate::path::HostPath::resolve(
+            src_dir.path(),
+            &crate::path::CanonicalPath::parse("/big.bin").unwrap(),
+        )
+        .unwrap();
         std::fs::write(&file_path, &body).unwrap();
 
         let missing: Vec<_> = manifest.chunks.iter().map(|c| c.hash).collect();

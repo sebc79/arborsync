@@ -516,19 +516,21 @@ impl Slave {
                 if is_reserved(&central, &path) {
                     continue;
                 }
-                let host = self.host_for(checkout_id, &path)?;
                 let prev_row = self.meta_row(checkout_id, &path)?;
-                let inspected = match meta::inspect_for_hash_with_stat(
-                    &host,
-                    prev_row.as_ref().map(|r| &r.meta),
-                    prev_row.as_ref().and_then(crate::storage::MetaRow::stat_pair),
-                )
-                .map_err(SlaveError::io(&host))?
-                {
-                    Inspected::Ready(found) if mode.force_rehash && found.is_file() => {
-                        Inspected::NeedHash(host)
-                    }
-                    other => other,
+                let inspected = match self.resolve_present_host(checkout_id, &path)? {
+                    Some(host) => match meta::inspect_for_hash_with_stat(
+                        &host,
+                        prev_row.as_ref().map(|r| &r.meta),
+                        prev_row.as_ref().and_then(crate::storage::MetaRow::stat_pair),
+                    )
+                    .map_err(SlaveError::io(&host))?
+                    {
+                        Inspected::Ready(found) if mode.force_rehash && found.is_file() => {
+                            Inspected::NeedHash(host)
+                        }
+                        other => other,
+                    },
+                    None => Inspected::Absent,
                 };
                 let previous = prev_row.map(|r| r.meta);
                 let needs_subtree = !matches!(&inspected, Inspected::Skipped)

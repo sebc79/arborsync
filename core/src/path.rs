@@ -231,48 +231,115 @@ pub fn host_to_canonical(root: &Path, host_path: &Path) -> Result<CanonicalPath,
     Ok(CanonicalPath(normalize_canonical(&canonical)?))
 }
 
-/// The inverse of [`host_to_canonical`]: `central_root` plus the canonical
-/// path's components. `/` is the root itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error("path is outside the bound root")]
+pub struct EscapesRoot;
+
+impl From<EscapesRoot> for PathError {
+    fn from(_: EscapesRoot) -> Self {
+        Self::EscapesRoot
+    }
+}
+
+/// Host filesystem path resolved below a checkout root or `central_root`.
+///
+/// Only constructible via [`HostPath::resolve`] (or [`HostPath::resolve_in_checkout`]),
+/// which refuses symlinked ancestors with [`EscapesRoot`] and preserves on-disk
+/// NFC-equivalent spelling for non-ASCII components.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct HostPath(PathBuf);
+
+impl HostPath {
+    /// Resolve `relative` under `root`, refusing any symlinked ancestor component
+    /// with [`EscapesRoot`] and preserving the actual on-disk spelling of any
+    /// existing non-ASCII component whose NFC form matches.
+    pub fn resolve(root: &Path, relative: &CanonicalPath) -> Result<Self, EscapesRoot> {
+        let rel = relative.as_str().trim_start_matches('/');
+        if rel.is_empty() {
+            return Ok(Self(root.to_path_buf()));
+        }
+        let mut current = root.to_path_buf();
+        let mut dir_exists = true;
+        let mut parts = rel.split('/').filter(|p| !p.is_empty()).peekable();
+        while let Some(part) = parts.next() {
+            let next = if dir_exists && !part.is_ascii() {
+                match find_nfc_matching_entry(&current, part) {
+                    Some(os_name) => current.join(os_name),
+                    None => current.join(part),
+                }
+            } else {
+                current.join(part)
+            };
+            if parts.peek().is_none() {
+                return Ok(Self(next));
+            }
+            if !dir_exists {
+                current = next;
+                continue;
+            }
+            match fs::symlink_metadata(&next) {
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    dir_exists = false;
+                    current = next;
+                }
+                Err(_) => return Err(EscapesRoot),
+                Ok(meta) if meta.file_type().is_symlink() => return Err(EscapesRoot),
+                Ok(meta) => {
+                    dir_exists = meta.is_dir();
+                    current = next;
+                }
+            }
+        }
+        Ok(Self(current))
+    }
+
+    /// Resolve a central canonical `path` inside a checkout rooted at `(local_root, central_prefix)`.
+    pub fn resolve_in_checkout(
+        local_root: &Path,
+        central_prefix: &CanonicalPath,
+        path: &CanonicalPath,
+    ) -> Result<Self, EscapesRoot> {
+        let relative = strip_central(central_prefix, path).map_err(|_| EscapesRoot)?;
+        Self::resolve(local_root, &relative)
+    }
+
+    /// Read direct single-component children of this verified directory without
+    /// following a symlink at `self`.
+    pub(crate) fn read_dir(&self) -> io::Result<Vec<(std::ffi::OsString, Self)>> {
+        if fs::symlink_metadata(&self.0)?.file_type().is_symlink() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for entry in fs::read_dir(&self.0)? {
+            let raw = entry?.file_name();
+            let child = Self(self.0.join(&raw));
+            out.push((raw, child));
+        }
+        Ok(out)
+    }
+
+    pub fn as_path(&self) -> &Path {
+        &self.0
+    }
+
+    pub fn into_path_buf(self) -> PathBuf {
+        self.0
+    }
+}
+
+impl AsRef<Path> for HostPath {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
 pub fn canonical_to_host(central_root: &Path, path: &CanonicalPath) -> PathBuf {
     let relative = path.as_str().trim_start_matches('/');
     if relative.is_empty() {
         return central_root.to_path_buf();
     }
     central_root.join(relative)
-}
-
-/// Join `root` and `path`, refusing the result when any existing ancestor
-/// component is a symlink (in-tree symlinks are never followed, `spec.md` §1/§6).
-/// Missing components stay lexical.
-pub fn confine_host(root: &Path, path: &CanonicalPath) -> Result<PathBuf, PathError> {
-    let relative = path.as_str().trim_start_matches('/');
-    if relative.is_empty() {
-        return Ok(root.to_path_buf());
-    }
-    let mut current = root.to_path_buf();
-    let parts: Vec<&str> = relative
-        .split('/')
-        .filter(|part| !part.is_empty())
-        .collect();
-    for (i, part) in parts.iter().enumerate() {
-        let next = current.join(part);
-        if i + 1 == parts.len() {
-            return Ok(next);
-        }
-        match fs::symlink_metadata(&next) {
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                let mut host = next;
-                for rest in &parts[i + 1..] {
-                    host.push(rest);
-                }
-                return Ok(host);
-            }
-            Err(_) => return Err(PathError::EscapesRoot),
-            Ok(meta) if meta.file_type().is_symlink() => return Err(PathError::EscapesRoot),
-            Ok(_) => current = next,
-        }
-    }
-    Ok(current)
 }
 
 pub fn strip_central(
@@ -372,52 +439,6 @@ pub fn is_case_insensitive_path(path: &Path) -> bool {
     }
 }
 
-/// Resolve `path` under `root`, preserving the actual on-disk spelling of any
-/// existing component whose NFC form matches (e.g. an NFD filename on APFS/HFS+).
-/// Refuses symlinked ancestors just like [`confine_host`].
-pub fn resolve_disk_spelling(root: &Path, path: &CanonicalPath) -> Result<PathBuf, PathError> {
-    if path.as_str().is_ascii() {
-        return confine_host(root, path);
-    }
-    let relative = path.as_str().trim_start_matches('/');
-    if relative.is_empty() {
-        return Ok(root.to_path_buf());
-    }
-    let parts: Vec<&str> = relative
-        .split('/')
-        .filter(|part| !part.is_empty())
-        .collect();
-    let mut current = root.to_path_buf();
-    let mut dir_exists = true;
-    for (i, part) in parts.iter().enumerate() {
-        let on_disk_name = if dir_exists && !part.is_ascii() {
-            find_nfc_matching_entry(&current, part)
-        } else {
-            None
-        };
-        let next = match on_disk_name {
-            Some(os_name) => current.join(os_name),
-            None => current.join(part),
-        };
-        if i + 1 == parts.len() {
-            return Ok(next);
-        }
-        match fs::symlink_metadata(&next) {
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                dir_exists = false;
-                current = next;
-            }
-            Err(_) => return Err(PathError::EscapesRoot),
-            Ok(meta) if meta.file_type().is_symlink() => return Err(PathError::EscapesRoot),
-            Ok(meta) => {
-                dir_exists = meta.is_dir();
-                current = next;
-            }
-        }
-    }
-    Ok(current)
-}
-
 fn find_nfc_matching_entry(dir: &Path, nfc_target: &str) -> Option<std::ffi::OsString> {
     let rd = fs::read_dir(dir).ok()?;
     for entry in rd.flatten() {
@@ -467,6 +488,9 @@ pub fn find_on_disk_case_collision(
             };
             let nfc_name = normalize_nfc(name);
             if nfc_name.as_ref() == part {
+                if entry.file_type().is_ok_and(|ft| ft.is_symlink()) {
+                    return Ok(None);
+                }
                 exact_match = Some(os_name);
                 break;
             }

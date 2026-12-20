@@ -1,9 +1,7 @@
-use std::path::Path;
-
 use crate::hashing::HashPlan;
 use crate::index;
 use crate::meta::{self, FileMetadata};
-use crate::path::{CanonicalPath, canonical_to_host, strip_central};
+use crate::path::{CanonicalPath, join_central, strip_central};
 use crate::storage::CheckoutId;
 
 use super::roster::Origin;
@@ -60,9 +58,7 @@ impl Master {
         if from_reserved {
             return self.note_changed(to);
         }
-        let host_from = canonical_to_host(&self.central_root, &from);
-        let from_present =
-            meta::still_present(&host_from).map_err(MasterError::io(&host_from))?;
+        let from_present = self.still_present_central(&from)?;
         if to_reserved {
             if from_present {
                 return self.note_changed(from);
@@ -81,10 +77,12 @@ impl Master {
             }
             return Ok(plan);
         };
-        let host_to = canonical_to_host(&self.central_root, &to);
-        let found = match meta::collect_for_rescan_status(&host_to, Some(&from_previous))
-            .map_err(MasterError::io(&host_to))?
-        {
+        let collected = match self.central_host(&to) {
+            Some(host_to) => meta::collect_for_rescan_status(&host_to, Some(&from_previous))
+                .map_err(MasterError::io(&host_to))?,
+            None => meta::Collected::Absent,
+        };
+        let found = match collected {
             meta::Collected::Present(found) => found,
             meta::Collected::Absent => {
                 if from_present {
@@ -98,7 +96,7 @@ impl Master {
         let same_content =
             found.kind() == from_previous.kind() && found.content() == from_previous.content();
         let dir_matches = if from_present && found.is_dir() {
-            found == from_previous && self.dir_index_matches_disk(&from, &host_to)?
+            found == from_previous && self.dir_index_matches_disk(&from, &to)?
         } else {
             true
         };
@@ -126,7 +124,7 @@ impl Master {
     fn dir_index_matches_disk(
         &self,
         from: &CanonicalPath,
-        to_host: &Path,
+        to: &CanonicalPath,
     ) -> Result<bool, MasterError> {
         let indexed = self
             .store
@@ -137,7 +135,10 @@ impl Master {
                 continue;
             }
             let rel = strip_central(from, &entry_path)?;
-            let child_host = canonical_to_host(to_host, &rel);
+            let target = join_central(to, rel.as_str().trim_start_matches('/'))?;
+            let Some(child_host) = self.central_host(&target) else {
+                return Ok(false);
+            };
             match meta::inspect_for_hash(&child_host, Some(&indexed_meta))
                 .map_err(MasterError::io(&child_host))?
             {

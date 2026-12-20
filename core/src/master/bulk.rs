@@ -1,10 +1,8 @@
-use std::path::PathBuf;
-
 use crate::apply;
 use crate::cdc::{self, BlobManifest, ChunkHash, ChunkRef, FastCdc, PartBuilder};
 use crate::hash::ContentHash;
 use crate::meta::EntryKind;
-use crate::path::{CanonicalPath, canonical_to_host};
+use crate::path::{CanonicalPath, HostPath};
 use crate::protocol::{BulkHeader, ProtocolMessage};
 use crate::storage::CheckoutId;
 use crate::transfer::{FulfillJob, ReceiveBulkJob, ReceiveBulkOutcome, ReceiveBulkPlan};
@@ -143,9 +141,10 @@ impl Master {
                 .acl_for_public_key(&peer)
                 .is_some_and(|acl| acl.allows_central(hint))
             {
-                let host = canonical_to_host(&self.central_root, hint);
-                part.fill_from_basis(&[host])
-                    .map_err(MasterError::io(&self.central_root))?;
+                if let Some(host) = self.central_host(hint) {
+                    part.fill_from_basis(&[host])
+                        .map_err(MasterError::io(&self.central_root))?;
+                }
             }
         }
         if part.is_complete() {
@@ -238,7 +237,9 @@ impl Master {
             .find_paths_by_content_hash(&CheckoutId::master(), content_hash)
             .map_err(MasterError::index)?;
         for path in paths {
-            let host = canonical_to_host(&self.central_root, &path);
+            let Some(host) = self.central_host(&path) else {
+                continue;
+            };
             if apply::content_matches(&host, content_hash).map_err(MasterError::io(&host))? {
                 return Ok(true);
             }
@@ -258,7 +259,9 @@ impl Master {
             .find_paths_by_content_hash(&CheckoutId::master(), want_hash)
             .map_err(MasterError::index)?;
         for path in paths {
-            let host = canonical_to_host(&self.central_root, &path);
+            let Some(host) = self.central_host(&path) else {
+                continue;
+            };
             if let Some(source) =
                 apply::stage_verified_from_path(&self.central_root, &host, kind, want_hash)?
             {
@@ -275,7 +278,7 @@ impl Master {
         &self,
         peer: &[u8; 32],
         content_hash: ContentHash,
-    ) -> Result<Vec<PathBuf>, MasterError> {
+    ) -> Result<Vec<HostPath>, MasterError> {
         let Some(acl) = self.cfg.acl_for_public_key(peer) else {
             return Ok(Vec::new());
         };
@@ -286,7 +289,7 @@ impl Master {
         Ok(paths
             .into_iter()
             .filter(|p| acl.allows_central(p))
-            .map(|p| canonical_to_host(&self.central_root, &p))
+            .filter_map(|p| self.central_host(&p))
             .collect())
     }
 }

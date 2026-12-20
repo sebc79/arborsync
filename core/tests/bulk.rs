@@ -179,9 +179,9 @@ fn fastcdc_streaming_handles_over_50mib_without_full_file_buffer() {
     // Also verify FulfillJob uses BulkSource::FileChunks (streaming, not Bytes) for regular files.
     let dir = tempfile::tempdir().unwrap();
     let sample = pseudo_random_bytes(512 * 1024, 0xBEEF);
-    let fpath = dir.path().join("stream.bin");
+    let fpath = arborsync_core::HostPath::resolve(dir.path(), &p("/stream.bin")).unwrap();
     fs::write(&fpath, &sample).unwrap();
-    let m = FastCdc::default().chunk_file(&fpath).unwrap();
+    let m = FastCdc::default().chunk_file(fpath.as_path()).unwrap();
     let job = FulfillJob {
         content_hash: m.content_hash,
         missing: vec![m.chunks[0].hash],

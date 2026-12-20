@@ -2,7 +2,7 @@ use std::path::Path;
 
 use arborsync_core::hash::ContentHash;
 use arborsync_core::path::{
-    CanonicalPath, EntryName, PathError, RESERVED_CONFLICTS, RESERVED_TMP, canonical_to_host,
+    CanonicalPath, EntryName, EscapesRoot, HostPath, PathError, RESERVED_CONFLICTS, RESERVED_TMP,
     conflict_sidecar_path, host_to_canonical, is_reserved_root_entry, join_central,
     local_paths_overlap, local_to_canonical, resolve_existing_ancestor, strip_central,
 };
@@ -172,20 +172,34 @@ fn ancestors_walk_root_ward_and_exclude_self() {
 }
 
 #[test]
-fn canonical_to_host_rejoins_the_central_root() {
-    let root = Path::new("/central");
-    assert_eq!(
-        canonical_to_host(root, &p("/src/foo.rs")),
-        Path::new("/central/src/foo.rs")
-    );
-    assert_eq!(canonical_to_host(root, &p("/")), Path::new("/central"));
-}
+fn host_path_resolve_rejoins_and_refuses_symlinked_ancestors() {
+    let tmp = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("secret.txt"), b"outside").unwrap();
+    std::os::unix::fs::symlink(outside.path(), tmp.path().join("link_dir")).unwrap();
 
-#[test]
-fn canonical_to_host_round_trips_host_to_canonical() {
-    let root = Path::new("/central");
-    let host = canonical_to_host(root, &p("/src/foo.rs"));
-    assert_eq!(host_to_canonical(root, &host).unwrap(), p("/src/foo.rs"));
+    assert_eq!(
+        HostPath::resolve(tmp.path(), &p("/")).unwrap().as_path(),
+        tmp.path()
+    );
+    let leaf_sym = HostPath::resolve(tmp.path(), &p("/link_dir")).unwrap();
+    assert_eq!(leaf_sym.as_path(), tmp.path().join("link_dir"));
+    assert_eq!(
+        host_to_canonical(tmp.path(), leaf_sym.as_path()).unwrap(),
+        p("/link_dir")
+    );
+    assert_eq!(
+        HostPath::resolve(tmp.path(), &p("/link_dir/secret.txt")).unwrap_err(),
+        EscapesRoot
+    );
+    assert_eq!(
+        HostPath::resolve(tmp.path(), &p("/link_dir/missing/leaf.txt")).unwrap_err(),
+        EscapesRoot
+    );
+    assert_eq!(
+        HostPath::resolve_in_checkout(tmp.path(), &p("/src"), &p("/docs/a")).unwrap_err(),
+        EscapesRoot
+    );
 }
 
 #[test]
@@ -297,7 +311,7 @@ fn resolve_existing_ancestor_detects_overlap_across_symlinked_parent_for_missing
 fn nfc_normalization_and_case_folding_helpers() {
     use arborsync_core::path::{
         find_on_disk_case_collision, fold_case_nfc, host_to_canonical, is_case_insensitive_path,
-        normalize_nfc, resolve_disk_spelling,
+        normalize_nfc,
     };
 
     let nfd = "cafe\u{0301}.txt";
@@ -330,9 +344,9 @@ fn nfc_normalization_and_case_folding_helpers() {
     let canon = host_to_canonical(tmp.path(), &nfd_host).unwrap();
     assert_eq!(canon.as_str(), format!("/{nfc}"));
 
-    // resolve_disk_spelling preserves the existing on-disk spelling (NFD or NFC).
-    let resolved = resolve_disk_spelling(tmp.path(), &canon).unwrap();
-    assert!(resolved.exists());
+    // HostPath::resolve preserves the existing on-disk spelling (NFD or NFC).
+    let resolved = HostPath::resolve(tmp.path(), &canon).unwrap();
+    assert!(resolved.as_path().exists());
     assert_eq!(std::fs::read(&resolved).unwrap(), b"espresso");
 
     // find_on_disk_case_collision detects README vs readme.

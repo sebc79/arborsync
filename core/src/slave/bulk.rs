@@ -5,7 +5,7 @@ use crate::apply;
 use crate::cdc::{BlobManifest, ChunkHash, ChunkRef, PartBuilder, StagedPart};
 use crate::hash::ContentHash;
 use crate::meta::{EntryKind, FileMetadata};
-use crate::path::CanonicalPath;
+use crate::path::{CanonicalPath, HostPath};
 use crate::protocol::{BulkHeader, ProtocolMessage, TransferId};
 use crate::transfer::{FulfillJob, ReceiveBulkJob, ReceiveBulkOutcome, ReceiveBulkPlan};
 
@@ -242,7 +242,7 @@ impl Slave {
             chunks,
         };
         let stage_root = dl.stage_root.clone();
-        let basis_paths: Vec<PathBuf> = dl
+        let basis_paths: Vec<HostPath> = dl
             .waiters
             .iter()
             .filter(|w| w.new.kind() == EntryKind::File)
@@ -342,7 +342,7 @@ impl Slave {
         let fallback_root = job
             .sources
             .first()
-            .cloned()
+            .map(|p| p.as_path().to_path_buf())
             .unwrap_or_else(|| PathBuf::from("."));
         match job
             .into_bulk_or_control()
@@ -385,7 +385,7 @@ impl Slave {
     pub(super) fn local_blob_sources(
         &self,
         content_hash: ContentHash,
-    ) -> Result<Vec<PathBuf>, SlaveError> {
+    ) -> Result<Vec<HostPath>, SlaveError> {
         let mut sources = Vec::new();
         let mut seen = HashSet::new();
 
@@ -414,14 +414,6 @@ impl Slave {
             }
         }
         Ok(sources)
-    }
-
-    pub fn bulk_host(
-        &self,
-        checkout_id: &str,
-        path: &CanonicalPath,
-    ) -> Result<PathBuf, SlaveError> {
-        self.host_for(checkout_id, path)
     }
 
     /// Track a pending inbound install waiting on `want_hash`.

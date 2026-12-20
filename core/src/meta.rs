@@ -2,12 +2,13 @@ use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::hash::ContentHash;
+use crate::path::HostPath;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -524,7 +525,7 @@ pub(crate) fn is_absent_err(err: &io::Error) -> bool {
         || err.raw_os_error() == Some(libc::ENOTDIR)
 }
 
-pub(crate) fn probe_presence(host: &Path) -> io::Result<PathPresence> {
+pub(crate) fn probe_presence(host: &HostPath) -> io::Result<PathPresence> {
     match fs::symlink_metadata(host) {
         Ok(_) => Ok(PathPresence::Here),
         Err(err) if is_absent_err(&err) => Ok(PathPresence::Gone),
@@ -533,12 +534,12 @@ pub(crate) fn probe_presence(host: &Path) -> io::Result<PathPresence> {
     }
 }
 
-pub(crate) fn still_present(host: &Path) -> io::Result<bool> {
+pub(crate) fn still_present(host: &HostPath) -> io::Result<bool> {
     match probe_presence(host)? {
         PathPresence::Here => Ok(true),
         PathPresence::Gone => Ok(false),
         PathPresence::Unreadable => {
-            log::warn!("keeping {}: permission denied", host.display());
+            log::warn!("keeping {}: permission denied", host.as_path().display());
             Ok(true)
         }
     }
@@ -573,7 +574,7 @@ impl StatFingerprint {
         }
     }
 
-    pub fn from_path(host: &Path) -> io::Result<Option<Self>> {
+    pub fn from_path(host: &HostPath) -> io::Result<Option<Self>> {
         match fs::symlink_metadata(host) {
             Ok(md) => Ok(Some(Self::from_metadata(&md))),
             Err(err) if is_absent_err(&err) => Ok(None),
@@ -650,8 +651,8 @@ pub(crate) fn hash_open_file(file: &mut fs::File) -> io::Result<ContentHash> {
 /// Streaming so a large file never lands in memory whole.
 /// Opens with `O_NOFOLLOW | O_NONBLOCK` and verifies `fstat` is a regular file,
 /// so symlinks fail with `ELOOP` and FIFOs never block.
-pub fn hash_file(host: &Path) -> Result<ContentHash, io::Error> {
-    let (mut file, _) = open_regular_nofollow(host)?;
+pub fn hash_file(host: &HostPath) -> Result<ContentHash, io::Error> {
+    let (mut file, _) = open_regular_nofollow(host.as_path())?;
     hash_open_file(&mut file)
 }
 
@@ -660,26 +661,6 @@ pub enum Collected {
     Present(FileMetadata),
     Absent,
     Skipped,
-}
-
-/// Metadata collected with rescan-cache hash reuse (when kind, size, and mtime
-/// match a prior indexed row). Suitable for change detection and rescans, NOT
-/// for authorizing destructive mutations or conflict-preservation bypasses.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CachedMetadata(FileMetadata);
-
-impl CachedMetadata {
-    pub fn new(meta: FileMetadata) -> Self {
-        Self(meta)
-    }
-
-    pub fn as_meta(&self) -> &FileMetadata {
-        &self.0
-    }
-
-    pub fn into_inner(self) -> FileMetadata {
-        self.0
-    }
 }
 
 /// Metadata verified directly against live filesystem bytes (regular files
@@ -769,28 +750,23 @@ impl Observation {
 }
 
 /// Fully observe `host` on disk without ever reusing cached hashes.
-pub fn observe_path(host: &Path) -> Result<Observation, io::Error> {
-    Ok(match collect_from_path_status(host)? {
+pub fn observe_path(host: &HostPath) -> Result<Observation, io::Error> {
+    observe_isolated_path(host.as_path())
+}
+
+/// Fully observe an isolated temp path (under `.arborsync-tmp/`) without reusing cached hashes.
+pub(crate) fn observe_isolated_path(path: &Path) -> Result<Observation, io::Error> {
+    Ok(match collect_raw_with_stat(path)?.0 {
         Collected::Present(meta) => Observation::Present(VerifiedMetadata::from_disk(meta)),
         Collected::Absent => Observation::Absent,
         Collected::Skipped => Observation::Unreadable,
     })
 }
 
-/// Observe `host` using the rescan cache optimization when size and mtime match
-/// `previous`. Returns [`CachedMetadata`] so callers cannot accidentally pass
-/// cached hashes into verified-only destructive code paths.
-pub fn collect_cached(
-    host: &Path,
-    previous: Option<&FileMetadata>,
-) -> Result<Option<CachedMetadata>, io::Error> {
-    Ok(collect_for_rescan(host, previous)?.map(CachedMetadata::new))
-}
-
 /// Read one host path as an index row (`spec.md` §6). `None` for a path
 /// that is gone, for `PermissionDenied`, and for the types the spec skips:
 /// device files, sockets, FIFOs. Symlinks are stored, never followed.
-pub fn collect_from_path(host: &Path) -> Result<Option<FileMetadata>, io::Error> {
+pub fn collect_from_path(host: &HostPath) -> Result<Option<FileMetadata>, io::Error> {
     Ok(match collect_from_path_status(host)? {
         Collected::Present(meta) => Some(meta),
         Collected::Absent | Collected::Skipped => None,
@@ -800,13 +776,13 @@ pub fn collect_from_path(host: &Path) -> Result<Option<FileMetadata>, io::Error>
 /// Stat `host` via `lstat` and return [`DirMetadata`] only when `host` is a
 /// real directory on disk (never following symlinks and never opening/hashing
 /// regular files).
-pub fn collect_dir_metadata(host: &Path) -> Result<Option<DirMetadata>, io::Error> {
+pub fn collect_dir_metadata(host: &HostPath) -> Result<Option<DirMetadata>, io::Error> {
     match fs::symlink_metadata(host) {
         Ok(md) if md.file_type().is_dir() => Ok(Some(DirMetadata::new(mtime_ns(&md), md.mode()))),
         Ok(_) => Ok(None),
         Err(err) if is_absent_err(&err) => Ok(None),
         Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-            log::warn!("skipping {}: permission denied", host.display());
+            log::warn!("skipping {}: permission denied", host.as_path().display());
             Ok(None)
         }
         Err(err) => Err(err),
@@ -815,7 +791,7 @@ pub fn collect_dir_metadata(host: &Path) -> Result<Option<DirMetadata>, io::Erro
 
 /// Like [`collect_from_path`], but distinguishes genuinely absent (`NotFound`)
 /// paths from `PermissionDenied` and skipped special files.
-pub fn collect_from_path_status(host: &Path) -> Result<Collected, io::Error> {
+pub fn collect_from_path_status(host: &HostPath) -> Result<Collected, io::Error> {
     collect_from_path_with_stat(host).map(|(collected, _)| collected)
 }
 
@@ -824,6 +800,12 @@ pub fn collect_from_path_status(host: &Path) -> Result<Collected, io::Error> {
 /// `lstat` so callers can store it alongside the cached hash without a TOCTOU
 /// window.
 pub fn collect_from_path_with_stat(
+    host: &HostPath,
+) -> Result<(Collected, Option<StatFingerprint>), io::Error> {
+    collect_raw_with_stat(host.as_path())
+}
+
+fn collect_raw_with_stat(
     host: &Path,
 ) -> Result<(Collected, Option<StatFingerprint>), io::Error> {
     for attempt in 0..=MAX_COLLECT_RETRIES {
@@ -937,9 +919,67 @@ pub fn collect_from_path_with_stat(
 
 pub enum Inspected {
     Ready(FileMetadata),
-    NeedHash(PathBuf),
+    NeedHash(HostPath),
     Absent,
     Skipped,
+}
+
+fn inspect_inner(
+    host: &HostPath,
+    reuse_file: impl FnOnce(&fs::Metadata, u32, i64) -> Option<FileMetadata>,
+) -> Result<Inspected, io::Error> {
+    let md = match fs::symlink_metadata(host) {
+        Ok(md) => md,
+        Err(err) if is_absent_err(&err) => return Ok(Inspected::Absent),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            log::warn!("skipping {}: permission denied", host.as_path().display());
+            return Ok(Inspected::Skipped);
+        }
+        Err(err) => return Err(err),
+    };
+    let mode = md.mode();
+    let file_mtime_ns = mtime_ns(&md);
+    let ft = md.file_type();
+    if ft.is_dir() {
+        return Ok(Inspected::Ready(FileMetadata::directory(
+            file_mtime_ns,
+            mode,
+        )));
+    }
+    if ft.is_symlink() {
+        return match fs::read_link(host) {
+            Ok(target) => {
+                let bytes = target.as_os_str().as_bytes();
+                Ok(Inspected::Ready(FileMetadata::symlink(
+                    bytes.len() as u64,
+                    file_mtime_ns,
+                    SYMLINK_MODE,
+                    hash_bytes(bytes),
+                )))
+            }
+            Err(err) if is_absent_err(&err) => Ok(Inspected::Absent),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                log::warn!("skipping {}: permission denied", host.as_path().display());
+                Ok(Inspected::Skipped)
+            }
+            Err(err) if err.raw_os_error() == Some(libc::EINVAL) => {
+                Ok(match collect_from_path_status(host)? {
+                    Collected::Present(meta) => Inspected::Ready(meta),
+                    Collected::Absent => Inspected::Absent,
+                    Collected::Skipped => Inspected::Skipped,
+                })
+            }
+            Err(err) => Err(err),
+        };
+    }
+    if !ft.is_file() {
+        log::warn!("skipping special file {}", host.as_path().display());
+        return Ok(Inspected::Skipped);
+    }
+    if let Some(reused) = reuse_file(&md, mode, file_mtime_ns) {
+        return Ok(Inspected::Ready(reused));
+    }
+    Ok(Inspected::NeedHash(host.clone()))
 }
 
 /// Stat, directory, and symlink using a stored [`StatFingerprint`] and
@@ -948,65 +988,20 @@ pub enum Inspected {
 /// matches `stat` exactly AND neither `mtime_ns` nor `ctime_ns` is at or after
 /// `observed_at_ns`. Otherwise returns [`Inspected::NeedHash`].
 pub fn inspect_for_hash_with_stat(
-    host: &Path,
+    host: &HostPath,
     previous: Option<&FileMetadata>,
     stat: Option<(StatFingerprint, i64)>,
 ) -> Result<Inspected, io::Error> {
-    let md = match fs::symlink_metadata(host) {
-        Ok(md) => md,
-        Err(err) if is_absent_err(&err) => return Ok(Inspected::Absent),
-        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-            log::warn!("skipping {}: permission denied", host.display());
-            return Ok(Inspected::Skipped);
-        }
-        Err(err) => return Err(err),
-    };
-    let mode = md.mode();
-    let file_mtime_ns = mtime_ns(&md);
-    let ft = md.file_type();
-    if ft.is_dir() {
-        return Ok(Inspected::Ready(FileMetadata::directory(
-            file_mtime_ns,
-            mode,
-        )));
-    }
-    if ft.is_symlink() {
-        return match fs::read_link(host) {
-            Ok(target) => {
-                let bytes = target.as_os_str().as_bytes();
-                Ok(Inspected::Ready(FileMetadata::symlink(
-                    bytes.len() as u64,
-                    file_mtime_ns,
-                    SYMLINK_MODE,
-                    hash_bytes(bytes),
-                )))
-            }
-            Err(err) if is_absent_err(&err) => Ok(Inspected::Absent),
-            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-                log::warn!("skipping {}: permission denied", host.display());
-                Ok(Inspected::Skipped)
-            }
-            Err(err) if err.raw_os_error() == Some(libc::EINVAL) => {
-                Ok(match collect_from_path_status(host)? {
-                    Collected::Present(meta) => Inspected::Ready(meta),
-                    Collected::Absent => Inspected::Absent,
-                    Collected::Skipped => Inspected::Skipped,
-                })
-            }
-            Err(err) => Err(err),
+    inspect_inner(host, |md, mode, _| {
+        let (Some(FileMetadata::File(prev)), Some((prev_fp, observed_at_ns))) = (previous, stat)
+        else {
+            return None;
         };
-    }
-    if !ft.is_file() {
-        log::warn!("skipping special file {}", host.display());
-        return Ok(Inspected::Skipped);
-    }
-    if let (Some(FileMetadata::File(prev)), Some((prev_fp, observed_at_ns))) = (previous, stat) {
-        let current_fp = StatFingerprint::from_metadata(&md);
-        if prev_fp.matches_clean(&current_fp, observed_at_ns) {
-            return Ok(Inspected::Ready(prev.with_mode(mode).into_file_metadata()));
-        }
-    }
-    Ok(Inspected::NeedHash(host.to_path_buf()))
+        let current_fp = StatFingerprint::from_metadata(md);
+        prev_fp
+            .matches_clean(&current_fp, observed_at_ns)
+            .then(|| prev.with_mode(mode).into_file_metadata())
+    })
 }
 
 /// Stat, directory, and symlink. A regular file whose mtime, size, and kind
@@ -1014,70 +1009,22 @@ pub fn inspect_for_hash_with_stat(
 /// directories always re-collect (symlink target read is cheap). A file miss
 /// is `NeedHash`.
 pub fn inspect_for_hash(
-    host: &Path,
+    host: &HostPath,
     previous: Option<&FileMetadata>,
 ) -> Result<Inspected, io::Error> {
-    let md = match fs::symlink_metadata(host) {
-        Ok(md) => md,
-        Err(err) if is_absent_err(&err) => return Ok(Inspected::Absent),
-        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-            log::warn!("skipping {}: permission denied", host.display());
-            return Ok(Inspected::Skipped);
-        }
-        Err(err) => return Err(err),
-    };
-    let mode = md.mode();
-    let file_mtime_ns = mtime_ns(&md);
-    let ft = md.file_type();
-    if ft.is_dir() {
-        return Ok(Inspected::Ready(FileMetadata::directory(
-            file_mtime_ns,
-            mode,
-        )));
-    }
-    if ft.is_symlink() {
-        return match fs::read_link(host) {
-            Ok(target) => {
-                let bytes = target.as_os_str().as_bytes();
-                Ok(Inspected::Ready(FileMetadata::symlink(
-                    bytes.len() as u64,
-                    file_mtime_ns,
-                    SYMLINK_MODE,
-                    hash_bytes(bytes),
-                )))
-            }
-            Err(err) if is_absent_err(&err) => Ok(Inspected::Absent),
-            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-                log::warn!("skipping {}: permission denied", host.display());
-                Ok(Inspected::Skipped)
-            }
-            Err(err) if err.raw_os_error() == Some(libc::EINVAL) => {
-                Ok(match collect_from_path_status(host)? {
-                    Collected::Present(meta) => Inspected::Ready(meta),
-                    Collected::Absent => Inspected::Absent,
-                    Collected::Skipped => Inspected::Skipped,
-                })
-            }
-            Err(err) => Err(err),
+    inspect_inner(host, |md, mode, file_mtime_ns| {
+        let Some(FileMetadata::File(prev)) = previous else {
+            return None;
         };
-    }
-    if !ft.is_file() {
-        log::warn!("skipping special file {}", host.display());
-        return Ok(Inspected::Skipped);
-    }
-    let size = md.len();
-    if let Some(FileMetadata::File(prev)) = previous {
-        if prev.size() == size && prev.mtime_ns() == file_mtime_ns {
-            return Ok(Inspected::Ready(prev.with_mode(mode).into_file_metadata()));
-        }
-    }
-    Ok(Inspected::NeedHash(host.to_path_buf()))
+        (prev.size() == md.len() && prev.mtime_ns() == file_mtime_ns)
+            .then(|| prev.with_mode(mode).into_file_metadata())
+    })
 }
 
 /// Like [`collect_for_rescan`], preserving whether a missing result was
 /// `NotFound` (`Absent`) or `PermissionDenied`/special (`Skipped`).
 pub fn collect_for_rescan_status(
-    host: &Path,
+    host: &HostPath,
     previous: Option<&FileMetadata>,
 ) -> Result<Collected, io::Error> {
     match inspect_for_hash(host, previous)? {
@@ -1092,7 +1039,7 @@ pub fn collect_for_rescan_status(
 /// mtime match (`spec.md` §6 / §7). Mode is not a miss. Missing row or a
 /// miss falls through to [`collect_from_path`].
 pub fn collect_for_rescan(
-    host: &Path,
+    host: &HostPath,
     previous: Option<&FileMetadata>,
 ) -> Result<Option<FileMetadata>, io::Error> {
     Ok(match collect_for_rescan_status(host, previous)? {
@@ -1104,11 +1051,16 @@ pub fn collect_for_rescan(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::path::CanonicalPath;
+
+    fn hp(root: &Path, rel: &str) -> HostPath {
+        HostPath::resolve(root, &CanonicalPath::parse(rel).unwrap()).unwrap()
+    }
 
     #[test]
     fn inspect_re_reads_symlink_when_size_and_mtime_match() {
         let dir = tempfile::tempdir().unwrap();
-        let link = dir.path().join("alias");
+        let link = hp(dir.path(), "/alias");
         std::os::unix::fs::symlink("first-target", &link).unwrap();
         let first = collect_from_path(&link).unwrap().unwrap();
         std::fs::remove_file(&link).unwrap();
@@ -1132,7 +1084,7 @@ mod tests {
     fn hash_file_on_symlink_fails_with_os_eloop() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("target.txt");
-        let link = dir.path().join("link.txt");
+        let link = hp(dir.path(), "/link.txt");
         fs::write(&target, b"target-bytes").unwrap();
         std::os::unix::fs::symlink(&target, &link).unwrap();
         let err = hash_file(&link).expect_err("hash_file must not follow symlinks");
@@ -1142,7 +1094,7 @@ mod tests {
     #[test]
     fn symlink_mode_is_canonical_0120777_in_collect_and_inspect() {
         let dir = tempfile::tempdir().unwrap();
-        let link = dir.path().join("sym");
+        let link = hp(dir.path(), "/sym");
         std::os::unix::fs::symlink("some-target", &link).unwrap();
 
         let collected = collect_from_path(&link).unwrap().unwrap();
@@ -1242,9 +1194,9 @@ mod tests {
 
         // collect_dir_metadata returns Some only for real dirs, never symlinks-to-dir or files.
         let tmp = tempfile::tempdir().unwrap();
-        let real_dir = tmp.path().join("real");
-        let link_to_dir = tmp.path().join("link_to_dir");
-        let regular = tmp.path().join("file");
+        let real_dir = hp(tmp.path(), "/real");
+        let link_to_dir = hp(tmp.path(), "/link_to_dir");
+        let regular = hp(tmp.path(), "/file");
         fs::create_dir(&real_dir).unwrap();
         std::os::unix::fs::symlink(&real_dir, &link_to_dir).unwrap();
         fs::write(&regular, b"hi").unwrap();
@@ -1253,7 +1205,7 @@ mod tests {
         assert_eq!(got.mode() & !PERM_BITS, DIR_TYPE_BIT);
         assert_eq!(collect_dir_metadata(&link_to_dir).unwrap(), None);
         assert_eq!(collect_dir_metadata(&regular).unwrap(), None);
-        assert_eq!(collect_dir_metadata(&tmp.path().join("missing")).unwrap(), None);
+        assert_eq!(collect_dir_metadata(&hp(tmp.path(), "/missing")).unwrap(), None);
     }
 
     #[test]
@@ -1451,7 +1403,7 @@ mod tests {
 
         // On-disk test: rewrite same-size file and restore exact same mtime.
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("f.txt");
+        let path = hp(dir.path(), "/f.txt");
         fs::write(&path, b"aaaa").unwrap();
         let (Collected::Present(first_meta), Some(first_fp)) =
             collect_from_path_with_stat(&path).unwrap()
