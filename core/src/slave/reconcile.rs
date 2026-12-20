@@ -5,7 +5,7 @@ use crate::hash::ContentHash;
 use crate::hashing::{HashKey, HashNeed, HashPlan};
 use crate::index;
 use crate::merkle::file_node;
-use crate::meta::{self, FileMetadata, Inspected, Observation, StatFingerprint};
+use crate::meta::{self, FileMetadata, InspectedStat, Observation, StatFingerprint};
 use crate::observe::{
     Observation as LocalObservation, ObservationOutcome, RescanStat, RescanStated, STEP_BUDGET,
 };
@@ -467,16 +467,16 @@ impl Slave {
             return Ok(None);
         };
         let prev = self.meta_row(checkout_id, path)?;
-        match meta::inspect_for_hash_with_stat(
+        match meta::inspect_stat(
             &host,
             prev.as_ref().map(|r| &r.meta),
             prev.as_ref().and_then(crate::storage::MetaRow::stat_pair),
         )
         .map_err(SlaveError::io(&host))?
         {
-            Inspected::Absent | Inspected::Skipped => Ok(None),
-            Inspected::Ready(meta) => Ok(Some(meta)),
-            Inspected::NeedHash(_) => match self.observe_live(checkout_id, path)? {
+            InspectedStat::Absent | InspectedStat::Skipped => Ok(None),
+            InspectedStat::Ready(meta, _) => Ok(Some(meta)),
+            InspectedStat::NeedHash { .. } => match self.observe_live(checkout_id, path)? {
                 Observation::Absent => Ok(None),
                 Observation::Unreadable => Err(self.unreadable_err(checkout_id, path)?),
                 Observation::Present(v) => Ok(Some(v.as_meta().clone())),

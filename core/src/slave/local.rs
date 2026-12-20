@@ -257,28 +257,12 @@ impl Slave {
                 out.push(commit);
                 continue;
             }
-            let pending = super::bulk::PendingUpload { checkout_id: checkout_id.clone(), path: path.clone(), transfer_id, commit };
-            if let Some(queue) = self.pending_uploads.get_mut(&content_hash) {
-                queue.push(pending);
-                continue;
-            }
-            let manifest = match self.resolve_present_host(&checkout_id, &path)? {
-                Some(host) => crate::cdc::manifest_for_host(&host, content_hash, crate::cdc::FastCdc::default()).map_err(SlaveError::io(&host))?,
-                None => None,
-            };
-            match manifest {
-                Some(manifest) => {
-                    self.pending_uploads.insert(content_hash, vec![pending]);
-                    out.push(ProtocolMessage::BlobOffer {
-                        content_hash: manifest.content_hash, size: manifest.size, chunks: manifest.chunks, hint_path: Some(path),
-                    });
-                }
-                None => {
-                    let _ = self.take_in_flight_op(&checkout_id, transfer_id);
-                    self.mark_dirty(&checkout_id, path, DirtyMode::CHANGED);
-                }
-            }
+            self.queue_upload(
+                content_hash,
+                super::bulk::PendingUpload { checkout_id, path, transfer_id, commit },
+            );
         }
+        self.pump_transfers(&mut out)?;
         Ok(out)
     }
 

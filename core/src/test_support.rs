@@ -276,10 +276,11 @@ impl TestSlave {
     /// Acknowledge any `BlobOffer` messages in `msgs` with `BlobReady` so the
     /// slave releases its upload-then-commit `FileAnnounce`s.
     pub fn settle_offers(&mut self, msgs: Vec<ProtocolMessage>) -> Vec<ProtocolMessage> {
+        let mut queue: VecDeque<ProtocolMessage> = msgs.into();
         let mut out = Vec::new();
-        for msg in msgs {
+        while let Some(msg) = queue.pop_front() {
             if let ProtocolMessage::BlobOffer { content_hash, .. } = msg {
-                out.extend(self.send(ProtocolMessage::BlobReady { content_hash }));
+                queue.extend(self.send(ProtocolMessage::BlobReady { content_hash }));
             } else {
                 out.push(msg);
             }
@@ -360,8 +361,9 @@ impl TestSlave {
         let SlaveReply::Send(msgs) = reply else {
             return Ok(reply);
         };
+        let mut queue: VecDeque<ProtocolMessage> = msgs.into();
         let mut out = Vec::new();
-        for item in msgs {
+        while let Some(item) = queue.pop_front() {
             if let ProtocolMessage::NeedBlob { content_hash } = item {
                 if let Some(body) = self.bodies.get(&content_hash).map(|b| b.to_vec()) {
                     let manifest = FastCdc::default().chunk_bytes(&body);
@@ -381,12 +383,12 @@ impl TestSlave {
                                     crate::transfer::fulfill_bytes(content_hash, &body, &missing)
                                 {
                                     match self.inner.apply_bulk(xfer.header, &xfer.body)? {
-                                        SlaveReply::Send(more) => out.extend(more),
+                                        SlaveReply::Send(more) => queue.extend(more),
                                         other => return Ok(other),
                                     }
                                 }
                             } else {
-                                out.push(m);
+                                queue.push_back(m);
                             }
                         }
                     }

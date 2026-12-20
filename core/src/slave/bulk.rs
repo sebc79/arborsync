@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 
 use crate::apply;
@@ -11,6 +11,33 @@ use crate::transfer::{FulfillJob, ReceiveBulkJob, ReceiveBulkOutcome, ReceiveBul
 
 use super::cycle::DirtyMode;
 use super::{Reply, SidecarPolicy, Slave, SlaveError, SlaveStep};
+
+const MAX_IN_FLIGHT_BLOBS: usize = 64;
+
+/// Per-direction bounded transfer pacing window (`active.len() <= MAX_IN_FLIGHT_BLOBS`).
+#[derive(Default)]
+pub(super) struct BlobWindow {
+    active: HashSet<ContentHash>,
+    queued: VecDeque<ContentHash>,
+}
+
+impl BlobWindow {
+    fn push(&mut self, h: ContentHash) { self.queued.push_back(h); }
+    fn finish(&mut self, h: &ContentHash) { self.active.remove(h); }
+    fn pop_slot(&mut self) -> Option<ContentHash> {
+        (self.active.len() < MAX_IN_FLIGHT_BLOBS).then(|| self.queued.pop_front()).flatten()
+    }
+    fn activate(&mut self, h: ContentHash) -> bool { self.active.insert(h) }
+    fn is_active(&self, h: &ContentHash) -> bool { self.active.contains(h) }
+    fn retain(&mut self, mut keep: impl FnMut(&ContentHash) -> bool) {
+        self.active.retain(|h| keep(h));
+        self.queued.retain(|h| keep(h));
+    }
+    fn clear(&mut self) {
+        self.active.clear();
+        self.queued.clear();
+    }
+}
 
 pub(super) struct PendingUpload {
     pub checkout_id: String,
@@ -126,8 +153,9 @@ impl Slave {
 
     fn install_staged_part(&mut self, part: StagedPart) -> Result<Reply, SlaveError> {
         let content_hash = part.content_hash();
+        self.download_window.finish(&content_hash);
         let Some(dl) = self.pending_downloads.remove(&content_hash) else {
-            return Ok(Reply::Send(Vec::new()));
+            return Ok(Reply::Send(self.advance_cycles_to_pending()?));
         };
         let mut active_waiters = Vec::with_capacity(dl.waiters.len());
         for waiter in dl.waiters {
@@ -209,6 +237,7 @@ impl Slave {
     }
 
     fn fail_pending_download(&mut self, content_hash: ContentHash) -> Vec<String> {
+        self.download_window.finish(&content_hash);
         let mut touched = HashSet::new();
         if let Some(dl) = self.pending_downloads.remove(&content_hash) {
             for waiter in dl.waiters {
@@ -274,15 +303,19 @@ impl Slave {
     }
 
     /// Handle `BlobReady` from master: release all queued upload-then-commit
-    /// `Commit` messages for `content_hash`.
+    /// `Commit` messages for `content_hash` and pump the next queued upload.
     pub(super) fn on_blob_ready(&mut self, content_hash: ContentHash) -> Result<Reply, SlaveError> {
-        let out = self
+        self.upload_window.finish(&content_hash);
+        let mut out: Vec<ProtocolMessage> = self
             .pending_uploads
             .remove(&content_hash)
             .unwrap_or_default()
             .into_iter()
             .map(|u| u.commit)
             .collect();
+        if self.pump_transfers(&mut out)? {
+            out.extend(self.advance_cycles_to_pending()?);
+        }
         Ok(Reply::Send(out))
     }
 
@@ -359,6 +392,7 @@ impl Slave {
     }
 
     pub(super) fn abort_pending_uploads(&mut self, content_hash: ContentHash) {
+        self.upload_window.finish(&content_hash);
         for u in self.pending_uploads.remove(&content_hash).unwrap_or_default() {
             if let Some((ck, commit)) = self.take_in_flight_op(&u.checkout_id, u.transfer_id) {
                 for entry in commit.ops {
@@ -456,8 +490,51 @@ impl Slave {
         Ok(sources)
     }
 
-    /// Track a pending inbound install waiting on `want_hash`.
-    /// Returns `true` if this is the first waiter for `want_hash` (caller should send `NeedBlob`).
+    pub(super) fn queue_upload(&mut self, content_hash: ContentHash, pending: PendingUpload) {
+        if let Some(queue) = self.pending_uploads.get_mut(&content_hash) {
+            queue.push(pending);
+        } else {
+            self.pending_uploads.insert(content_hash, vec![pending]);
+            self.upload_window.push(content_hash);
+        }
+    }
+
+    /// Emit queued `NeedBlob`s and `BlobOffer`s up to [`MAX_IN_FLIGHT_BLOBS`]
+    /// per direction. Returns `true` if any queued upload vanished and was aborted.
+    pub(super) fn pump_transfers(&mut self, out: &mut Vec<ProtocolMessage>) -> Result<bool, SlaveError> {
+        while let Some(hash) = self.download_window.pop_slot() {
+            if self.pending_downloads.contains_key(&hash) && self.download_window.activate(hash) {
+                out.push(ProtocolMessage::NeedBlob { content_hash: hash });
+            }
+        }
+        let mut aborted = false;
+        while let Some(hash) = self.upload_window.pop_slot() {
+            if self.upload_window.is_active(&hash) { continue; }
+            let Some(ups) = self.pending_uploads.get(&hash) else { continue };
+            if ups.is_empty() { self.pending_uploads.remove(&hash); continue; }
+            let candidates: Vec<_> = ups.iter().map(|u| (u.checkout_id.clone(), u.path.clone())).collect();
+            let mut found = None;
+            for (ck, path) in candidates {
+                if let Some(host) = self.resolve_present_host(&ck, &path)? {
+                    if let Some(m) = crate::cdc::manifest_for_host(&host, hash, crate::cdc::FastCdc::default()).map_err(SlaveError::io(&host))? {
+                        found = Some((m, path));
+                        break;
+                    }
+                }
+            }
+            if let Some((m, path)) = found {
+                self.upload_window.activate(hash);
+                out.push(ProtocolMessage::BlobOffer { content_hash: m.content_hash, size: m.size, chunks: m.chunks, hint_path: Some(path) });
+            } else {
+                self.abort_pending_uploads(hash);
+                aborted = true;
+            }
+        }
+        Ok(aborted)
+    }
+
+    /// Track a pending inbound install waiting on `want_hash` and enqueue its
+    /// `NeedBlob` if not already tracked.
     pub(super) fn track_pending_download(
         &mut self,
         checkout_id: &str,
@@ -465,44 +542,30 @@ impl Slave {
         new: FileMetadata,
         sidecar_policy: SidecarPolicy,
         incoming_seq: Option<u64>,
-    ) -> Result<bool, SlaveError> {
+    ) -> Result<(), SlaveError> {
         self.drop_pending_checkout_path(checkout_id, &path);
         let want_hash = new.content_hash();
         let stage_root = self.checkout(checkout_id)?.local.clone();
         if let Some(ck) = self.checkouts.get_mut(checkout_id) {
             ck.cycle.add_inbound(&path);
         }
-        let waiter = PendingInstall {
-            checkout_id: checkout_id.into(),
-            path,
-            new,
-            sidecar_policy,
-            incoming_seq,
-        };
+        let waiter = PendingInstall { checkout_id: checkout_id.into(), path, new, sidecar_policy, incoming_seq };
         if let Some(dl) = self.pending_downloads.get_mut(&want_hash) {
             dl.waiters.push(waiter);
-            Ok(false)
         } else {
-            self.pending_downloads.insert(
-                want_hash,
-                PendingDownload {
-                    part: None,
-                    stage_root,
-                    waiters: vec![waiter],
-                },
-            );
-            Ok(true)
+            self.pending_downloads.insert(want_hash, PendingDownload { part: None, stage_root, waiters: vec![waiter] });
+            self.download_window.push(want_hash);
         }
+        Ok(())
     }
 
     fn retain_pending(&mut self, drop_uploads: bool, pred: impl Fn(&str, &CanonicalPath) -> bool) {
         let checkouts = &mut self.checkouts;
+        let dl_before = self.pending_downloads.len();
         self.pending_downloads.retain(|_, dl| {
             dl.waiters.retain(|w| {
                 if pred(&w.checkout_id, &w.path) {
-                    if let Some(ck) = checkouts.get_mut(&w.checkout_id) {
-                        ck.cycle.remove_inbound(&w.path);
-                    }
+                    if let Some(ck) = checkouts.get_mut(&w.checkout_id) { ck.cycle.remove_inbound(&w.path); }
                     false
                 } else {
                     true
@@ -510,13 +573,15 @@ impl Slave {
             });
             !dl.waiters.is_empty()
         });
+        if self.pending_downloads.len() < dl_before {
+            self.download_window.retain(|h| self.pending_downloads.contains_key(h));
+        }
         if drop_uploads {
+            let up_before = self.pending_uploads.len();
             self.pending_uploads.retain(|_, uploads| {
                 uploads.retain(|u| {
                     if pred(&u.checkout_id, &u.path) {
-                        if let Some(ck) = checkouts.get_mut(&u.checkout_id) {
-                            let _ = ck.cycle.take_in_flight(u.transfer_id);
-                        }
+                        if let Some(ck) = checkouts.get_mut(&u.checkout_id) { let _ = ck.cycle.take_in_flight(u.transfer_id); }
                         false
                     } else {
                         true
@@ -524,6 +589,9 @@ impl Slave {
                 });
                 !uploads.is_empty()
             });
+            if self.pending_uploads.len() < up_before {
+                self.upload_window.retain(|h| self.pending_uploads.contains_key(h));
+            }
         }
     }
 
@@ -541,7 +609,9 @@ impl Slave {
 
     pub(super) fn clear_all_inflight(&mut self) {
         self.pending_downloads.clear();
+        self.download_window.clear();
         self.pending_uploads.clear();
+        self.upload_window.clear();
         for ck in self.checkouts.values_mut() {
             ck.cycle.clear();
         }

@@ -295,9 +295,13 @@ impl Slave {
     }
 
     pub(super) fn advance_cycles_to_pending(&mut self) -> Result<Vec<crate::protocol::ProtocolMessage>, SlaveError> {
+        let mut out = Vec::new();
+        self.pump_transfers(&mut out)?;
         let plan = self.advance_cycles()?;
         self.pending_hash.extend(plan.hash);
-        Ok(plan.send)
+        out.extend(plan.send);
+        self.pump_transfers(&mut out)?;
+        Ok(out)
     }
 
     pub(super) fn advance_cycles(&mut self) -> Result<HashPlan, SlaveError> {

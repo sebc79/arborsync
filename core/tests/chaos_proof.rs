@@ -24,7 +24,7 @@ use arborsync_core::master::{Master, MasterStep, Reply as MasterReply, recompute
 use arborsync_core::merkle::{DirChild, dir_node, empty_dir_node, file_node};
 use arborsync_core::meta::{self, EntryKind, FileMetadata, hash_bytes};
 use arborsync_core::path::{
-    CanonicalPath, EntryName, HostPath, RESERVED_CONFLICTS, RESERVED_TMP, canonical_to_host,
+    CanonicalPath, EntryName, HostPath, RESERVED_CONFLICTS, RESERVED_TMP,
     is_reserved_root_entry, join_central, strip_central,
 };
 use arborsync_core::protocol::{
@@ -42,6 +42,11 @@ use filetime::FileTime;
 
 const BOB: [u8; 32] = [0xB2; 32];
 const CAROL: [u8; 32] = [0xC3; 32];
+
+fn canonical_to_host(root: &Path, path: &CanonicalPath) -> PathBuf {
+    let relative = path.as_str().trim_start_matches('/');
+    if relative.is_empty() { root.to_path_buf() } else { root.join(relative) }
+}
 
 #[derive(Clone)]
 struct Rng(u64);
@@ -2344,4 +2349,76 @@ fn review4_probe_atomic_save_no_extra_bulk() {
     assert!(!alice_src.join(".notes.md.tmp").exists());
     assert!(collect_sidecar_hashes(&bob_src).is_empty());
     c.assert_tmp_empty("review4_probe_atomic_save_no_extra_bulk");
+}
+
+// ---- fifth-review probes ----
+#[test]
+#[ignore = "fixed in U1: master epoch"]
+fn review5_probe_master_index_reset_seq_restart() {
+    // Simulates a master schema bump / lost index.redb: master_seq restarts from 0 while slaves keep synced_seq.
+    let mut c = review_cluster();
+    for i in 0..50 { c.local_write(Target::Master, &p(&format!("/src/old{i}.txt")), WriteKind::File(b"x")); }
+    for r in 0..300 { c.local_write(Target::Master, &p("/src/churn.txt"), WriteKind::File(format!("r{r}").as_bytes())); }
+    c.quiesce_and_assert_converged(40);
+    eprintln!("PROBE5 seq before reset {:?}", c.master.as_ref().unwrap().master_seq().ok());
+    for node in c.slaves.values_mut() { node.connected = false; node.slave_mut().reset_session_state(); }
+    c.network.clear();
+    drop(c.master.take());
+    drop(c.master_store.take());
+    let _ = fs::remove_file(c.sandbox.master_db());
+    c.master_store = Some(RedbStorage::open(&c.sandbox.master_db()).unwrap());
+    let cfg = LoadedMaster::load(c.sandbox.master_config_path()).unwrap();
+    c.master = Some(Master::open(cfg, c.master_store().clone()).unwrap());
+    c.record_master_committed();
+    c.quiesce_online(20);
+    c.connect_slave(ALICE); c.connect_slave(BOB);
+    c.quiesce_online(40);
+    c.local_write(Target::Master, &p("/src/after_reset.txt"), WriteKind::File(b"new"));
+    c.quiesce_online(40);
+    let bob = c.slave_checkout_paths(BOB, "src").1;
+    let got = fs::read(bob.join("after_reset.txt")).ok();
+    eprintln!("PROBE5 master index reset: master_seq {:?}; bob got new file: {:?}; consistency {:?}", c.master.as_ref().unwrap().master_seq().ok(), got.is_some(), c.check_consistency(false).err());
+    assert!(got.is_some(), "slave ignored changes after master seq restarted");
+}
+
+#[test]
+fn review5_probe_fd_rounds() {
+    let fds = || fs::read_dir("/proc/self/fd").or_else(|_| fs::read_dir("/dev/fd")).map(|r| r.count()).unwrap_or(0);
+    let mut c = review_cluster();
+    c.quiesce_and_assert_converged(20);
+    let base = fds();
+    let mut seen = vec![];
+    for round in 0..4 {
+        for i in 0..100 {
+            c.local_write(Target::Slave(BOB, "src"), &p(&format!("/src/t/r{round}/o{i:03}.o")), WriteKind::File(format!("o{round}-{i}").as_bytes()));
+        }
+        c.quiesce_and_assert_converged(60);
+        let mid = fds();
+        c.local_delete(Target::Slave(BOB, "src"), &p("/src/t"));
+        c.quiesce_and_assert_converged(60);
+        seen.push((mid, fds()));
+    }
+    eprintln!("PROBE5 fds: base {base}, per round (after create, after delete) {seen:?}");
+}
+
+#[test]
+fn review5_probe_fd_peak_storm() {
+    use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
+    let stop = Arc::new(AtomicBool::new(false)); let peak = Arc::new(AtomicUsize::new(0));
+    let (s2, p2) = (stop.clone(), peak.clone());
+    let h = std::thread::spawn(move || { while !s2.load(Ordering::Relaxed) { let n = fs::read_dir("/proc/self/fd").or_else(|_| fs::read_dir("/dev/fd")).map(|r| r.count()).unwrap_or(0); if n > 300 && p2.load(Ordering::Relaxed) < 300 { let mut kinds = std::collections::BTreeMap::<String, usize>::new(); if let Ok(rd) = fs::read_dir("/proc/self/fd") { for e in rd.flatten() { if let Ok(t) = fs::read_link(e.path()) { let s = t.to_string_lossy().to_string(); let k = if s.contains(".part") { "part".into() } else if s.contains(".arborsync-tmp") { "tmp-other".into() } else if s.contains("/central/") || s.contains("/checkouts/") { format!("tree:{}", s.rsplit('.').next().unwrap_or("")) } else { s.split('/').take(3).collect::<Vec<_>>().join("/") }; *kinds.entry(k).or_default() += 1; } } } eprintln!("PROBE5 fd kinds at {n}: {kinds:?}"); } p2.fetch_max(n, Ordering::Relaxed); std::thread::sleep(Duration::from_micros(200)); } });
+    let mut c = review_cluster();
+    c.quiesce_and_assert_converged(20);
+    let mut last = String::new();
+    for n in [100usize, 400, 1200] {
+        peak.store(0, Ordering::Relaxed);
+        for i in 0..n { c.local_write(Target::Slave(BOB, "src"), &p(&format!("/src/s{n}/o{i:04}.o")), WriteKind::File(format!("o{i}").as_bytes())); }
+        c.local_delete(Target::Slave(BOB, "src"), &p("/src/s{n}"));
+        c.quiesce_and_assert_converged(120);
+        let pk = peak.load(Ordering::Relaxed);
+        last.push_str(&format!(" n={n}: peak fds {pk}"));
+        assert!(pk < 150, "FD peak for n={n} exceeded bound 150: {pk}");
+    }
+    stop.store(true, Ordering::Relaxed); h.join().unwrap();
+    eprintln!("PROBE5 fd peak:{last}");
 }

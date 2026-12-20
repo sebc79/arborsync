@@ -744,13 +744,6 @@ impl Observation {
         }
     }
 
-    pub fn into_present(self) -> Option<VerifiedMetadata> {
-        match self {
-            Self::Present(meta) => Some(meta),
-            Self::Absent | Self::Unreadable => None,
-        }
-    }
-
     pub fn as_meta(&self) -> Option<&FileMetadata> {
         self.present().map(VerifiedMetadata::as_meta)
     }
@@ -778,22 +771,6 @@ pub fn collect_from_path(host: &HostPath) -> Result<Option<FileMetadata>, io::Er
         Collected::Present(meta) => Some(meta),
         Collected::Absent | Collected::Skipped => None,
     })
-}
-
-/// Stat `host` via `lstat` and return [`DirMetadata`] only when `host` is a
-/// real directory on disk (never following symlinks and never opening/hashing
-/// regular files).
-pub fn collect_dir_metadata(host: &HostPath) -> Result<Option<DirMetadata>, io::Error> {
-    match fs::symlink_metadata(host) {
-        Ok(md) if md.file_type().is_dir() => Ok(Some(DirMetadata::new(mtime_ns(&md), md.mode()))),
-        Ok(_) => Ok(None),
-        Err(err) if is_absent_err(&err) => Ok(None),
-        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-            log::warn!("skipping {}: permission denied", host.as_path().display());
-            Ok(None)
-        }
-        Err(err) => Err(err),
-    }
 }
 
 /// Like [`collect_from_path`], but distinguishes genuinely absent (`NotFound`)
@@ -924,13 +901,6 @@ fn collect_raw_with_stat(
     Ok((Collected::Skipped, None))
 }
 
-pub enum Inspected {
-    Ready(FileMetadata),
-    NeedHash(HostPath),
-    Absent,
-    Skipped,
-}
-
 pub(crate) enum InspectedStat {
     Ready(FileMetadata, StatFingerprint),
     NeedHash {
@@ -942,20 +912,10 @@ pub(crate) enum InspectedStat {
     Skipped,
 }
 
-impl InspectedStat {
-    fn into_inspected(self) -> Inspected {
-        match self {
-            Self::Ready(meta, _) => Inspected::Ready(meta),
-            Self::NeedHash { host, .. } => Inspected::NeedHash(host),
-            Self::Absent => Inspected::Absent,
-            Self::Skipped => Inspected::Skipped,
-        }
-    }
-}
-
-fn inspect_inner(
+pub(crate) fn inspect_stat(
     host: &HostPath,
-    reuse_file: impl FnOnce(&fs::Metadata, StatFingerprint, u32, i64) -> Option<FileMetadata>,
+    previous: Option<&FileMetadata>,
+    stat: Option<(StatFingerprint, i64)>,
 ) -> Result<InspectedStat, io::Error> {
     let md = match fs::symlink_metadata(host) {
         Ok(md) => md,
@@ -1009,73 +969,18 @@ fn inspect_inner(
         log::warn!("skipping special file {}", host.as_path().display());
         return Ok(InspectedStat::Skipped);
     }
-    if let Some(reused) = reuse_file(&md, fp, mode, file_mtime_ns) {
-        return Ok(InspectedStat::Ready(reused, fp));
+    if let (Some(FileMetadata::File(prev)), Some((prev_fp, observed_at_ns))) = (previous, stat) {
+        if prev_fp.matches_clean(&fp, observed_at_ns) {
+            return Ok(InspectedStat::Ready(
+                prev.with_mode(mode).into_file_metadata(),
+                fp,
+            ));
+        }
     }
     Ok(InspectedStat::NeedHash {
         host: host.clone(),
         stat: fp,
         mode,
-    })
-}
-
-pub(crate) fn inspect_stat(
-    host: &HostPath,
-    previous: Option<&FileMetadata>,
-    stat: Option<(StatFingerprint, i64)>,
-) -> Result<InspectedStat, io::Error> {
-    inspect_inner(host, |_, current_fp, mode, _| {
-        let (Some(FileMetadata::File(prev)), Some((prev_fp, observed_at_ns))) = (previous, stat) else {
-            return None;
-        };
-        prev_fp
-            .matches_clean(&current_fp, observed_at_ns)
-            .then(|| prev.with_mode(mode).into_file_metadata())
-    })
-}
-
-/// Stat, directory, and symlink using a stored [`StatFingerprint`] and
-/// observation timestamp under git's racy-clean rule. A regular file reuses
-/// `previous.content_hash()` only when its `(dev, ino, size, mtime_ns, ctime_ns)`
-/// matches `stat` exactly AND neither `mtime_ns` nor `ctime_ns` is at or after
-/// `observed_at_ns`. Otherwise returns [`Inspected::NeedHash`].
-pub fn inspect_for_hash_with_stat(
-    host: &HostPath,
-    previous: Option<&FileMetadata>,
-    stat: Option<(StatFingerprint, i64)>,
-) -> Result<Inspected, io::Error> {
-    Ok(inspect_stat(host, previous, stat)?.into_inspected())
-}
-
-/// Stat, directory, and symlink. A regular file whose mtime, size, and kind
-/// match `previous` is `Ready` and reuses that content hash. Symlinks and
-/// directories always re-collect (symlink target read is cheap). A file miss
-/// is `NeedHash`.
-pub fn inspect_for_hash(
-    host: &HostPath,
-    previous: Option<&FileMetadata>,
-) -> Result<Inspected, io::Error> {
-    Ok(inspect_inner(host, |md, _, mode, file_mtime_ns| {
-        let Some(FileMetadata::File(prev)) = previous else {
-            return None;
-        };
-        (prev.size() == md.len() && prev.mtime_ns() == file_mtime_ns)
-            .then(|| prev.with_mode(mode).into_file_metadata())
-    })?
-    .into_inspected())
-}
-
-/// Re-stat `host` and reuse `previous.content_hash` when kind, size, and
-/// mtime match (`spec.md` §6 / §7). Mode is not a miss. Missing row or a
-/// miss falls through to [`collect_from_path`].
-pub fn collect_for_rescan(
-    host: &HostPath,
-    previous: Option<&FileMetadata>,
-) -> Result<Option<FileMetadata>, io::Error> {
-    Ok(match inspect_for_hash(host, previous)? {
-        Inspected::Ready(meta) => Some(meta),
-        Inspected::Absent | Inspected::Skipped => None,
-        Inspected::NeedHash(_) => collect_from_path(host)?,
     })
 }
 
@@ -1102,7 +1007,7 @@ mod tests {
             first.mtime_ns().rem_euclid(1_000_000_000) as u32,
         );
         filetime::set_symlink_file_times(&link, ft, ft).unwrap();
-        let Inspected::Ready(second) = inspect_for_hash(&link, Some(&first)).unwrap() else {
+        let InspectedStat::Ready(second, _) = inspect_stat(&link, Some(&first), None).unwrap() else {
             panic!("expected Ready after re-read");
         };
         assert_eq!(second.size(), first.size());
@@ -1133,7 +1038,7 @@ mod tests {
         assert_eq!(collected.mode(), SYMLINK_MODE);
         assert_eq!(collected.mode(), 0o120777);
 
-        let Inspected::Ready(inspected) = inspect_for_hash(&link, None).unwrap() else {
+        let InspectedStat::Ready(inspected, _) = inspect_stat(&link, None, None).unwrap() else {
             panic!("expected Ready for symlink");
         };
         assert_eq!(inspected.kind(), EntryKind::Symlink);
@@ -1222,21 +1127,6 @@ mod tests {
                 actual: EntryKind::Symlink,
             })
         );
-
-        // collect_dir_metadata returns Some only for real dirs, never symlinks-to-dir or files.
-        let tmp = tempfile::tempdir().unwrap();
-        let real_dir = hp(tmp.path(), "/real");
-        let link_to_dir = hp(tmp.path(), "/link_to_dir");
-        let regular = hp(tmp.path(), "/file");
-        fs::create_dir(&real_dir).unwrap();
-        std::os::unix::fs::symlink(&real_dir, &link_to_dir).unwrap();
-        fs::write(&regular, b"hi").unwrap();
-
-        let got = collect_dir_metadata(&real_dir).unwrap().expect("real dir");
-        assert_eq!(got.mode() & !PERM_BITS, DIR_TYPE_BIT);
-        assert_eq!(collect_dir_metadata(&link_to_dir).unwrap(), None);
-        assert_eq!(collect_dir_metadata(&regular).unwrap(), None);
-        assert_eq!(collect_dir_metadata(&hp(tmp.path(), "/missing")).unwrap(), None);
     }
 
     #[test]
@@ -1445,24 +1335,24 @@ mod tests {
         // Clean observation strictly after ctime/mtime skips hashing.
         let clean_observed_at = first_fp.ctime_ns.max(first_fp.mtime_ns) + 1_000_000_000;
         assert!(matches!(
-            inspect_for_hash_with_stat(
+            inspect_stat(
                 &path,
                 Some(&first_meta),
                 Some((first_fp, clean_observed_at)),
             )
             .unwrap(),
-            Inspected::Ready(m) if m.content_hash() == first_meta.content_hash()
+            InspectedStat::Ready(m, _) if m.content_hash() == first_meta.content_hash()
         ));
 
         // Racy-clean (observed_at_ns == ctime_ns) forces rehash.
         assert!(matches!(
-            inspect_for_hash_with_stat(
+            inspect_stat(
                 &path,
                 Some(&first_meta),
                 Some((first_fp, first_fp.ctime_ns)),
             )
             .unwrap(),
-            Inspected::NeedHash(_)
+            InspectedStat::NeedHash { .. }
         ));
 
         // Same-size, same-mtime rewrite bumps ctime -> forces rehash even with future observed_at.
@@ -1479,13 +1369,13 @@ mod tests {
         assert_ne!(after_fp.ctime_ns, first_fp.ctime_ns);
 
         assert!(matches!(
-            inspect_for_hash_with_stat(
+            inspect_stat(
                 &path,
                 Some(&first_meta),
                 Some((first_fp, after_fp.ctime_ns + 1_000_000_000)),
             )
             .unwrap(),
-            Inspected::NeedHash(_)
+            InspectedStat::NeedHash { .. }
         ));
     }
 }

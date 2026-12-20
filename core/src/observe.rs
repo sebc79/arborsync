@@ -463,19 +463,26 @@ impl Observer {
                 }
             };
             if !md.file_type().is_file() {
-                self.finish_hashing(&path, false);
-                match meta::inspect_stat(&host, None, None).map_err(|err| io_err(&host, err))? {
-                    InspectedStat::Ready(meta, stat) => {
-                        if let Some(walk) = &mut self.rescan {
-                            walk.seen.insert(path.clone());
-                        }
+                match meta::inspect_stat(&host, None, None) {
+                    Ok(InspectedStat::Ready(meta, stat)) => {
+                        self.finish_hashing(&path, true);
                         observations.push(Observation::present(path, meta, stat, None));
                     }
-                    InspectedStat::Absent => observations.push(Observation::absent(path)),
-                    InspectedStat::Skipped => observations.push(Observation::unreadable(path)),
-                    InspectedStat::NeedHash { host, stat, .. } => {
+                    Ok(InspectedStat::Absent) => {
+                        self.finish_hashing(&path, false);
+                        observations.push(Observation::absent(path));
+                    }
+                    Ok(InspectedStat::Skipped) => {
+                        self.finish_hashing(&path, false);
+                        observations.push(Observation::unreadable(path));
+                    }
+                    Ok(InspectedStat::NeedHash { host, stat, .. }) => {
                         self.hashing.insert(path.clone(), stat);
                         requeue.push(HashNeed { key: self.hash_key(path), host });
+                    }
+                    Err(err) => {
+                        self.finish_hashing(&path, false);
+                        return Err(io_err(&host, err));
                     }
                 }
                 continue;
@@ -487,12 +494,13 @@ impl Observer {
                 continue;
             }
             match done.outcome {
-                HashOutcome::File(meta) if done.stat == Some(live_stat) => {
+                HashOutcome::File(meta) if meta.is_file() && done.stat == Some(live_stat) => {
                     self.finish_hashing(&path, true);
                     observations.push(Observation::present(path, meta, live_stat, None));
                 }
-                HashOutcome::File(_) => {}
-                HashOutcome::Absent => requeue.push(HashNeed { key: self.hash_key(path), host }),
+                HashOutcome::File(_) | HashOutcome::Absent => {
+                    requeue.push(HashNeed { key: self.hash_key(path), host });
+                }
                 HashOutcome::Skipped => {
                     self.finish_hashing(&path, false);
                     observations.push(Observation::unreadable(path));
@@ -829,6 +837,49 @@ mod tests {
                 assert_eq!(meta.content_hash(), hash_bytes(b"v2-modified-while-hashing-longer"));
             }
             other => panic!("expected verified Present observation for v2, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn accept_hashes_requeues_when_done_stat_differs_from_live_stat() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let store = mem_store();
+        let mut observer = Observer::central(root.clone());
+
+        let file_path = p("/f.txt");
+        let host_file = root.join("f.txt");
+        fs::write(&host_file, b"stable-on-disk-bytes").unwrap();
+
+        let (obs, needs) = observer
+            .observe_events(&store, [LocalEvent::Changed(file_path.clone())])
+            .unwrap();
+        assert!(obs.is_empty());
+        assert_eq!(needs.len(), 1);
+        assert!(observer.is_hashing(&file_path));
+
+        // Feed a HashDone whose stat differs from pre_stat while disk still matches pre_stat.
+        let mut mismatched = needs.into_iter().next().unwrap().run();
+        mismatched.stat = mismatched.stat.map(|mut s| {
+            s.size += 1;
+            s
+        });
+        let (accepted, requeued) = observer.accept_hashes([mismatched]).unwrap();
+        assert!(accepted.is_empty(), "mismatched hash must not be accepted: {accepted:?}");
+        assert_eq!(requeued.len(), 1, "mismatched HashDone must re-queue, never wedge hashing");
+        assert!(observer.is_hashing(&file_path));
+
+        // Running the re-queued HashNeed commits the real bytes and clears `is_hashing`.
+        let fresh_done = requeued.into_iter().next().unwrap().run();
+        let (accepted2, requeued2) = observer.accept_hashes([fresh_done]).unwrap();
+        assert!(requeued2.is_empty());
+        assert!(!observer.is_hashing(&file_path));
+        assert_eq!(accepted2.len(), 1);
+        match &accepted2[0].outcome {
+            ObservationOutcome::Present { meta, .. } => {
+                assert_eq!(meta.content_hash(), hash_bytes(b"stable-on-disk-bytes"));
+            }
+            other => panic!("expected verified Present observation, got {other:?}"),
         }
     }
 }

@@ -3,10 +3,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 
-use arborsync_core::hash::ContentHash;
-use arborsync_core::meta::{
-    EntryKind, collect_for_rescan, collect_from_path, hash_bytes, hash_file,
-};
+use arborsync_core::meta::{EntryKind, collect_from_path, hash_bytes, hash_file};
 use arborsync_core::path::{CanonicalPath, HostPath};
 use arborsync_core::test_support::TempTree;
 
@@ -52,7 +49,6 @@ fn collect_skips_fifo_and_unreadable_file() {
             .success()
     );
     assert_eq!(collect_from_path(&fifo).unwrap(), None);
-    assert_eq!(collect_for_rescan(&fifo, None).unwrap(), None);
 
     if unsafe { libc::geteuid() } == 0 {
         eprintln!("skipping unreadable-dir check under root (geteuid() == 0)");
@@ -65,54 +61,7 @@ fn collect_skips_fifo_and_unreadable_file() {
     std::fs::set_permissions(&gated, std::fs::Permissions::from_mode(0o000)).unwrap();
     let nested_hp = hp(tree.path(), "/gated/file");
     assert_eq!(collect_from_path(&nested_hp).unwrap(), None);
-    assert_eq!(collect_for_rescan(&nested_hp, None).unwrap(), None);
     std::fs::set_permissions(&gated, std::fs::Permissions::from_mode(0o755)).unwrap();
-}
-
-#[test]
-fn collect_for_rescan_reuses_hash_when_only_mode_changes() {
-    let tree = TempTree::new();
-    tree.builder().file("note.txt", b"same");
-    let path = hp(tree.path(), "/note.txt");
-    let first = collect_from_path(&path).unwrap().unwrap();
-    tree.builder().set_mode("note.txt", first.mode() | 0o111);
-    tree.builder().set_mtime_ns("note.txt", first.mtime_ns());
-    let second = collect_for_rescan(&path, Some(&first)).unwrap().unwrap();
-    assert_eq!(second.content_hash(), first.content_hash());
-    assert_eq!(second.size(), first.size());
-    assert_eq!(second.mtime_ns(), first.mtime_ns());
-    assert_ne!(second.mode(), first.mode());
-}
-
-#[test]
-fn collect_for_rescan_reuses_hash_when_bytes_change_but_size_and_mtime_match() {
-    let tree = TempTree::new();
-    tree.builder().file("note.txt", b"same");
-    let path = hp(tree.path(), "/note.txt");
-    let first = collect_from_path(&path).unwrap().unwrap();
-    std::fs::write(&path, b"diff").unwrap();
-    tree.builder().set_mtime_ns("note.txt", first.mtime_ns());
-    let second = collect_for_rescan(&path, Some(&first)).unwrap().unwrap();
-    assert_eq!(second.content_hash(), first.content_hash());
-    assert_ne!(
-        second.content_hash(),
-        collect_from_path(&path).unwrap().unwrap().content_hash()
-    );
-}
-
-#[test]
-fn collect_for_rescan_hashes_when_kind_changes_at_the_same_size_and_mtime() {
-    let tree = TempTree::new();
-    tree.builder().file("empty", b"");
-    let path = hp(tree.path(), "/empty");
-    let first = collect_from_path(&path).unwrap().unwrap();
-    std::fs::remove_file(&path).unwrap();
-    std::fs::create_dir(&path).unwrap();
-    tree.builder().set_mtime_ns("empty", first.mtime_ns());
-    let second = collect_for_rescan(&path, Some(&first)).unwrap().unwrap();
-    assert_eq!(second.kind(), EntryKind::Dir);
-    assert_eq!(second.content_hash(), ContentHash::ZERO);
-    assert_ne!(second.content_hash(), first.content_hash());
 }
 
 #[test]

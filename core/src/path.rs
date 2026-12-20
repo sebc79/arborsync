@@ -333,15 +333,6 @@ impl AsRef<Path> for HostPath {
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
-pub fn canonical_to_host(central_root: &Path, path: &CanonicalPath) -> PathBuf {
-    let relative = path.as_str().trim_start_matches('/');
-    if relative.is_empty() {
-        return central_root.to_path_buf();
-    }
-    central_root.join(relative)
-}
-
 pub fn strip_central(
     central: &CanonicalPath,
     path: &CanonicalPath,

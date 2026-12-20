@@ -563,3 +563,115 @@ fn corrupt_chunk_is_rejected_and_does_not_install() {
     );
     let _ = ChunkHash::from_content_hash(hash_bytes(body));
 }
+
+#[test]
+fn slave_caps_in_flight_uploads_and_downloads_at_64_and_clears_on_reset() {
+    let sandbox = SyncSandbox::new();
+    let mut slave = alice_slave(&sandbox);
+    let local = slave.local("src");
+
+    // 1. Uploads: creating 80 distinct files emits at most 64 BlobOffers immediately;
+    //    settling each BlobReady releases one queued BlobOffer until all 80 commit.
+    let mut events = Vec::new();
+    for i in 0..80 {
+        fs::write(local.join(format!("up_{i:02}.bin")), format!("upload-body-{i}")).unwrap();
+        events.push(LocalEvent::Changed(p(&format!("/src/up_{i:02}.bin"))));
+    }
+    let initial = slave.note_local_batch("src", events).unwrap();
+    let mut active_offers: std::collections::VecDeque<_> = initial
+        .into_iter()
+        .filter_map(|m| match m {
+            ProtocolMessage::BlobOffer { content_hash, .. } => Some(content_hash),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(active_offers.len(), 64, "in-flight BlobOffers must be capped at 64");
+
+    let mut total_offers = active_offers.len();
+    let mut total_commits = 0usize;
+    while let Some(hash) = active_offers.pop_front() {
+        let reply = slave.send(ProtocolMessage::BlobReady { content_hash: hash });
+        for msg in reply {
+            match msg {
+                ProtocolMessage::BlobOffer { content_hash, .. } => {
+                    total_offers += 1;
+                    active_offers.push_back(content_hash);
+                    assert!(active_offers.len() <= 64, "active BlobOffers exceeded 64");
+                }
+                ProtocolMessage::Commit { .. } => total_commits += 1,
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(total_offers, 80);
+    assert_eq!(total_commits, 80);
+
+    // 2. Downloads: receiving 80 distinct remote files emits at most 64 NeedBlobs at once;
+    //    finishing each download releases one queued NeedBlob, and reset clears any remaining queue.
+    let mut entries = Vec::new();
+    let mut bodies = std::collections::HashMap::new();
+    for i in 0..80u64 {
+        let body = format!("download-body-{i}").into_bytes();
+        let meta = file_meta(&body);
+        bodies.insert(meta.content_hash(), body);
+        entries.push(arborsync_core::protocol::ChangeEntry {
+            path: p(&format!("/src/dl_{i:02}.bin")),
+            seq: i + 1,
+            kind: arborsync_core::protocol::ChangeKind::Present(meta),
+        });
+    }
+    let dl_out = slave.send(ProtocolMessage::ChangesResponse {
+        checkout_id: "src".into(),
+        entries,
+        next_seq: 80,
+        next_after_path: None,
+        master_seq: 80,
+        truncated: false,
+    });
+    let mut active_needs: std::collections::VecDeque<_> = dl_out
+        .into_iter()
+        .filter_map(|m| match m {
+            ProtocolMessage::NeedBlob { content_hash } => Some(content_hash),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(active_needs.len(), 64, "in-flight NeedBlobs must be capped at 64");
+
+    // Finish 20 downloads: 16 queued NeedBlobs must be pumped in; then reset clears everything cleanly.
+    let mut total_needs = active_needs.len();
+    for _ in 0..20 {
+        let hash = active_needs.pop_front().unwrap();
+        let body = &bodies[&hash];
+        let manifest = FastCdc::default().chunk_bytes(body);
+        let need_chunks = slave.send(ProtocolMessage::BlobManifest {
+            content_hash: manifest.content_hash,
+            size: manifest.size,
+            chunks: manifest.chunks,
+        });
+        let missing = match &need_chunks[..] {
+            [ProtocolMessage::NeedChunks { missing, .. }] => missing.clone(),
+            other => panic!("expected NeedChunks, got {other:?}"),
+        };
+        let xfer = arborsync_core::transfer::fulfill_bytes(hash, body, &missing).unwrap();
+        let SlaveReply::Send(more) = slave.apply_bulk(xfer.header, &xfer.body).unwrap() else {
+            panic!("expected Reply::Send");
+        };
+        for msg in more {
+            if let ProtocolMessage::NeedBlob { content_hash } = msg {
+                total_needs += 1;
+                active_needs.push_back(content_hash);
+                assert!(active_needs.len() <= 64, "active NeedBlobs exceeded 64");
+            }
+        }
+    }
+    assert_eq!(total_needs, 80, "all 16 queued NeedBlobs must have been pumped");
+    slave.reset_session_state();
+    assert_eq!(
+        slave
+            .take_status(arborsync_core::slave::LinkState::offline(0))
+            .queues
+            .pending,
+        0,
+        "reset_session_state must clear all active and queued transfers"
+    );
+}

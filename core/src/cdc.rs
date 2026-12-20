@@ -368,12 +368,10 @@ impl Drop for StagedPart {
 }
 
 /// In-flight `.arborsync-tmp/<unique>.part` staging file populated at chunk
-/// offsets via `pwrite` (`write_all_at`). Unlinked on [`Drop`] unless
-/// finalized into a [`StagedPart`].
+/// offsets via `pwrite` (`write_all_at`). Holds only its path (zero idle open
+/// file descriptors) and unlinks on [`Drop`] unless finalized into a [`StagedPart`].
 #[derive(Debug)]
 pub struct PartBuilder {
-    // Field order matters: `file` must close before `Drop` unlinks `path`.
-    file: Option<File>,
     path: PathBuf,
     content_hash: ContentHash,
     size: u64,
@@ -383,7 +381,8 @@ pub struct PartBuilder {
 
 impl PartBuilder {
     /// Validate `manifest` and allocate an exclusive `.arborsync-tmp/<unique>.part`
-    /// file sized to `manifest.size`. Returns `Ok(None)` if `manifest` is invalid.
+    /// file sized to `manifest.size`, closing the handle immediately.
+    /// Returns `Ok(None)` if `manifest` is invalid.
     pub fn create(stage_root: &Path, manifest: &BlobManifest) -> io::Result<Option<Self>> {
         let mut cursor = 0u64;
         let mut chunk_order = Vec::new();
@@ -413,61 +412,50 @@ impl PartBuilder {
             .custom_flags(libc::O_NOFOLLOW)
             .open(&path)?;
         let builder = Self {
-            file: Some(file),
             path,
             content_hash: manifest.content_hash,
             size: manifest.size,
             chunk_order,
             pending,
         };
-        builder.file.as_ref().expect("part file open").set_len(manifest.size)?;
+        file.set_len(manifest.size)?;
         Ok(Some(builder))
     }
 
-    pub fn content_hash(&self) -> ContentHash {
-        self.content_hash
+    fn open_part(&self) -> io::Result<File> {
+        OpenOptions::new().read(true).write(true).custom_flags(libc::O_NOFOLLOW).open(&self.path)
     }
 
-    pub fn is_complete(&self) -> bool {
-        self.pending.is_empty()
-    }
+    pub fn content_hash(&self) -> ContentHash { self.content_hash }
+    pub fn is_complete(&self) -> bool { self.pending.is_empty() }
 
     /// Deduplicated missing chunk hashes in manifest order.
     pub fn missing_chunks(&self) -> Vec<ChunkHash> {
-        self.chunk_order
-            .iter()
-            .copied()
-            .filter(|h| self.pending.contains_key(h))
-            .collect()
+        self.chunk_order.iter().copied().filter(|h| self.pending.contains_key(h)).collect()
     }
 
     /// Stream-scan `basis_paths` and `pwrite` any chunks matching the manifest directly
     /// at their target offset(s) in this `.part` file (zero fsyncs, bounded RAM).
     pub fn fill_from_basis(&mut self, basis_paths: &[HostPath]) -> io::Result<()> {
         let cdc = FastCdc::default();
+        let mut part_file: Option<File> = None;
         for basis_path in basis_paths {
             if self.pending.is_empty() {
                 break;
             }
             let basis_file = match crate::apply::open_nofollow_nonblock(basis_path.as_path()) {
                 Ok(f) => f,
-                Err(err)
-                    if crate::meta::is_missing_or_non_regular(&err)
-                        || err.kind() == io::ErrorKind::PermissionDenied =>
-                {
-                    continue;
-                }
+                Err(err) if crate::meta::is_missing_or_non_regular(&err) || err.kind() == io::ErrorKind::PermissionDenied => continue,
                 Err(err) => return Err(err),
             };
-            let file = self.file.as_ref().expect("part file open");
+            let file = match &part_file {
+                Some(f) => f,
+                None => part_file.insert(self.open_part()?),
+            };
             let pending = &mut self.pending;
             cdc.stream_chunks(basis_file, |_, cref, bytes| {
-                if pending
-                    .get(&cref.hash)
-                    .is_some_and(|(len, _)| *len as usize == bytes.len())
-                {
-                    let (_, locs) = pending.remove(&cref.hash).expect("checked");
-                    for off in locs {
+                if pending.get(&cref.hash).is_some_and(|(len, _)| *len as usize == bytes.len()) {
+                    for off in pending.remove(&cref.hash).expect("checked").1 {
                         file.write_all_at(bytes, off)?;
                     }
                 }
@@ -477,28 +465,34 @@ impl PartBuilder {
         Ok(())
     }
 
-    /// Verify `bytes` against `chunk_hash` in memory and `pwrite` at every manifest
-    /// offset for `chunk_hash` (zero fsyncs). Returns `Ok(false)` on mismatch.
-    pub fn write_chunk(&mut self, chunk_hash: ChunkHash, bytes: &[u8]) -> io::Result<bool> {
-        let Some((expected_len, _)) = self.pending.get(&chunk_hash) else {
-            return Ok(false);
-        };
-        if *expected_len as usize != bytes.len()
-            || ChunkHash::from_bytes(*blake3::hash(bytes).as_bytes()) != chunk_hash
-        {
+    fn write_chunk_to(&mut self, file: &File, chunk_hash: ChunkHash, bytes: &[u8]) -> io::Result<bool> {
+        let Some((expected_len, _)) = self.pending.get(&chunk_hash) else { return Ok(false) };
+        if *expected_len as usize != bytes.len() || ChunkHash::from_bytes(*blake3::hash(bytes).as_bytes()) != chunk_hash {
             return Ok(false);
         }
-        let (_, locs) = self.pending.remove(&chunk_hash).expect("checked");
-        let file = self.file.as_ref().expect("part file open");
-        for off in locs {
+        for off in self.pending.remove(&chunk_hash).expect("checked").1 {
             file.write_all_at(bytes, off)?;
         }
         Ok(true)
     }
 
+    /// Verify `bytes` against `chunk_hash` in memory and `pwrite` at every manifest
+    /// offset for `chunk_hash` (zero fsyncs). Returns `Ok(false)` on mismatch.
+    pub fn write_chunk(&mut self, chunk_hash: ChunkHash, bytes: &[u8]) -> io::Result<bool> {
+        if !self.pending.contains_key(&chunk_hash) {
+            return Ok(false);
+        }
+        let file = self.open_part()?;
+        self.write_chunk_to(&file, chunk_hash, bytes)
+    }
+
     /// Ingest framed chunk records (`[chunk_hash: 32][len: u32be][bytes]`) into this
     /// `.part` file. Returns `Ok(false)` on framing error or chunk hash mismatch.
     pub fn write_chunk_records(&mut self, mut data: &[u8]) -> io::Result<bool> {
+        if data.is_empty() {
+            return Ok(true);
+        }
+        let file = self.open_part()?;
         while !data.is_empty() {
             if data.len() < CHUNK_RECORD_HEADER_LEN {
                 return Ok(false);
@@ -506,7 +500,7 @@ impl PartBuilder {
             let hash = ChunkHash::from_bytes(data[..32].try_into().expect("32 bytes"));
             let len = u32::from_be_bytes(data[32..36].try_into().expect("4 bytes")) as usize;
             data = &data[36..];
-            if data.len() < len || !self.write_chunk(hash, &data[..len])? {
+            if data.len() < len || !self.write_chunk_to(&file, hash, &data[..len])? {
                 return Ok(false);
             }
             data = &data[len..];
@@ -520,8 +514,7 @@ impl PartBuilder {
         if !self.pending.is_empty() {
             return Ok(None);
         }
-        let mut file = self.file.take().expect("part file open");
-        file.seek(SeekFrom::Start(0))?;
+        let mut file = self.open_part()?;
         let mut hasher = blake3::Hasher::new();
         let len = io::copy(&mut file, &mut hasher)?;
         if len != self.size
@@ -541,7 +534,6 @@ impl PartBuilder {
 
 impl Drop for PartBuilder {
     fn drop(&mut self) {
-        self.file.take();
         if !self.path.as_os_str().is_empty() {
             let _ = fs::remove_file(&self.path);
         }

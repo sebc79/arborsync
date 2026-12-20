@@ -31,7 +31,7 @@ use crate::storage::{CheckoutId, LastSyncedRow, RedbStorage, RedbStoreError};
 use crate::transfer::BulkTransfer;
 use crate::tune::Tune;
 
-use bulk::{PendingDownload, PendingUpload};
+use bulk::{BlobWindow, PendingDownload, PendingUpload};
 use cycle::{CheckoutCycle, DirtyMode, InFlightEntry};
 use reconcile::LocalRenameCtx;
 
@@ -331,7 +331,9 @@ pub struct Slave {
     store: RedbStorage,
     checkouts: HashMap<String, Checkout>,
     pending_downloads: HashMap<ContentHash, PendingDownload>,
+    download_window: BlobWindow,
     pending_uploads: HashMap<ContentHash, Vec<PendingUpload>>,
+    upload_window: BlobWindow,
     next_transfer_id: u64,
     denied_centrals: HashSet<CanonicalPath>,
     rescan_queue: VecDeque<String>,
@@ -371,7 +373,9 @@ impl Slave {
             store,
             checkouts,
             pending_downloads: HashMap::new(),
+            download_window: BlobWindow::default(),
             pending_uploads: HashMap::new(),
+            upload_window: BlobWindow::default(),
             next_transfer_id: 1,
             denied_centrals: HashSet::new(),
             rescan_queue: VecDeque::new(),
@@ -1427,8 +1431,10 @@ impl Slave {
             self.maybe_emit_root_report(checkout_id, &mut out)?;
             return Ok(out);
         }
-        let is_first = self.track_pending_download(checkout_id, path, new, sidecar_policy, incoming_seq)?;
-        Ok(is_first.then_some(ProtocolMessage::NeedBlob { content_hash: want_hash }).into_iter().collect())
+        self.track_pending_download(checkout_id, path, new, sidecar_policy, incoming_seq)?;
+        let mut out = Vec::new();
+        self.pump_transfers(&mut out)?;
+        Ok(out)
     }
 
     fn record_catchup_trash(&mut self, checkout_id: &str, hash: ContentHash, size: u64, path: PathBuf) {
