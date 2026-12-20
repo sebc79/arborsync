@@ -254,7 +254,7 @@ fn slave_changes_and_root_report_increment_counters() {
     assert!(status.flow.changes >= 2);
     assert_eq!(
         status.line(5),
-        "status 5s health=busy connected=true in=2 out=2 cas_ok=0 cas_rej=0 apply_ok=0 apply_fail=0 bulk_in=0 bulk_out=0 bytes_in=0 bytes_out=0 changes=2 root=2 local=0 rescan=0 flushed=0 pending=0 pending_renames=0 parked=0 sending=0 work=0 last_error=-"
+        "status 5s health=busy connected=true in=2 out=2 cas_ok=0 cas_rej=0 apply_ok=0 apply_fail=0 bulk_in=0 bulk_out=0 bytes_in=0 bytes_out=0 changes=2 root=2 local=0 rescan=0 flushed=0 pending=0 parked=0 sending=0 work=0 last_error=-"
     );
 }
 
@@ -282,7 +282,7 @@ fn slave_waiting_on_master_bytes_reports_pending_and_stuck() {
     let status = slave.take_status(online());
     assert_eq!(
         status.line(5),
-        "status 5s health=stuck connected=true in=1 out=1 cas_ok=0 cas_rej=0 apply_ok=0 apply_fail=0 bulk_in=0 bulk_out=0 bytes_in=0 bytes_out=0 changes=1 root=0 local=0 rescan=0 flushed=0 pending=1 pending_renames=0 parked=0 sending=0 work=0 last_error=-"
+        "status 5s health=stuck connected=true in=1 out=1 cas_ok=0 cas_rej=0 apply_ok=0 apply_fail=0 bulk_in=0 bulk_out=0 bytes_in=0 bytes_out=0 changes=1 root=0 local=0 rescan=0 flushed=0 pending=1 parked=0 sending=0 work=0 last_error=-"
     );
 }
 

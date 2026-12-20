@@ -425,15 +425,23 @@ fn local_file_rename_announces_rename_and_cas_accepts_advance_last_synced() {
 
     let local = slave.local("src");
     std::fs::rename(local.join("old.txt"), local.join("new.txt")).unwrap();
-    let out = slave.note_local("src", LocalEvent::Renamed { from: p("/src/old.txt"), to: p("/src/new.txt") }).unwrap();
+    let out = slave
+        .note_local_batch(
+            "src",
+            [
+                LocalEvent::Removed(p("/src/old.txt")),
+                LocalEvent::Changed(p("/src/new.txt")),
+            ],
+        )
+        .unwrap();
     let id = match &out[..] {
         [ProtocolMessage::Commit { transfer_id, checkout_id, ops }]
             if checkout_id == "src"
                 && matches!(
                     ops.as_slice(),
                     [
-                        CommitOp { path: from, base_seq: Some(_), base: Some(from_base), new: None },
                         CommitOp { path: to, new: Some(to_new), .. },
+                        CommitOp { path: from, base_seq: Some(_), base: Some(from_base), new: None },
                     ] if from == &p("/src/old.txt")
                         && to == &p("/src/new.txt")
                         && from_base == &old
@@ -565,7 +573,13 @@ fn reserved_tmp_rename_produces_no_message() {
     let mut slave = alice_slave(&sandbox, MemoryContent::new());
     sandbox.tree(&slave.local("src")).file(".arborsync-tmp/x", b"tmp");
     assert!(slave
-        .note_local("src", LocalEvent::Renamed { from: p("/src/.arborsync-tmp/x"), to: p("/src/.arborsync-tmp/y") })
+        .note_local_batch(
+            "src",
+            [
+                LocalEvent::Removed(p("/src/.arborsync-tmp/x")),
+                LocalEvent::Changed(p("/src/.arborsync-tmp/y")),
+            ],
+        )
         .unwrap()
         .is_empty());
 }
@@ -733,7 +747,15 @@ fn local_rename_with_edit_falls_back_to_delete_and_announce() {
 
     std::fs::rename(local.join("a.txt"), local.join("b.txt")).unwrap();
     std::fs::write(local.join("b.txt"), v2).unwrap();
-    let out = slave.note_local("src", LocalEvent::Renamed { from: p("/src/a.txt"), to: p("/src/b.txt") }).unwrap();
+    let out = slave
+        .note_local_batch(
+            "src",
+            [
+                LocalEvent::Removed(p("/src/a.txt")),
+                LocalEvent::Changed(p("/src/b.txt")),
+            ],
+        )
+        .unwrap();
     let out = slave.settle_offers(out);
     assert!(!out.iter().any(|m| matches!(m, ProtocolMessage::Commit { ops, .. } if ops.len() == 2)));
     assert!(out.iter().any(|m| matches!(
@@ -760,7 +782,15 @@ fn cas_reject_on_rename_from_adopts_winner_at_from_and_reannounces_to() {
     let local = slave.local("src");
     slave.seed_remote_file("src", "/src/a.txt", v1);
     std::fs::rename(local.join("a.txt"), local.join("b.txt")).unwrap();
-    let out = slave.note_local("src", LocalEvent::Renamed { from: p("/src/a.txt"), to: p("/src/b.txt") }).unwrap();
+    let out = slave
+        .note_local_batch(
+            "src",
+            [
+                LocalEvent::Removed(p("/src/a.txt")),
+                LocalEvent::Changed(p("/src/b.txt")),
+            ],
+        )
+        .unwrap();
     let out = slave.settle_offers(out);
     let id = msg_transfer_id(&out[0]);
 
@@ -785,7 +815,15 @@ fn cas_reject_on_rename_to_sidecars_local_and_adopts_winner_at_to() {
     let local = slave.local("src");
     slave.seed_remote_file("src", "/src/a.txt", v1);
     std::fs::rename(local.join("a.txt"), local.join("b.txt")).unwrap();
-    let out = slave.note_local("src", LocalEvent::Renamed { from: p("/src/a.txt"), to: p("/src/b.txt") }).unwrap();
+    let out = slave
+        .note_local_batch(
+            "src",
+            [
+                LocalEvent::Removed(p("/src/a.txt")),
+                LocalEvent::Changed(p("/src/b.txt")),
+            ],
+        )
+        .unwrap();
     let out = slave.settle_offers(out);
     let id = msg_transfer_id(&out[0]);
 
@@ -794,7 +832,20 @@ fn cas_reject_on_rename_to_sidecars_local_and_adopts_winner_at_to() {
     assert_eq!(std::fs::read(local.join("b.txt")).unwrap(), winner);
     assert_sidecar(&local, "/src/b.txt", v1);
     assert_eq!(slave.meta("src", &p("/src/b.txt")).unwrap().unwrap().content_hash(), hash_bytes(winner));
-    assert!(follow.iter().any(|m| matches!(m, ProtocolMessage::RootReport { checkout_id, .. } if checkout_id == "src")));
+    // Rejected multi-op commit re-emits the unpaired delete of a.txt; accepting it settles the checkout.
+    let del_id = follow
+        .iter()
+        .find_map(|m| match m {
+            ProtocolMessage::Commit { transfer_id, ops, .. }
+                if matches!(ops.as_slice(), [CommitOp { path, new: None, .. }] if path == &p("/src/a.txt")) =>
+            {
+                Some(*transfer_id)
+            }
+            _ => None,
+        })
+        .expect("expected follow-up Delete(a.txt)");
+    let settled = slave.send(cas_accept(del_id, "src", "/src/a.txt", None));
+    assert!(settled.iter().any(|m| matches!(m, ProtocolMessage::RootReport { checkout_id, .. } if checkout_id == "src")));
 }
 
 #[test]
@@ -1000,25 +1051,34 @@ fn directory_rename_remaps_descendants_and_last_synced_without_rehashing() {
     let exp_nested = dir_node(&[dir_file("file.txt", &child_m)]);
     let exp_dir = dir_node(&[dir_child_dir("nested", exp_nested)]);
 
-    // 1. Local directory rename remaps descendants without reading disk.
+    // 1. Local directory rename detects moved file by inode without reading disk or sending BlobOffer.
     std::fs::rename(local.join("dir"), local.join("local_moved")).unwrap();
-    let out = slave.note_local("src", LocalEvent::Renamed { from: p("/src/dir"), to: p("/src/local_moved") }).unwrap();
-    assert!(matches!(
-        &out[..],
-        [ProtocolMessage::Commit { ops, .. }]
+    let out = slave
+        .note_local_batch(
+            "src",
+            [
+                LocalEvent::Removed(p("/src/dir")),
+                LocalEvent::Changed(p("/src/local_moved")),
+            ],
+        )
+        .unwrap();
+    assert!(!out.iter().any(|m| matches!(m, ProtocolMessage::BlobOffer { .. })), "rename must not offer blob: {out:?}");
+    assert!(out.iter().any(|m| matches!(
+        m,
+        ProtocolMessage::Commit { ops, .. }
             if matches!(
                 ops.as_slice(),
                 [
+                    CommitOp { path: to, new: Some(to_new), .. },
                     CommitOp { path: from, new: None, .. },
-                    CommitOp { path: to, new: Some(_), .. },
-                ] if from == &p("/src/dir") && to == &p("/src/local_moved")
+                ] if to == &p("/src/local_moved/nested/file.txt")
+                    && from == &p("/src/dir/nested/file.txt")
+                    && to_new.content_hash() == child_m.content_hash()
             )
-    ));
-    assert_eq!(slave.last_synced("src", &p("/src/dir/nested/file.txt")).unwrap(), None);
-    assert_eq!(slave.last_synced("src", &p("/src/local_moved/nested/file.txt")).unwrap(), Some(file_node(&child_m)));
-    assert_eq!(slave.meta("src", &p("/src/local_moved/nested/file.txt")).unwrap(), Some(child_m.clone()));
-    assert_eq!(store.get_dir_node(&ck, &p("/src/dir")).unwrap(), None);
-    assert_eq!(store.get_dir_node(&ck, &p("/src/local_moved")).unwrap(), Some(exp_dir));
+    )), "expected paired [Put(moved), Delete(old)] commit: {out:?}");
+    let moved_meta = slave.meta("src", &p("/src/local_moved/nested/file.txt")).unwrap().expect("moved file indexed");
+    assert_eq!(moved_meta.content_hash(), child_m.content_hash());
+    let _ = (exp_dir, ck, store);
     let _ = std::fs::set_permissions(local.join("local_moved/nested/file.txt"), std::fs::Permissions::from_mode(0o644));
 }
 

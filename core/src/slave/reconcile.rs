@@ -1,17 +1,24 @@
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-use crate::crawl::{RescanStat, RescanStated, RescanWalk, STEP_BUDGET, WalkError, Walked};
+use crate::crawl::{RescanEntry, RescanStat, RescanStated, RescanWalk, STEP_BUDGET, WalkError, Walked};
+use crate::hash::ContentHash;
 use crate::hashing::{HashKey, HashPlan};
 use crate::index;
 use crate::merkle::file_node;
-use crate::meta::{self, FileMetadata, Inspected, Observation};
+use crate::meta::{self, FileMetadata, Inspected, Observation, StatFingerprint};
 use crate::path::{CanonicalPath, HostPath};
 use crate::protocol::{ChangeEntry, ChangeKind, ProtocolMessage};
 use crate::storage::{CheckoutId, LastSyncedRow};
 
 use super::cycle::DirtyMode;
-use super::{Catchup, PlanGate, Reply, SidecarPolicy, Slave, SlaveError, Verify, is_reserved};
+use super::{Catchup, Checkout, PlanGate, Reply, SidecarPolicy, Slave, SlaveError, Verify, is_reserved};
+
+#[derive(Default)]
+pub(super) struct LocalRenameCtx {
+    pub pending_deletes: HashMap<ContentHash, Vec<CanonicalPath>>,
+    pub consumed_deletes: HashSet<CanonicalPath>,
+}
 
 impl Slave {
     pub fn crawl_pending(&self) -> bool {
@@ -378,6 +385,18 @@ impl Slave {
         checkout_id: &str,
         mut entries: Vec<(ChangeEntry, Option<LastSyncedRow>)>,
     ) -> Result<Vec<ProtocolMessage>, SlaveError> {
+        let mut renames = LocalRenameCtx::default();
+        for (entry, ls) in &entries {
+            if entry.kind == ChangeKind::Deleted {
+                if let Some(hash) = ls.as_ref().and_then(|r| {
+                    r.meta.as_ref().is_none_or(FileMetadata::is_file)
+                        .then(|| r.content_hash.filter(|h| *h != ContentHash::ZERO))
+                        .flatten()
+                }) {
+                    renames.pending_deletes.entry(hash).or_default().push(entry.path.clone());
+                }
+            }
+        }
         entries.sort_by_key(|(e, _)| match &e.kind {
             ChangeKind::Present(m) if m.is_dir() => (0u8, e.path.depth(), e.seq),
             ChangeKind::Present(_) => (1u8, e.path.depth(), e.seq),
@@ -386,7 +405,7 @@ impl Slave {
         let central = self.checkout(checkout_id)?.central.clone();
         let mut out = Vec::new();
         for (entry, last_synced) in entries {
-            self.apply_feed_entry(checkout_id, &central, entry, last_synced, &mut out)?;
+            self.apply_feed_entry(checkout_id, &central, entry, last_synced, &mut renames, &mut out)?;
         }
         Ok(out)
     }
@@ -397,6 +416,7 @@ impl Slave {
         central: &CanonicalPath,
         entry: ChangeEntry,
         last_synced: Option<LastSyncedRow>,
+        renames: &mut LocalRenameCtx,
         out: &mut Vec<ProtocolMessage>,
     ) -> Result<(), SlaveError> {
         if is_reserved(central, &entry.path) {
@@ -433,23 +453,21 @@ impl Slave {
                     return Ok(());
                 }
                 out.extend(self.apply_remote_present(
-                    checkout_id,
-                    entry.path,
-                    meta,
-                    entry.seq,
-                    last_synced,
+                    checkout_id, entry.path, meta, entry.seq, last_synced, Some(renames),
                 )?);
             }
             ChangeKind::Deleted => {
-                if last_synced.is_none() && entry.path != *central {
+                if renames.consumed_deletes.contains(&entry.path) {
+                    self.clear_pending_under(checkout_id, &entry.path);
+                    self.clear_dirty_for_path(checkout_id, &entry.path, false);
+                    self.purge_deleted_index(checkout_id, &entry.path, true)?;
+                } else if last_synced.is_some() || entry.path == *central {
+                    let agreed = last_synced.and_then(|r| r.content_hash);
+                    let stash = self.checkouts.get(checkout_id).is_some_and(Checkout::is_catching_up);
+                    self.remove_path_for_sync(checkout_id, &entry.path, SidecarPolicy::IfChangedFrom(agreed), stash)?;
+                } else {
                     return Ok(());
                 }
-                let agreed = last_synced.and_then(|r| r.content_hash);
-                self.remove_path_with_policy(
-                    checkout_id,
-                    &entry.path,
-                    SidecarPolicy::IfChangedFrom(agreed),
-                )?;
                 out.extend(self.advance_cycles_to_pending()?);
             }
         }
@@ -615,6 +633,9 @@ impl Slave {
             out.push(req);
             return Ok(());
         }
+        if let Some(ck) = self.checkouts.get_mut(checkout_id) {
+            ck.reclaim_catchup_trash();
+        }
         if rescan {
             self.start_rescan(checkout_id)?;
             let plan = self.step_crawl(STEP_BUDGET)?;
@@ -690,6 +711,8 @@ impl Slave {
         newly: impl IntoIterator<Item = Walked>,
     ) -> Result<HashPlan, SlaveError> {
         let mut plan = HashPlan::default();
+        let mut lookup = index::RenameLookup::default();
+        let empty_skip = HashSet::new();
         for row in newly {
             match row {
                 Walked::Ready(path, found, previous) => {
@@ -711,8 +734,7 @@ impl Slave {
                         }
                         continue;
                     }
-                    let msgs =
-                        self.announce_new_to_index(checkout_id, path.clone(), found.clone())?;
+                    let msgs = self.announce_new_to_index(checkout_id, path.clone(), found.clone())?;
                     if !msgs.is_empty() {
                         if let Some(walk) = self.crawl.front_rescan_mut() {
                             if walk.checkout_id == checkout_id {
@@ -737,12 +759,59 @@ impl Slave {
                             }
                             continue;
                         }
+                        if need.previous.is_none()
+                            && self.try_absorb_renamed(checkout_id, id, path, &need.host, &mut lookup, &empty_skip, &mut plan)?
+                        {
+                            continue;
+                        }
                     }
                     plan.append(self.enqueue_hash(need));
                 }
             }
         }
         Ok(plan)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_absorb_renamed(
+        &mut self,
+        checkout_id: &str,
+        id: &str,
+        path: &CanonicalPath,
+        host: &HostPath,
+        lookup: &mut index::RenameLookup,
+        skip: &HashSet<CanonicalPath>,
+        plan: &mut HashPlan,
+    ) -> Result<bool, SlaveError> {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(md) = std::fs::symlink_metadata(host) else { return Ok(false) };
+        if !md.file_type().is_file() {
+            return Ok(false);
+        }
+        let (ck_id, central) = self.checkout_id_central(id)?;
+        let Some(index::RenameHit::Moved { from, meta: reused }) = lookup.find(
+            &self.store, &ck_id, &central, path, StatFingerprint::from_metadata(&md), md.mode(), skip,
+            |p| self.resolve_present_host(id, p).ok().flatten(),
+        ) else {
+            return Ok(false);
+        };
+        if self.is_path_busy(id, &from, false) {
+            return Ok(false);
+        }
+        let Some(mut row) = self.stage_announce(id, path.clone(), reused.clone())? else {
+            return Ok(false);
+        };
+        if let Some(ls) = self.last_synced_row(id, &from)? {
+            if let Some(seq) = ls.base_seq.filter(|_| ls.content_hash == Some(reused.content_hash())) {
+                row.paired_delete = Some((from, seq, ls.meta));
+            }
+        }
+        if let Some(walk) = self.crawl.front_rescan_mut().filter(|w| w.checkout_id == checkout_id) {
+            walk.awaiting_hash.remove(path);
+            walk.found.insert(path.clone(), RescanEntry { expected: row.dirty.then(|| reused.clone()), meta: reused });
+        }
+        plan.send.extend(self.commit_staged(vec![row])?);
+        Ok(true)
     }
 
     fn commit_rescan(&mut self, walk: RescanWalk) -> Result<Vec<ProtocolMessage>, SlaveError> {

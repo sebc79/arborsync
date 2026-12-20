@@ -5,9 +5,9 @@ use crate::hash::{ContentHash, FileNode, SubtreeRoot};
 use crate::meta::FileMetadata;
 use crate::path::CanonicalPath;
 
-pub const PROTOCOL_VERSION: u16 = 12;
+pub const PROTOCOL_VERSION: u16 = 13;
 /// Protocol identifier label (transport sessions negotiate per-transport TLS ALPN).
-pub const PROTOCOL_PREAMBLE: &[u8] = b"arborsync-v12";
+pub const PROTOCOL_PREAMBLE: &[u8] = b"arborsync-v13";
 /// Maximum control frame (header + bincode body). Larger → disconnect.
 pub const MAX_CONTROL_FRAME: usize = 2 * 1024 * 1024;
 /// Target encoded-byte budget for one `ChangesResponse` page (~1 MiB, comfortably
@@ -82,7 +82,6 @@ pub enum TransferFailure {
     UnknownTransfer,
     Wiping,
     InvalidCommit,
-    InvalidRename,
     InvalidRoot,
     OutsideCentral,
     ReservedName,
@@ -102,7 +101,6 @@ impl TransferFailure {
             Self::UnknownTransfer => "unknown_transfer",
             Self::Wiping => "wiping",
             Self::InvalidCommit => "invalid_commit",
-            Self::InvalidRename => "invalid_rename",
             Self::InvalidRoot => "invalid_root",
             Self::OutsideCentral => "outside_central",
             Self::ReservedName => "reserved_name",
@@ -123,7 +121,6 @@ impl TransferFailure {
             Self::UnknownTransfer => "unknown_transfer".into(),
             Self::Wiping => "wiping".into(),
             Self::InvalidCommit => "invalid_commit".into(),
-            Self::InvalidRename => "invalid_rename".into(),
             Self::InvalidRoot => "cannot delete or replace root /".into(),
             Self::OutsideCentral => "path is not under the subscribed central".into(),
             Self::ReservedName => "reserved_name".into(),
@@ -152,6 +149,8 @@ pub struct TransferResult {
     pub outcome: TransferOutcome,
     #[serde(default)]
     pub master_seq: u64,
+    #[serde(default)]
+    pub op_seqs: Vec<u64>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -294,6 +293,7 @@ impl ProtocolMessage {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn commit_put(
         transfer_id: TransferId,
         checkout_id: impl Into<String>,
@@ -333,38 +333,7 @@ impl ProtocolMessage {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn commit_rename(
-        transfer_id: TransferId,
-        checkout_id: impl Into<String>,
-        from: CanonicalPath,
-        from_seq: Option<u64>,
-        from_base: Option<FileMetadata>,
-        to: CanonicalPath,
-        to_seq: Option<u64>,
-        to_base: Option<FileMetadata>,
-        to_new: FileMetadata,
-    ) -> Self {
-        Self::Commit {
-            transfer_id,
-            checkout_id: checkout_id.into(),
-            ops: vec![
-                CommitOp {
-                    path: from,
-                    base_seq: from_seq,
-                    base: from_base,
-                    new: None,
-                },
-                CommitOp {
-                    path: to,
-                    base_seq: to_seq,
-                    base: to_base,
-                    new: Some(to_new),
-                },
-            ],
-        }
-    }
-
+    #[cfg(any(test, feature = "test-support"))]
     pub fn transfer_accepted(
         id: TransferId,
         checkout_id: impl Into<String>,
@@ -374,6 +343,7 @@ impl ProtocolMessage {
         Self::transfer_accepted_seq(id, checkout_id, path, file_node, 0)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn transfer_accepted_seq(
         id: TransferId,
         checkout_id: impl Into<String>,
@@ -381,12 +351,25 @@ impl ProtocolMessage {
         file_node: Option<FileNode>,
         master_seq: u64,
     ) -> Self {
+        let op_seqs = if master_seq > 0 { vec![master_seq] } else { Vec::new() };
+        Self::transfer_accepted_ops(id, checkout_id, path, file_node, master_seq, op_seqs)
+    }
+
+    pub fn transfer_accepted_ops(
+        id: TransferId,
+        checkout_id: impl Into<String>,
+        path: CanonicalPath,
+        file_node: Option<FileNode>,
+        master_seq: u64,
+        op_seqs: Vec<u64>,
+    ) -> Self {
         Self::TransferResult(TransferResult {
             id,
             checkout_id: checkout_id.into(),
             path,
             outcome: TransferOutcome::Accepted(file_node),
             master_seq,
+            op_seqs,
         })
     }
 
@@ -403,6 +386,7 @@ impl ProtocolMessage {
             path,
             outcome: TransferOutcome::Rejected(current),
             master_seq,
+            op_seqs: Vec::new(),
         })
     }
 
@@ -418,6 +402,7 @@ impl ProtocolMessage {
             path,
             outcome: TransferOutcome::Failed(failure),
             master_seq: 0,
+            op_seqs: Vec::new(),
         })
     }
 }

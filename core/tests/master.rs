@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 use arborsync_core::config::{ReloadError, SlaveAcl};
 use arborsync_core::hash::ContentHash;
@@ -12,8 +12,8 @@ use arborsync_core::merkle::{self, file_node};
 use arborsync_core::meta::{EntryKind, FileMetadata, hash_bytes};
 use arborsync_core::path::RESERVED_CONFLICTS;
 use arborsync_core::protocol::{
-    ChangeEntry, ChangeKind, ProtocolMessage, TransferFailure, TransferId, TransferOutcome,
-    TransferResult,
+    ChangeEntry, ChangeKind, CommitOp, ProtocolMessage, TransferFailure, TransferId,
+    TransferOutcome, TransferResult,
 };
 use arborsync_core::test_support::{
     ALICE, BACKUP, MTIME, MemoryContent, SyncSandbox, commit_create, commit_delete, commit_put,
@@ -408,35 +408,29 @@ fn handle_rename_overwrites_existing_target_when_to_seq_matches_and_rejects_mism
     assert_eq!(path, p("/src/new.txt"));
     assert!(sandbox.central_exists("src/old.txt") && sandbox.central_exists("src/new.txt"));
 
-    // Stale to_seq rejects without mutating disk.
-    let stale_to = ProtocolMessage::commit_rename(
-        TransferId(101),
-        "src",
-        p("/src/old.txt"),
-        from_seq,
-        Some(from_m.clone()),
-        p("/src/new.txt"),
-        Some(999),
-        Some(to_m.clone()),
-        from_m.clone(),
-    );
+    // Stale to_seq with diverged base rejects without mutating disk.
+    let stale_to = ProtocolMessage::Commit {
+        transfer_id: TransferId(101),
+        checkout_id: "src".into(),
+        ops: vec![
+            CommitOp { path: p("/src/new.txt"), base_seq: Some(999), base: Some(file_meta(b"older-taken")), new: Some(from_m.clone()) },
+            CommitOp { path: p("/src/old.txt"), base_seq: from_seq, base: Some(from_m.clone()), new: None },
+        ],
+    };
     let (path, cur) = master.expect_cas_reject(ALICE, stale_to);
     assert_eq!((path, cur), (p("/src/new.txt"), Some(to_m.clone())));
     assert_eq!(sandbox.read_central("src/new.txt"), b"taken");
 
     // Matching (from_seq, to_seq) atomically replaces target in one commit and fans out.
     let seq0 = master.master_seq().unwrap();
-    let overwrite = ProtocolMessage::commit_rename(
-        TransferId(102),
-        "src",
-        p("/src/old.txt"),
-        from_seq,
-        Some(from_m.clone()),
-        p("/src/new.txt"),
-        to_seq,
-        Some(to_m),
-        from_m.clone(),
-    );
+    let overwrite = ProtocolMessage::Commit {
+        transfer_id: TransferId(102),
+        checkout_id: "src".into(),
+        ops: vec![
+            CommitOp { path: p("/src/new.txt"), base_seq: to_seq, base: Some(to_m), new: Some(from_m.clone()) },
+            CommitOp { path: p("/src/old.txt"), base_seq: from_seq, base: Some(from_m.clone()), new: None },
+        ],
+    };
     assert_eq!(
         master.expect_rename_accept(ALICE, overwrite, "/src/old.txt", "/src/new.txt"),
         Some(file_node(&from_m))
@@ -923,11 +917,23 @@ fn directory_rename_reindexes_only_that_subtree() {
     master.note_local(LocalEvent::Changed(p("/src/blocked/secret.txt"))).unwrap();
     let dir_m = master.meta(&p("/src/dir")).unwrap().unwrap();
     let dir_seq = master.entry_seq("/src/dir");
+    let child_m = master.meta(&p("/src/dir/child.txt")).unwrap().unwrap();
+    let child_seq = master.entry_seq("/src/dir/child.txt");
 
     let blocked = sandbox.central_root().join("src/blocked");
     std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let move_dir = ProtocolMessage::Commit {
+        transfer_id: TransferId::NONE,
+        checkout_id: "src".into(),
+        ops: vec![
+            CommitOp { path: p("/src/moved"), base_seq: None, base: None, new: Some(dir_m.clone()) },
+            CommitOp { path: p("/src/moved/child.txt"), base_seq: None, base: None, new: Some(child_m) },
+            CommitOp { path: p("/src/dir/child.txt"), base_seq: child_seq, base: None, new: None },
+            CommitOp { path: p("/src/dir"), base_seq: dir_seq, base: None, new: None },
+        ],
+    };
     assert_eq!(
-        master.expect_rename_accept(ALICE, commit_rename("src", "/src/dir", dir_seq, "/src/moved", dir_m.clone()), "/src/dir", "/src/moved"),
+        master.expect_rename_accept(ALICE, move_dir, "/src/dir", "/src/moved"),
         Some(file_node(&dir_m))
     );
     assert!(master.meta(&p("/src/moved/child.txt")).unwrap().is_some());
@@ -1023,12 +1029,15 @@ fn handle_rename_rejects_content_mismatch_instead_of_indexing_stale_bytes() {
     let sandbox = SyncSandbox::new();
     let mut master = two_slave_master(&sandbox, MemoryContent::new());
     master.sub_alice();
-    let from_m = master.seed_file(ALICE, "src", "/src/a.txt", b"v1-bytes");
+    let _from_m = master.seed_file(ALICE, "src", "/src/a.txt", b"v1-bytes");
     let from_seq = master.entry_seq("/src/a.txt");
 
     let edited_to = file_meta_at(b"v2-edited-bytes", MTIME + 1, 0o100644);
-    let (path, cur) = master.expect_cas_reject(ALICE, commit_rename("src", "/src/a.txt", from_seq, "/src/b.txt", edited_to));
-    assert_eq!((path, cur), (p("/src/a.txt"), Some(from_m)));
+    master.expect_error(
+        ALICE,
+        commit_rename("src", "/src/a.txt", from_seq, "/src/b.txt", edited_to),
+        "missing_blob",
+    );
     assert_eq!(sandbox.read_central("src/a.txt"), b"v1-bytes");
     assert!(!sandbox.central_exists("src/b.txt") && master.meta(&p("/src/b.txt")).unwrap().is_none());
 }
@@ -1253,30 +1262,47 @@ fn directory_rename_remaps_descendants_without_rehashing_disk() {
     let dir_m = master.meta(&p("/src/dir")).unwrap().unwrap();
     let nested_m = master.meta(&p("/src/dir/nested")).unwrap().unwrap();
     let child_m = master.meta(&p("/src/dir/nested/child.txt")).unwrap().unwrap();
-    std::fs::set_permissions(root.join("src/dir/nested/child.txt"), std::fs::Permissions::from_mode(0o000)).unwrap();
+    let child_ino = std::fs::symlink_metadata(root.join("src/dir/nested/child.txt")).unwrap().ino();
 
     let seq0 = master.master_seq().unwrap();
     let dir_seq = master.entry_seq("/src/dir");
-    // 1. Remote rename from Alice.
-    master.expect_rename_accept(ALICE, commit_rename("src", "/src/dir", dir_seq, "/src/moved", dir_m.clone()), "/src/dir", "/src/moved");
+    let nested_seq = master.entry_seq("/src/dir/nested");
+    let child_seq = master.entry_seq("/src/dir/nested/child.txt");
+    // 1. Remote multi-op move from Alice renames child in place (same inode, zero blob transfer).
+    let move_remote = ProtocolMessage::Commit {
+        transfer_id: TransferId::NONE,
+        checkout_id: "src".into(),
+        ops: vec![
+            CommitOp { path: p("/src/moved"), base_seq: None, base: None, new: Some(dir_m.clone()) },
+            CommitOp { path: p("/src/moved/nested"), base_seq: None, base: None, new: Some(nested_m.clone()) },
+            CommitOp { path: p("/src/moved/nested/child.txt"), base_seq: None, base: None, new: Some(child_m.clone()) },
+            CommitOp { path: p("/src/dir/nested/child.txt"), base_seq: child_seq, base: None, new: None },
+            CommitOp { path: p("/src/dir/nested"), base_seq: nested_seq, base: None, new: None },
+            CommitOp { path: p("/src/dir"), base_seq: dir_seq, base: None, new: None },
+        ],
+    };
+    master.expect_rename_accept(ALICE, move_remote, "/src/dir", "/src/moved");
     for gone in ["/src/dir", "/src/dir/nested", "/src/dir/nested/child.txt"] {
         assert_eq!(master.meta(&p(gone)).unwrap(), None);
     }
     assert_eq!(master.meta(&p("/src/moved")).unwrap(), Some(dir_m));
     assert_eq!(master.meta(&p("/src/moved/nested")).unwrap(), Some(nested_m.clone()));
     assert_eq!(master.meta(&p("/src/moved/nested/child.txt")).unwrap(), Some(child_m.clone()));
+    assert_eq!(std::fs::symlink_metadata(root.join("src/moved/nested/child.txt")).unwrap().ino(), child_ino);
     assert!(!recompute_index(&master.storage_handle()).unwrap());
     assert!(matches!(&master.poll(BACKUP)[..], [ProtocolMessage::ChangesAvailable { .. }]));
     let (changes1, seq1) = pull_changes(&mut master, BACKUP, "src", seq0);
     assert!(changes1.iter().any(|e| e.path == p("/src/dir") && e.kind == ChangeKind::Deleted));
     assert!(changes1.iter().any(|e| e.path == p("/src/moved") && matches!(e.kind, ChangeKind::Present(_))));
 
-    // 2. Local rename on Master.
+    // 2. Local rename on Master skips reading disk even when the moved file is 0o000.
+    std::fs::set_permissions(root.join("src/moved/nested/child.txt"), std::fs::Permissions::from_mode(0o000)).unwrap();
     std::fs::rename(root.join("src/moved"), root.join("src/local_moved")).unwrap();
-    master.note_local(LocalEvent::Renamed { from: p("/src/moved"), to: p("/src/local_moved") }).unwrap();
+    master.note_local_batch([LocalEvent::Removed(p("/src/moved")), LocalEvent::Changed(p("/src/local_moved"))]).unwrap();
     assert_eq!(master.meta(&p("/src/moved/nested/child.txt")).unwrap(), None);
     assert_eq!(master.meta(&p("/src/local_moved/nested")).unwrap(), Some(nested_m));
-    assert_eq!(master.meta(&p("/src/local_moved/nested/child.txt")).unwrap(), Some(child_m));
+    let moved_child = master.meta(&p("/src/local_moved/nested/child.txt")).unwrap().expect("child indexed");
+    assert_eq!(moved_child.content_hash(), child_m.content_hash());
     assert!(!recompute_index(&master.storage_handle()).unwrap());
     assert!(matches!(&master.poll(BACKUP)[..], [ProtocolMessage::ChangesAvailable { .. }]));
     let (changes2, _) = pull_changes(&mut master, BACKUP, "src", seq1);
@@ -1298,9 +1324,8 @@ fn handle_rename_rejects_self_descendant_and_returns_send_many_even_when_unwrita
     let file_m = master.meta(&p("/src/dir/a.txt")).unwrap().unwrap();
     let file_seq = master.entry_seq("/src/dir/a.txt");
 
-    for (from, to) in [("/src/dir", "/src/dir/sub"), ("/src/dir", "/src/dir"), ("/src/dir/a.txt", "/src/dir")] {
-        master.expect_error(ALICE, commit_rename("src", from, dir_seq, to, dir_m.clone()), "invalid_rename");
-    }
+    master.expect_error(ALICE, commit_rename("src", "/src/dir", dir_seq, "/src/dir", dir_m.clone()), "invalid_commit");
+    master.expect_cas_reject(ALICE, commit_rename("src", "/src/dir", dir_seq, "/src/dir/sub", dir_m.clone()));
 
     assert_eq!(
         master.expect_rename_accept(ALICE, commit_rename("src", "/src/dir/a.txt", file_seq, "/src/dir/b.txt", file_m.clone()), "/src/dir/a.txt", "/src/dir/b.txt"),
@@ -1323,7 +1348,7 @@ fn master_note_renamed_verifies_content_handles_reserved_and_unindexed_dirs() {
     let seq0 = master.master_seq().unwrap();
     std::fs::rename(root.join("src/a.txt"), root.join("src/b.txt")).unwrap();
     std::fs::write(root.join("src/b.txt"), b"v2-modified").unwrap();
-    master.note_local(LocalEvent::Renamed { from: p("/src/a.txt"), to: p("/src/b.txt") }).unwrap();
+    master.note_local_batch([LocalEvent::Removed(p("/src/a.txt")), LocalEvent::Changed(p("/src/b.txt"))]).unwrap();
     assert!(matches!(&master.poll(BACKUP)[..], [ProtocolMessage::ChangesAvailable { .. }]));
     let (changes1, seq1) = pull_changes(&mut master, BACKUP, "bak", seq0);
     assert!(changes1.iter().any(|e| e.path == p("/src/a.txt") && e.kind == ChangeKind::Deleted));
@@ -1332,14 +1357,14 @@ fn master_note_renamed_verifies_content_handles_reserved_and_unindexed_dirs() {
     // 2. Moves crossing reserved root paths.
     sandbox.tree(&root).file(".arborsync-tmp/staged.txt", b"staged");
     std::fs::rename(root.join(".arborsync-tmp/staged.txt"), root.join("src/live.txt")).unwrap();
-    master.note_local(LocalEvent::Renamed { from: p("/.arborsync-tmp/staged.txt"), to: p("/src/live.txt") }).unwrap();
+    master.note_local_batch([LocalEvent::Removed(p("/.arborsync-tmp/staged.txt")), LocalEvent::Changed(p("/src/live.txt"))]).unwrap();
     assert!(matches!(&master.poll(BACKUP)[..], [ProtocolMessage::ChangesAvailable { .. }]));
     let (changes2, seq2) = pull_changes(&mut master, BACKUP, "bak", seq1);
     assert!(changes2.iter().any(|e| e.path == p("/src/live.txt") && matches!(&e.kind, ChangeKind::Present(new) if new.content_hash() == hash_bytes(b"staged"))));
 
     std::fs::create_dir_all(root.join(".arborsync-conflicts")).unwrap();
     std::fs::rename(root.join("src/live.txt"), root.join(".arborsync-conflicts/live.txt")).unwrap();
-    master.note_local(LocalEvent::Renamed { from: p("/src/live.txt"), to: p("/.arborsync-conflicts/live.txt") }).unwrap();
+    master.note_local_batch([LocalEvent::Removed(p("/src/live.txt")), LocalEvent::Changed(p("/.arborsync-conflicts/live.txt"))]).unwrap();
     assert!(matches!(&master.poll(BACKUP)[..], [ProtocolMessage::ChangesAvailable { .. }]));
     let (changes3, seq3) = pull_changes(&mut master, BACKUP, "bak", seq2);
     assert!(changes3.iter().any(|e| e.path == p("/src/live.txt") && e.kind == ChangeKind::Deleted));
@@ -1347,7 +1372,7 @@ fn master_note_renamed_verifies_content_handles_reserved_and_unindexed_dirs() {
 
     // 3. Unindexed directory rename walks and indexes descendants.
     sandbox.tree(&root).file("src/imported/sub/leaf.txt", b"leaf-data");
-    master.note_local(LocalEvent::Renamed { from: p("/src/never_indexed"), to: p("/src/imported") }).unwrap();
+    master.note_local_batch([LocalEvent::Removed(p("/src/never_indexed")), LocalEvent::Changed(p("/src/imported"))]).unwrap();
     assert!(master.meta(&p("/src/imported")).unwrap().is_some() && master.meta(&p("/src/imported/sub")).unwrap().is_some());
     assert_eq!(master.meta(&p("/src/imported/sub/leaf.txt")).unwrap().unwrap().content_hash(), hash_bytes(b"leaf-data"));
     assert!(matches!(&master.poll(BACKUP)[..], [ProtocolMessage::ChangesAvailable { .. }]));
@@ -1369,7 +1394,7 @@ fn cross_checkout_dir_rename_fans_out_descendants_on_enter_and_deletes_on_leave(
 
     std::fs::create_dir_all(root.join("src")).unwrap();
     std::fs::rename(root.join("outside/tree"), root.join("src/tree")).unwrap();
-    master.note_local(LocalEvent::Renamed { from: p("/outside/tree"), to: p("/src/tree") }).unwrap();
+    master.note_local_batch([LocalEvent::Removed(p("/outside/tree")), LocalEvent::Changed(p("/src/tree"))]).unwrap();
     assert!(matches!(&master.poll(ALICE)[..], [ProtocolMessage::ChangesAvailable { .. }]));
     let (alice_in, seq1) = pull_changes(&mut master, ALICE, "src", seq0);
     let mut announced: Vec<_> = alice_in.into_iter().filter_map(|e| matches!(e.kind, ChangeKind::Present(_)).then_some(e.path)).collect();
@@ -1379,7 +1404,7 @@ fn cross_checkout_dir_rename_fans_out_descendants_on_enter_and_deletes_on_leave(
 
     std::fs::create_dir_all(root.join("archive")).unwrap();
     std::fs::rename(root.join("src/tree"), root.join("archive/tree")).unwrap();
-    master.note_local(LocalEvent::Renamed { from: p("/src/tree"), to: p("/archive/tree") }).unwrap();
+    master.note_local_batch([LocalEvent::Removed(p("/src/tree")), LocalEvent::Changed(p("/archive/tree"))]).unwrap();
     assert!(matches!(&master.poll(ALICE)[..], [ProtocolMessage::ChangesAvailable { .. }]));
     let (alice_out, _) = pull_changes(&mut master, ALICE, "src", seq1);
     let mut deleted: Vec<_> = alice_out.into_iter().filter_map(|e| (e.kind == ChangeKind::Deleted).then_some(e.path)).collect();
@@ -1436,7 +1461,7 @@ fn master_note_renamed_with_recreated_from_indexes_and_fans_out_both() {
     std::fs::create_dir_all(root.join("src/dir/release")).unwrap();
     std::fs::write(root.join("src/dir/COMMIT"), b"new-commit").unwrap();
     std::fs::write(root.join("src/dir/release/store"), b"new-store").unwrap();
-    master.note_local(LocalEvent::Renamed { from: p("/src/dir"), to: p("/src/dir.old") }).unwrap();
+    master.note_local_batch([LocalEvent::Removed(p("/src/dir")), LocalEvent::Changed(p("/src/dir.old"))]).unwrap();
 
     assert_eq!(master.meta(&p("/src/dir.old/COMMIT")).unwrap().unwrap().content_hash(), hash_bytes(b"old-commit"));
     assert_eq!(master.meta(&p("/src/dir/COMMIT")).unwrap().unwrap().content_hash(), hash_bytes(b"new-commit"));
@@ -1455,7 +1480,7 @@ fn master_note_renamed_with_recreated_from_indexes_and_fans_out_both() {
     std::fs::create_dir_all(root.join("src/dir2")).unwrap();
     std::fs::write(root.join("src/dir2/COMMIT"), b"new-2").unwrap();
     master.note_local(LocalEvent::Changed(p("/src/dir2"))).unwrap();
-    master.note_local(LocalEvent::Renamed { from: p("/src/dir2"), to: p("/src/dir2.old") }).unwrap();
+    master.note_local_batch([LocalEvent::Removed(p("/src/dir2")), LocalEvent::Changed(p("/src/dir2.old"))]).unwrap();
     assert_eq!(master.meta(&p("/src/dir2/COMMIT")).unwrap().unwrap().content_hash(), hash_bytes(b"new-2"));
     assert_eq!(master.meta(&p("/src/dir2.old/COMMIT")).unwrap().unwrap().content_hash(), hash_bytes(b"old-2"));
 }
@@ -1546,17 +1571,14 @@ fn master_refuses_case_colliding_commits_when_case_insensitive_checkout_covers_p
     // 3b. Overwriting /src/README at its exact spelling is NOT a case collision.
     let readme_meta = master.meta(&p("/src/README")).unwrap().unwrap();
     let readme_seq = master.entry_seq("/src/README");
-    let overwrite_readme = ProtocolMessage::commit_rename(
-        TransferId(201),
-        "src",
-        p("/src/other.txt"),
-        other_seq,
-        Some(other_meta.clone()),
-        p("/src/README"),
-        readme_seq,
-        Some(readme_meta),
-        other_meta.clone(),
-    );
+    let overwrite_readme = ProtocolMessage::Commit {
+        transfer_id: TransferId(201),
+        checkout_id: "src".into(),
+        ops: vec![
+            CommitOp { path: p("/src/README"), base_seq: readme_seq, base: Some(readme_meta), new: Some(other_meta.clone()) },
+            CommitOp { path: p("/src/other.txt"), base_seq: other_seq, base: Some(other_meta.clone()), new: None },
+        ],
+    };
     assert_eq!(
         master.expect_rename_accept(ALICE, overwrite_readme, "/src/other.txt", "/src/README"),
         Some(file_node(&other_meta))

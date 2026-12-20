@@ -1378,10 +1378,7 @@ mod tests {
             "src",
             vec![
                 LocalEvent::Changed(CanonicalPath::parse("/src/one.txt").unwrap()),
-                LocalEvent::Renamed {
-                    from: CanonicalPath::parse("/src/old").unwrap(),
-                    to: CanonicalPath::parse("/src/new").unwrap(),
-                },
+                LocalEvent::Removed(CanonicalPath::parse("/src/old").unwrap()),
             ],
         )
         .unwrap();

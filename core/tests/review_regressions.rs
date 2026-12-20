@@ -7,7 +7,8 @@ use arborsync_core::{
     meta::hash_bytes,
     path::conflict_sidecar_path,
     protocol::{
-        ChangeEntry, ChangeKind, ProtocolMessage, TransferFailure, TransferOutcome, TransferResult,
+        ChangeEntry, ChangeKind, CommitOp, ProtocolMessage, TransferFailure, TransferId,
+        TransferOutcome, TransferResult,
     },
     test_support::*,
 };
@@ -129,6 +130,7 @@ fn keep_live_unblocks_next_local_edit() {
         path: p(P),
         outcome: TransferOutcome::Failed(TransferFailure::KeepLive),
         master_seq: 0,
+        op_seqs: Vec::new(),
     }));
 
     fs::write(&f, b"new").unwrap();
@@ -302,10 +304,11 @@ fn master_delayed_stale_hash_is_dropped_after_remote_update_and_aba() {
     assert_eq!(m.meta(&p(aba)).unwrap(), None);
     assert!(m.poll(BACKUP).is_empty(), "ABA stale hash must not fan out");
 
-    // 3. Remote parent directory Rename invalidates in-flight descendant hash on master via prefix.
-    let dir = m.seed_dir(ALICE, "src", "/src/dir");
+    // 3. Remote delete of /src/dir/child + /src/dir invalidates in-flight descendant hash on master.
+    let _dir = m.seed_dir(ALICE, "src", "/src/dir");
     let dir_seq = m.entry_seq("/src/dir");
     m.seed_file(ALICE, "src", "/src/dir/child", b"child-v0");
+    let child_seq = m.entry_seq("/src/dir/child");
     let _ = m.poll(BACKUP);
     s.tree(&root).file("src/dir/child", b"child-v1-edited");
     let child_need = m
@@ -317,17 +320,26 @@ fn master_delayed_stale_hash_is_dropped_after_remote_update_and_aba() {
         .unwrap();
     let child_stale = child_need.run();
 
-    let dir_live = m.meta(&p("/src/dir")).unwrap().unwrap();
+    // Restore on-disk child so remote delete matches indexed base, then commit delete of subtree.
+    s.tree(&root).file("src/dir/child", b"child-v0");
+    let child_live = m.meta(&p("/src/dir/child")).unwrap().unwrap();
     let _ = filetime::set_file_mtime(
-        root.join("src/dir"),
+        root.join("src/dir/child"),
         filetime::FileTime::from_unix_time(
-            dir.mtime_ns().div_euclid(1_000_000_000),
-            dir.mtime_ns().rem_euclid(1_000_000_000) as u32,
+            child_live.mtime_ns().div_euclid(1_000_000_000),
+            child_live.mtime_ns().rem_euclid(1_000_000_000) as u32,
         ),
     );
     m.expect_cas_accept(
         ALICE,
-        commit_rename("src", "/src/dir", dir_seq, "/src/dir2", dir_live),
+        ProtocolMessage::Commit {
+            transfer_id: TransferId::NONE,
+            checkout_id: "src".into(),
+            ops: vec![
+                CommitOp { path: p("/src/dir/child"), base_seq: child_seq, base: None, new: None },
+                CommitOp { path: p("/src/dir"), base_seq: dir_seq, base: None, new: None },
+            ],
+        },
     );
     let _ = m.poll(BACKUP);
 

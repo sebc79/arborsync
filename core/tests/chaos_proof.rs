@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::os::unix::fs::symlink as unix_symlink;
+use std::os::unix::fs::{MetadataExt, symlink as unix_symlink};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -111,6 +111,17 @@ impl SlaveNode {
     fn store(&self) -> &RedbStorage { self.store.as_ref().expect("slave store open") }
 }
 
+#[derive(Default, Clone, Copy, Debug)]
+struct WireStats {
+    bulk_frames: usize,
+    bulk_bytes: u64,
+    need_blobs: usize,
+    need_chunks: usize,
+    blob_offers: usize,
+    changes_pages: usize,
+    truncated_pages: usize,
+}
+
 struct ChaosCluster {
     sandbox: SyncSandbox,
     store_mode: StoreMode,
@@ -125,6 +136,9 @@ struct ChaosCluster {
     master_committed_hashes: HashSet<ContentHash>,
     dropped_any: bool,
     trace: Vec<String>,
+    stats: WireStats,
+    get_changes_max_bytes: Option<u32>,
+    changes_pages_paths: Vec<Vec<CanonicalPath>>,
 }
 
 impl ChaosCluster {
@@ -178,6 +192,45 @@ impl ChaosCluster {
             master_committed_hashes: HashSet::new(),
             dropped_any: false,
             trace: Vec::new(),
+            stats: WireStats::default(),
+            get_changes_max_bytes: None,
+            changes_pages_paths: Vec::new(),
+        }
+    }
+
+    fn reset_stats(&mut self) {
+        self.stats = WireStats::default();
+        self.changes_pages_paths.clear();
+    }
+
+    fn assert_tmp_empty(&self, label: &str) {
+        fn du(d: &Path) -> (u64, usize) {
+            let mut s = (0, 0);
+            if let Ok(rd) = fs::read_dir(d) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if p.is_dir() {
+                        let (a, b) = du(&p);
+                        s.0 += a;
+                        s.1 += b;
+                    } else {
+                        s.0 += e.metadata().map(|m| m.len()).unwrap_or(0);
+                        s.1 += 1;
+                    }
+                }
+            }
+            s
+        }
+        assert_eq!(du(&self.central_root.join(".arborsync-tmp")), (0, 0), "{label}: master .arborsync-tmp leaked");
+        for node in self.slaves.values() {
+            for (ck_id, _, local) in &node.checkouts {
+                assert_eq!(
+                    du(&local.join(".arborsync-tmp")),
+                    (0, 0),
+                    "{label}: slave {} checkout {ck_id} .arborsync-tmp leaked",
+                    node.id
+                );
+            }
         }
     }
 
@@ -409,18 +462,40 @@ impl ChaosCluster {
     fn deliver_at(&mut self, idx: usize) {
         let InFlight { peer, frame } = self.network.remove(idx);
         match frame {
-            Frame::CtrlToMaster(msg) => {
+            Frame::CtrlToMaster(mut msg) => {
+                match &mut msg {
+                    ProtocolMessage::NeedBlob { .. } => self.stats.need_blobs += 1,
+                    ProtocolMessage::NeedChunks { .. } => self.stats.need_chunks += 1,
+                    ProtocolMessage::BlobOffer { .. } => self.stats.blob_offers += 1,
+                    ProtocolMessage::GetChanges { max_bytes, .. } => {
+                        if let Some(cap) = self.get_changes_max_bytes {
+                            *max_bytes = (*max_bytes).min(cap);
+                        }
+                    }
+                    _ => {}
+                }
                 self.log(format!("M<-S({:02x}): {}", peer[0], msg_tag(&msg)));
                 let reply = self.master_mut().handle(peer, msg).unwrap();
                 self.handle_master_reply(peer, reply);
             }
             Frame::BulkToMaster(header, body) => {
+                self.stats.bulk_frames += 1;
+                self.stats.bulk_bytes += body.len() as u64;
                 self.log(format!("M<-BULK({:02x}): {:?} ({}B)", peer[0], header.content_hash, body.len()));
                 let reply = self.master_mut().apply_bulk(peer, header, &body).unwrap();
                 self.handle_master_reply(peer, reply);
             }
             Frame::CtrlToSlave(msg) => {
                 if !self.slaves.get(&peer).is_some_and(|s| s.connected) { return; }
+                match &msg {
+                    ProtocolMessage::NeedChunks { .. } => self.stats.need_chunks += 1,
+                    ProtocolMessage::ChangesResponse { entries, truncated, .. } => {
+                        self.stats.changes_pages += 1;
+                        if *truncated { self.stats.truncated_pages += 1; }
+                        self.changes_pages_paths.push(entries.iter().map(|e| e.path.clone()).collect());
+                    }
+                    _ => {}
+                }
                 let tag = msg_tag(&msg);
                 self.log(format!("S({:02x})<-M: {tag}", peer[0]));
                 let mutates = matches!(
@@ -445,6 +520,8 @@ impl ChaosCluster {
             }
             Frame::BulkToSlave(header, body) => {
                 if !self.slaves.get(&peer).is_some_and(|s| s.connected) { return; }
+                self.stats.bulk_frames += 1;
+                self.stats.bulk_bytes += body.len() as u64;
                 let ctx = format!("Bulk({:?})", header.content_hash);
                 self.log(format!("S({:02x})<-BULK: {:?} ({}B)", peer[0], header.content_hash, body.len()));
                 let unsynced = self.snapshot_unsynced_local(peer);
@@ -461,18 +538,26 @@ impl ChaosCluster {
     }
 
     fn notify_local(&mut self, target: Target, event: LocalEvent) {
+        self.notify_local_batch(target, [event]);
+    }
+
+    fn notify_local_batch(&mut self, target: Target, events: impl IntoIterator<Item = LocalEvent>) {
         match target {
             Target::Master => {
-                self.master_mut().note_local(event).unwrap();
+                self.master_mut().note_local_batch(events).unwrap();
                 self.drain_master_outboxes();
             }
             Target::Slave(peer, ck_id) if self.slaves[&peer].connected => {
-                let msgs = self.slaves.get_mut(&peer).unwrap().slave_mut().note_local(ck_id, event).unwrap();
+                let msgs = self.slaves.get_mut(&peer).unwrap().slave_mut().note_local_batch(ck_id, events).unwrap();
                 self.push_from_slave(peer, msgs);
                 self.pump_slave_background(peer);
             }
             Target::Slave(..) => {}
         }
+    }
+
+    fn notify_rename(&mut self, target: Target, from: CanonicalPath, to: CanonicalPath) {
+        self.notify_local_batch(target, [LocalEvent::Removed(from), LocalEvent::Changed(to)]);
     }
 
     fn target_root_and_rel(&self, target: Target, path: &CanonicalPath) -> (PathBuf, CanonicalPath) {
@@ -531,7 +616,7 @@ impl ChaosCluster {
         }
         if let Some(parent) = th.parent() { fs::create_dir_all(parent).unwrap(); }
         fs::rename(&fh, &th).unwrap();
-        self.notify_local(Target::Slave(peer, ck_id), LocalEvent::Renamed { from: from.clone(), to: to.clone() });
+        self.notify_rename(Target::Slave(peer, ck_id), from.clone(), to.clone());
         true
     }
 
@@ -1444,7 +1529,7 @@ fn review2_probe_master_dir_rename_many_offline() {
     c.quiesce_and_assert_converged(60);
     c.disconnect_slave(BOB);
     fs::rename(c.central_root.join("src/a"), c.central_root.join("src/b")).unwrap();
-    c.notify_local(Target::Master, LocalEvent::Renamed { from: p("/src/a"), to: p("/src/b") });
+    c.notify_rename(Target::Master, p("/src/a"), p("/src/b"));
     c.quiesce_online(30);
     c.connect_slave(BOB);
     c.quiesce_and_assert_converged(60);
@@ -1641,10 +1726,10 @@ fn review3_dir_move_case(by_alice: bool, truncate: bool) {
     if by_alice {
         let s = c.slave_checkout_paths(ALICE, "src").1;
         fs::rename(s.join("a"), s.join("b")).unwrap();
-        c.notify_local(Target::Slave(ALICE, "src"), LocalEvent::Renamed { from: p("/src/a"), to: p("/src/b") });
+        c.notify_rename(Target::Slave(ALICE, "src"), p("/src/a"), p("/src/b"));
     } else {
         fs::rename(c.central_root.join("src/a"), c.central_root.join("src/b")).unwrap();
-        c.notify_local(Target::Master, LocalEvent::Renamed { from: p("/src/a"), to: p("/src/b") });
+        c.notify_rename(Target::Master, p("/src/a"), p("/src/b"));
     }
     c.quiesce_online(30);
     if truncate { review3_force_truncate(&mut c); }
@@ -1696,7 +1781,7 @@ fn run_atomic_save_over_existing_file(sync_tmp: bool) {
         }
         let t0 = c.trace.len();
         fs::rename(bob_src.join(".notes.md.tmp"), bob_src.join("notes.md")).unwrap();
-        c.notify_local(Target::Slave(BOB, "src"), LocalEvent::Renamed { from: p("/src/.notes.md.tmp"), to: p("/src/notes.md") });
+        c.notify_rename(Target::Slave(BOB, "src"), p("/src/.notes.md.tmp"), p("/src/notes.md"));
         c.quiesce_and_assert_converged(60);
         if sync_tmp {
             let rename_trace = &c.trace[t0..];
@@ -1739,7 +1824,7 @@ fn review3_probe_atomic_save_real_mtime() {
     fs::write(bob_src.join(".notes.md.tmp"), b"v2 from bob").unwrap();
     c.notify_local(Target::Slave(BOB, "src"), LocalEvent::Changed(p("/src/.notes.md.tmp")));
     fs::rename(bob_src.join(".notes.md.tmp"), bob_src.join("notes.md")).unwrap();
-    c.notify_local(Target::Slave(BOB, "src"), LocalEvent::Renamed { from: p("/src/.notes.md.tmp"), to: p("/src/notes.md") });
+    c.notify_rename(Target::Slave(BOB, "src"), p("/src/.notes.md.tmp"), p("/src/notes.md"));
     c.quiesce_online(60);
     let rd = |p: PathBuf| fs::read(p).ok().map(|b| String::from_utf8_lossy(&b).into_owned());
     let assert_state = |c: &ChaosCluster, phase: &str| {
@@ -1792,7 +1877,7 @@ fn review3_probe_atomic_save_concurrent_master_edit_conflict() {
         c.network = kept;
 
         fs::rename(bob_src.join(".notes.md.tmp"), bob_src.join("notes.md")).unwrap();
-        c.notify_local(Target::Slave(BOB, "src"), LocalEvent::Renamed { from: p("/src/.notes.md.tmp"), to: p("/src/notes.md") });
+        c.notify_rename(Target::Slave(BOB, "src"), p("/src/.notes.md.tmp"), p("/src/notes.md"));
         // Drive Bob's outbound upload/commit to Master before releasing Master's ChangesAvailable.
         c.quiesce_online(20);
         c.network.extend(held);
@@ -1991,4 +2076,272 @@ fn review4_probe_build_output_storm() {
     let alice: Vec<_> = fs::read_dir(c.slave_checkout_paths(ALICE, "src").1.join("target")).map(|r| r.flatten().map(|e| e.file_name()).collect()).unwrap_or_default();
     eprintln!("PROBE4 storm: {msgs} messages to converge; central target/ {central:?}; alice target/ {alice:?}");
     assert_eq!(central.len(), 1);
+}
+
+fn make_deterministic_payload(len: usize, seed: u32) -> Vec<u8> {
+    let mut block = vec![0u8; 64 * 1024];
+    for (i, b) in block.iter_mut().enumerate() {
+        *b = ((i as u32).wrapping_mul(2654435761).wrapping_add(seed) >> 13) as u8;
+    }
+    let mut out = Vec::with_capacity(len);
+    let mut idx = 0u32;
+    while out.len() < len {
+        let take = (len - out.len()).min(block.len());
+        let start = out.len();
+        out.extend_from_slice(&block[..take]);
+        let tag = idx.to_le_bytes();
+        for (j, &b) in tag.iter().enumerate() {
+            if start + j < out.len() {
+                out[start + j] ^= b;
+            }
+        }
+        idx += 1;
+    }
+    out
+}
+
+#[test]
+fn review4_probe_rename_50mb_zero_bulk() {
+    let mut c = review_cluster();
+    c.quiesce_and_assert_converged(20);
+    let payload = make_deterministic_payload(50 * 1024 * 1024, 0x50);
+    let alice_src = c.slave_checkout_paths(ALICE, "src").1;
+    let bob_src = c.slave_checkout_paths(BOB, "src").1;
+    c.local_write(Target::Slave(ALICE, "src"), &p("/src/big.bin"), WriteKind::File(&payload));
+    c.quiesce_and_assert_converged(60);
+
+    let central_ino = fs::symlink_metadata(c.central_root.join("src/big.bin")).unwrap().ino();
+    let bob_ino = fs::symlink_metadata(bob_src.join("big.bin")).unwrap().ino();
+
+    c.reset_stats();
+    let t0 = Instant::now();
+    fs::rename(alice_src.join("big.bin"), alice_src.join("big-renamed.bin")).unwrap();
+    c.notify_rename(Target::Slave(ALICE, "src"), p("/src/big.bin"), p("/src/big-renamed.bin"));
+    c.quiesce_and_assert_converged(60);
+    let elapsed = t0.elapsed();
+
+    eprintln!("PROBE4 rename-50mb: {:?} in {elapsed:?}", c.stats);
+    assert_eq!(c.stats.bulk_frames, 0, "50MB rename sent bulk frames: {:?}", c.stats);
+    assert_eq!(c.stats.bulk_bytes, 0, "50MB rename sent bulk bytes: {:?}", c.stats);
+    assert_eq!(c.stats.need_blobs, 0, "50MB rename requested NeedBlob: {:?}", c.stats);
+    assert_eq!(c.stats.need_chunks, 0, "50MB rename requested NeedChunks: {:?}", c.stats);
+    assert_eq!(c.stats.blob_offers, 0, "50MB rename sent BlobOffer: {:?}", c.stats);
+    assert!(!c.central_root.join("src/big.bin").exists());
+    assert!(!bob_src.join("big.bin").exists());
+    assert_eq!(fs::symlink_metadata(c.central_root.join("src/big-renamed.bin")).unwrap().len(), payload.len() as u64);
+    assert_eq!(fs::symlink_metadata(bob_src.join("big-renamed.bin")).unwrap().len(), payload.len() as u64);
+    assert_eq!(fs::symlink_metadata(c.central_root.join("src/big-renamed.bin")).unwrap().ino(), central_ino, "central must rename(2) in place");
+    assert_eq!(fs::symlink_metadata(bob_src.join("big-renamed.bin")).unwrap().ino(), bob_ino, "bob must rename(2) in place");
+    c.assert_tmp_empty("review4_probe_rename_50mb_zero_bulk");
+}
+
+#[test]
+fn review4_probe_rename_across_feed_pages_zero_bulk() {
+    let mut c = review_cluster();
+    c.quiesce_and_assert_converged(20);
+    // Seed 2,000 files plus two rename subjects directly on central via one fast rescan.
+    let src_dir = c.central_root.join("src/many");
+    fs::create_dir_all(&src_dir).unwrap();
+    for i in 0..2000 {
+        fs::write(src_dir.join(format!("item_{i:04}.txt")), format!("payload-{}", i % 8)).unwrap();
+    }
+    let body_ab = make_deterministic_payload(8192, 0xAB);
+    let body_xy = make_deterministic_payload(8192, 0xCD);
+    fs::write(c.central_root.join("src/a_old.txt"), &body_ab).unwrap();
+    fs::write(c.central_root.join("src/x_old.txt"), &body_xy).unwrap();
+    c.master_mut().rescan().unwrap();
+    c.drain_master_outboxes();
+    c.quiesce_and_assert_converged(80);
+
+    let bob_src = c.slave_checkout_paths(BOB, "src").1;
+    let bob_x_ino = fs::symlink_metadata(bob_src.join("x_old.txt")).unwrap().ino();
+    c.disconnect_slave(BOB);
+
+    // 1) Normal rename: put(z_new.txt) at seq S, delete(a_old.txt) at seq S+1.
+    fs::rename(c.central_root.join("src/a_old.txt"), c.central_root.join("src/z_new.txt")).unwrap();
+    c.notify_rename(Target::Master, p("/src/a_old.txt"), p("/src/z_new.txt"));
+    // 2) Reverse-order feed: delete(x_old.txt) at seq S+2 (page N), then put(y_new.txt) at seq S+3 (page N+1)
+    //    so Bob must preserve x_old.txt in `.arborsync-tmp/trash/` across feed pages!
+    fs::remove_file(c.central_root.join("src/x_old.txt")).unwrap();
+    c.notify_local(Target::Master, LocalEvent::Removed(p("/src/x_old.txt")));
+    fs::write(c.central_root.join("src/y_new.txt"), &body_xy).unwrap();
+    c.notify_local(Target::Master, LocalEvent::Changed(p("/src/y_new.txt")));
+    c.quiesce_online(40);
+
+    // Force 1 entry per ChangesResponse page so put & delete ALWAYS land on separate feed pages.
+    c.get_changes_max_bytes = Some(1);
+    c.reset_stats();
+    c.connect_slave(BOB);
+    c.quiesce_and_assert_converged(80);
+
+    eprintln!("PROBE4 rename-across-pages: {:?}", c.stats);
+    assert!(c.stats.changes_pages >= 4, "expected >=4 feed pages, got {:?}", c.stats);
+    for page in &c.changes_pages_paths {
+        assert!(
+            !(page.contains(&p("/src/a_old.txt")) && page.contains(&p("/src/z_new.txt"))),
+            "a_old and z_new must land on different pages: {page:?}"
+        );
+        assert!(
+            !(page.contains(&p("/src/x_old.txt")) && page.contains(&p("/src/y_new.txt"))),
+            "x_old and y_new must land on different pages: {page:?}"
+        );
+    }
+    assert_eq!(c.stats.bulk_frames, 0, "cross-page rename sent bulk frames: {:?}", c.stats);
+    assert_eq!(c.stats.bulk_bytes, 0, "cross-page rename sent bulk bytes: {:?}", c.stats);
+    assert_eq!(c.stats.need_blobs, 0, "cross-page rename requested NeedBlob: {:?}", c.stats);
+    assert_eq!(fs::read(bob_src.join("z_new.txt")).unwrap(), body_ab);
+    assert_eq!(fs::read(bob_src.join("y_new.txt")).unwrap(), body_xy);
+    assert_eq!(fs::symlink_metadata(bob_src.join("y_new.txt")).unwrap().ino(), bob_x_ino, "trash-as-source must rename(2) across pages");
+    assert!(!bob_src.join("a_old.txt").exists() && !bob_src.join("x_old.txt").exists());
+    c.assert_tmp_empty("review4_probe_rename_across_feed_pages_zero_bulk");
+}
+
+#[test]
+fn review4_probe_rename_after_truncated_resnapshot_zero_bulk() {
+    let mut c = review_cluster();
+    c.quiesce_and_assert_converged(20);
+    let body = make_deterministic_payload(64 * 1024, 0x77);
+    let src_dir = c.central_root.join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::write(src_dir.join("a_old.bin"), &body).unwrap();
+    for i in 0..80 {
+        fs::write(src_dir.join(format!("m_pad_{i:03}.txt")), format!("pad-{i}")).unwrap();
+    }
+    c.master_mut().rescan().unwrap();
+    c.drain_master_outboxes();
+    c.quiesce_and_assert_converged(60);
+
+    let bob_src = c.slave_checkout_paths(BOB, "src").1;
+    c.disconnect_slave(BOB);
+    fs::rename(src_dir.join("a_old.bin"), src_dir.join("z_new.bin")).unwrap();
+    c.notify_rename(Target::Master, p("/src/a_old.bin"), p("/src/z_new.bin"));
+    c.quiesce_online(40);
+    review3_force_truncate(&mut c);
+
+    // Multi-page truncated snapshot (~2 KiB per page -> >= 4 pages).
+    c.get_changes_max_bytes = Some(2048);
+    c.reset_stats();
+    c.connect_slave(BOB);
+    c.quiesce_and_assert_converged(80);
+
+    eprintln!("PROBE4 rename-truncated: {:?}", c.stats);
+    assert!(c.stats.truncated_pages >= 1, "expected truncated snapshot: {:?}", c.stats);
+    assert!(c.stats.changes_pages >= 2, "expected multi-page snapshot: {:?}", c.stats);
+    assert_eq!(c.stats.bulk_frames, 0, "truncated resnapshot rename sent bulk: {:?}", c.stats);
+    assert_eq!(c.stats.bulk_bytes, 0, "truncated resnapshot rename sent bulk bytes: {:?}", c.stats);
+    assert_eq!(c.stats.need_blobs, 0, "truncated resnapshot rename requested NeedBlob: {:?}", c.stats);
+    assert_eq!(fs::read(bob_src.join("z_new.bin")).unwrap(), body);
+    assert!(!bob_src.join("a_old.bin").exists());
+    c.assert_tmp_empty("review4_probe_rename_after_truncated_resnapshot_zero_bulk");
+}
+
+#[test]
+fn review4_probe_rename_300_file_folder_central_zero_bulk() {
+    let mut c = review_cluster();
+    c.quiesce_and_assert_converged(20);
+    let a_dir = c.central_root.join("src/a");
+    fs::create_dir_all(&a_dir).unwrap();
+    for i in 0..300 {
+        fs::write(a_dir.join(format!("f{i:03}.txt")), format!("folder-file-{i}")).unwrap();
+    }
+    c.master_mut().rescan().unwrap();
+    c.drain_master_outboxes();
+    c.quiesce_and_assert_converged(80);
+
+    let bob_src = c.slave_checkout_paths(BOB, "src").1;
+    c.disconnect_slave(BOB);
+    c.reset_stats();
+
+    fs::rename(c.central_root.join("src/a"), c.central_root.join("src/b")).unwrap();
+    c.notify_rename(Target::Master, p("/src/a"), p("/src/b"));
+    c.quiesce_online(60);
+    c.connect_slave(BOB);
+    c.quiesce_and_assert_converged(80);
+
+    eprintln!("PROBE4 rename-300-folder: {:?}", c.stats);
+    assert_eq!(c.stats.bulk_frames, 0, "300-file folder rename sent bulk: {:?}", c.stats);
+    assert_eq!(c.stats.bulk_bytes, 0, "300-file folder rename sent bulk bytes: {:?}", c.stats);
+    assert_eq!(c.stats.need_blobs, 0, "300-file folder rename requested NeedBlob: {:?}", c.stats);
+    assert_eq!(c.stats.need_chunks, 0, "300-file folder rename requested NeedChunks: {:?}", c.stats);
+    assert_eq!(fs::read_dir(bob_src.join("b")).unwrap().count(), 300);
+    assert!(!bob_src.join("a").exists());
+    assert!(collect_sidecar_hashes(&bob_src).is_empty());
+    c.assert_tmp_empty("review4_probe_rename_300_file_folder_central_zero_bulk");
+}
+
+#[test]
+fn review4_probe_rename_offline_edit_conflicts_and_fetches() {
+    let mut c = review_cluster();
+    c.quiesce_and_assert_converged(20);
+    let orig = b"original-content-before-rename";
+    let edit = b"bob-edited-offline-content";
+    c.local_write(Target::Master, &p("/src/a.txt"), WriteKind::File(orig));
+    c.quiesce_and_assert_converged(40);
+
+    let bob_src = c.slave_checkout_paths(BOB, "src").1;
+    c.disconnect_slave(BOB);
+    fs::rename(c.central_root.join("src/a.txt"), c.central_root.join("src/b.txt")).unwrap();
+    c.notify_rename(Target::Master, p("/src/a.txt"), p("/src/b.txt"));
+    c.quiesce_online(40);
+
+    c.local_write(Target::Slave(BOB, "src"), &p("/src/a.txt"), WriteKind::File(edit));
+    c.reset_stats();
+    c.connect_slave(BOB);
+    c.quiesce_and_assert_converged(80);
+
+    eprintln!("PROBE4 rename-offline-edit: {:?}", c.stats);
+    assert!(c.stats.need_blobs >= 1, "Bob must fetch b.txt via NeedBlob: {:?}", c.stats);
+    assert!(c.stats.bulk_frames >= 1, "Bob must receive b.txt bulk bytes: {:?}", c.stats);
+    assert_eq!(fs::read(bob_src.join("b.txt")).unwrap(), orig);
+    assert!(!bob_src.join("a.txt").exists());
+    assert!(!c.central_root.join("src/a.txt").exists());
+    assert!(
+        collect_sidecar_hashes(&bob_src).contains(&hash_bytes(edit)),
+        "Bob's offline edit must be preserved in .arborsync-conflicts/"
+    );
+    c.assert_tmp_empty("review4_probe_rename_offline_edit_conflicts_and_fetches");
+}
+
+#[test]
+fn review4_probe_atomic_save_no_extra_bulk() {
+    let mut c = review_cluster();
+    c.local_write(Target::Master, &p("/src/notes.md"), WriteKind::File(b"v1-notes"));
+    c.quiesce_and_assert_converged(40);
+    let bob_src = c.slave_checkout_paths(BOB, "src").1;
+    let alice_src = c.slave_checkout_paths(ALICE, "src").1;
+
+    // 1. Unsynced temp file renamed over target: uploads once (Bob->Master) and downloads once (Master->Alice).
+    let v2 = make_deterministic_payload(32 * 1024, 0x22);
+    c.reset_stats();
+    c.local_write(Target::Slave(BOB, "src"), &p("/src/.notes.md.tmp"), WriteKind::File(&v2));
+    fs::rename(bob_src.join(".notes.md.tmp"), bob_src.join("notes.md")).unwrap();
+    c.notify_rename(Target::Slave(BOB, "src"), p("/src/.notes.md.tmp"), p("/src/notes.md"));
+    c.quiesce_and_assert_converged(60);
+    eprintln!("PROBE4 atomic-save unsynced: {:?}", c.stats);
+    assert_eq!(fs::read(c.central_root.join("src/notes.md")).unwrap(), v2);
+    assert_eq!(fs::read(alice_src.join("notes.md")).unwrap(), v2);
+    assert!(!c.central_root.join("src/.notes.md.tmp").exists());
+    assert!(collect_sidecar_hashes(&bob_src).is_empty());
+    assert!(c.stats.bulk_frames <= 2, "unsynced atomic save sent extra bulk: {:?}", c.stats);
+
+    // 2. Synced temp file renamed over target: ZERO bulk transfer in either direction!
+    let v3 = make_deterministic_payload(32 * 1024, 0x33);
+    c.local_write(Target::Slave(BOB, "src"), &p("/src/.notes.md.tmp"), WriteKind::File(&v3));
+    c.quiesce_and_assert_converged(60);
+
+    c.reset_stats();
+    fs::rename(bob_src.join(".notes.md.tmp"), bob_src.join("notes.md")).unwrap();
+    c.notify_rename(Target::Slave(BOB, "src"), p("/src/.notes.md.tmp"), p("/src/notes.md"));
+    c.quiesce_and_assert_converged(60);
+    eprintln!("PROBE4 atomic-save synced: {:?}", c.stats);
+    assert_eq!(c.stats.bulk_frames, 0, "synced atomic save sent bulk: {:?}", c.stats);
+    assert_eq!(c.stats.bulk_bytes, 0, "synced atomic save sent bulk bytes: {:?}", c.stats);
+    assert_eq!(c.stats.need_blobs, 0, "synced atomic save requested NeedBlob: {:?}", c.stats);
+    assert_eq!(c.stats.blob_offers, 0, "synced atomic save sent BlobOffer: {:?}", c.stats);
+    assert_eq!(fs::read(c.central_root.join("src/notes.md")).unwrap(), v3);
+    assert_eq!(fs::read(alice_src.join("notes.md")).unwrap(), v3);
+    assert!(!c.central_root.join("src/.notes.md.tmp").exists());
+    assert!(!alice_src.join(".notes.md.tmp").exists());
+    assert!(collect_sidecar_hashes(&bob_src).is_empty());
+    c.assert_tmp_empty("review4_probe_atomic_save_no_extra_bulk");
 }

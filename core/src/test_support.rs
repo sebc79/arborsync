@@ -898,17 +898,24 @@ pub fn commit_rename(
     to: &str,
     to_new: FileMetadata,
 ) -> ProtocolMessage {
-    ProtocolMessage::commit_rename(
-        TransferId::NONE,
-        ck,
-        p(from),
-        from_seq,
-        None,
-        p(to),
-        None,
-        None,
-        to_new,
-    )
+    ProtocolMessage::Commit {
+        transfer_id: TransferId::NONE,
+        checkout_id: ck.into(),
+        ops: vec![
+            CommitOp {
+                path: p(to),
+                base_seq: None,
+                base: None,
+                new: Some(to_new),
+            },
+            CommitOp {
+                path: p(from),
+                base_seq: from_seq,
+                base: None,
+                new: None,
+            },
+        ],
+    }
 }
 
 pub fn changes_present(ck: &str, path: &str, seq: u64, meta: FileMetadata) -> ProtocolMessage {
@@ -1170,11 +1177,7 @@ impl TestPair {
     }
 
     pub fn note_batch(&mut self, events: impl IntoIterator<Item = LocalEvent>) -> Vec<ProtocolMessage> {
-        let mut out = Vec::new();
-        for ev in events {
-            out.extend(self.slave.note_local("src", ev).unwrap());
-        }
-        out
+        self.slave.note_local_batch("src", events).unwrap()
     }
 
     /// Drive a single slave `BlobOffer` (or `FileAnnounce`) through the

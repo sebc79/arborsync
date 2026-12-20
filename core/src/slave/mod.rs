@@ -2,7 +2,6 @@ mod bulk;
 mod cycle;
 mod local;
 mod reconcile;
-mod rename;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -33,7 +32,8 @@ use crate::transfer::BulkTransfer;
 use crate::tune::Tune;
 
 use bulk::{PendingDownload, PendingUpload};
-use cycle::{CheckoutCycle, DirtyMode, InFlightOp};
+use cycle::{CheckoutCycle, DirtyMode, InFlightEntry};
+use reconcile::LocalRenameCtx;
 
 pub use crate::apply::ApplyError;
 pub use crate::crawl::{RescanStat, RescanStated};
@@ -48,6 +48,10 @@ struct StagedAnnounce {
     base: Option<FileMetadata>,
     base_seq: Option<u64>,
     dirty: bool,
+    force_offer: bool,
+    paired_delete: Option<(CanonicalPath, u64, Option<FileMetadata>)>,
+    drop_unsynced_source: Option<CanonicalPath>,
+    takeover_upload: Option<CanonicalPath>,
 }
 
 #[derive(Debug)]
@@ -202,7 +206,7 @@ impl Verify {
     }
 }
 
-struct Checkout {
+pub(super) struct Checkout {
     id: CheckoutId,
     central: CanonicalPath,
     local: PathBuf,
@@ -213,6 +217,7 @@ struct Checkout {
     verify: Verify,
     plan_gate: PlanGate,
     cycle: CheckoutCycle,
+    catchup_trash: HashMap<ContentHash, Vec<(u64, PathBuf)>>,
     conflict_count: u64,
     recent_conflicts: Vec<(SystemTime, String)>,
 }
@@ -232,6 +237,7 @@ impl Checkout {
             verify: Verify::Idle,
             plan_gate: PlanGate::Live,
             cycle: CheckoutCycle::default(),
+            catchup_trash: HashMap::new(),
             conflict_count,
             recent_conflicts,
         }
@@ -241,9 +247,28 @@ impl Checkout {
         !self.plan_gate.is_live() || !matches!(self.catchup, Catchup::Idle)
     }
 
+    pub(super) fn reclaim_catchup_trash(&mut self) {
+        if self.catchup_trash.is_empty() {
+            return;
+        }
+        for (_, entries) in self.catchup_trash.drain() {
+            for (_, path) in entries {
+                let _ = fs::remove_file(&path);
+            }
+        }
+        let _ = fs::remove_dir(self.local.join(crate::path::RESERVED_TMP).join("trash"));
+    }
+
     pub(super) fn reset_catchup(&mut self) {
         self.catchup = Catchup::Idle;
         self.verify = Verify::Idle;
+        self.reclaim_catchup_trash();
+    }
+}
+
+impl Drop for Checkout {
+    fn drop(&mut self) {
+        self.reclaim_catchup_trash();
     }
 }
 
@@ -804,7 +829,6 @@ impl Slave {
         let pending_uploads: usize = self.pending_uploads.values().map(Vec::len).sum();
         let queues = Queues {
             pending: pending_downloads + pending_uploads,
-            pending_renames: self.checkouts.values().map(|ck| ck.cycle.in_flight_renames()).sum(),
             parked: link.parked,
             sending: link.sending,
             work: link.work_depth,
@@ -882,22 +906,6 @@ impl Slave {
                 None => self.invalidate_hash_prefix(checkout_id, change.path),
             }
         }
-        Ok(())
-    }
-
-    fn rename_index(
-        &mut self,
-        ck: &CheckoutId,
-        from: &CanonicalPath,
-        to: &CanonicalPath,
-        to_new: &FileMetadata,
-        last_synced: index::LastSynced,
-    ) -> Result<(), SlaveError> {
-        index::rename_subtree(&self.store, ck, from, to, to_new, &[], last_synced)
-            .map_err(SlaveError::index)?;
-        let checkout_id = ck.as_str();
-        self.invalidate_hash_prefix(checkout_id, from);
-        self.invalidate_hash_prefix(checkout_id, to);
         Ok(())
     }
 
@@ -1159,7 +1167,7 @@ impl Slave {
         };
         ck.known_master_seq = ck.known_master_seq.max(master_seq);
         if ck.plan_gate.is_held() {
-            ck.catchup = Catchup::Idle;
+            ck.reset_catchup();
             return Ok(Vec::new());
         }
         if truncated && !matches!(ck.catchup, Catchup::Snapshot { .. }) {
@@ -1263,13 +1271,14 @@ impl Slave {
         Ok(Vec::new())
     }
 
-    pub(super) fn apply_remote_present(
+    fn apply_remote_present(
         &mut self,
         checkout_id: &str,
         path: CanonicalPath,
         new: FileMetadata,
         incoming_seq: u64,
         last_synced_row: Option<LastSyncedRow>,
+        local_renames: Option<&mut LocalRenameCtx>,
     ) -> Result<Vec<ProtocolMessage>, SlaveError> {
         let indexed = self.meta(checkout_id, &path)?;
         let effective_basis = last_synced_row.as_ref().map(|r| r.node);
@@ -1307,7 +1316,7 @@ impl Slave {
                     self.set_last_synced(checkout_id, &path, &new, incoming_seq)?;
                     self.advance_cycles_to_pending()
                 } else {
-                    self.apply_new(checkout_id, path, new, SidecarPolicy::AlwaysIfDiffers, incoming_seq)
+                    self.apply_new(checkout_id, path, new, SidecarPolicy::AlwaysIfDiffers, incoming_seq, local_renames)
                 }
             }
             ReplicaAction::DeferToLocalContent => {
@@ -1316,109 +1325,71 @@ impl Slave {
             }
             ReplicaAction::SidecarThenApply => {
                 self.clear_dirty_for_path(checkout_id, &path, keep_strict_descendants);
-                self.apply_new(checkout_id, path, new, SidecarPolicy::AlwaysIfDiffers, incoming_seq)
+                self.apply_new(checkout_id, path, new, SidecarPolicy::AlwaysIfDiffers, incoming_seq, local_renames)
             }
             ReplicaAction::Apply => {
                 self.clear_dirty_for_path(checkout_id, &path, keep_strict_descendants);
                 let policy = SidecarPolicy::IfChangedFrom(
                     current.and_then(|meta| meta.content().map(|(_, hash)| hash)),
                 );
-                self.apply_new(checkout_id, path, new, policy, incoming_seq)
+                self.apply_new(checkout_id, path, new, policy, incoming_seq, local_renames)
             }
         }
     }
 
     fn on_transfer_result(&mut self, result: TransferResult) -> Result<Vec<ProtocolMessage>, SlaveError> {
-        let TransferResult {
-            id,
-            checkout_id,
-            path,
-            outcome,
-            master_seq,
-        } = result;
-
-        // Outbound operation settlement.
-        let op = self.take_in_flight_op(&checkout_id, id);
+        let TransferResult { id, checkout_id, path, outcome, master_seq, op_seqs } = result;
+        let commit = self.take_in_flight_op(&checkout_id, id);
 
         match outcome {
             TransferOutcome::Accepted(node) => {
-                let base_seq = (master_seq > 0).then_some(master_seq);
-                let (accepted_ck, can_fast_forward) = match op {
-                    Some((claim_ck, InFlightOp::Rename { from, to })) => {
-                        self.put_last_synced_row(&claim_ck, &from, None)?;
-                        let matched_local = match node {
-                            Some(accepted) => self
-                                .meta(&claim_ck, &to)?
-                                .filter(|local| file_node(local) == accepted),
-                            None => None,
-                        };
-                        let row = node.map(|node| LastSyncedRow {
-                            node,
-                            content_hash: matched_local.as_ref().map(FileMetadata::content_hash),
-                            meta: matched_local.clone(),
-                            base_seq,
-                        });
-                        self.put_last_synced_row(&claim_ck, &to, row.as_ref())?;
-                        let ff = node.is_none() || matched_local.is_some();
+                let (accepted_ck, can_fast_forward) = match commit {
+                    Some((claim_ck, commit)) => {
+                        let (mut ff, mut first_put) = (true, true);
+                        for (idx, entry) in commit.ops.iter().enumerate() {
+                            let entry_seq = op_seqs.get(idx).copied().filter(|&s| s > 0).or((master_seq > 0).then_some(master_seq));
+                            match entry {
+                                InFlightEntry::Put { path: p, sent } => {
+                                    let exact = if first_put { first_put = false; node == Some(file_node(sent)) } else { true };
+                                    if exact { self.set_last_synced(&claim_ck, p, sent, entry_seq)?; } else { ff = false; }
+                                }
+                                InFlightEntry::Delete { path: p, had_base_seq } => {
+                                    self.put_last_synced_row(&claim_ck, p, None)?;
+                                    ff &= *had_base_seq;
+                                }
+                            }
+                        }
                         (Some(claim_ck), ff)
                     }
-                    Some((
-                        claim_ck,
-                        InFlightOp::Announce {
-                            path: claim_path,
-                            sent,
-                        },
-                    )) => {
-                        let accepted_exact = node == Some(file_node(&sent));
-                        if accepted_exact {
-                            self.set_last_synced(&claim_ck, &claim_path, &sent, base_seq)?;
+                    None if self.checkouts.contains_key(&checkout_id) => {
+                        let base_seq = (master_seq > 0).then_some(master_seq);
+                        let matched = node.and_then(|acc| self.meta(&checkout_id, &path).ok().flatten().filter(|l| file_node(l) == acc));
+                        if let Some(ref local) = matched {
+                            self.set_last_synced(&checkout_id, &path, local, base_seq)?;
                         }
-                        (Some(claim_ck), accepted_exact)
+                        (Some(checkout_id.clone()), matched.is_some())
                     }
-                    Some((
-                        claim_ck,
-                        InFlightOp::Delete {
-                            path: claim_path,
-                            had_base_seq,
-                            ..
-                        },
-                    )) => {
-                        self.put_last_synced_row(&claim_ck, &claim_path, None)?;
-                        (Some(claim_ck), had_base_seq)
-                    }
-                    None => {
-                        if self.checkouts.contains_key(&checkout_id) {
-                            let matched_local = match node {
-                                Some(accepted) => self
-                                    .meta(&checkout_id, &path)?
-                                    .filter(|local| file_node(local) == accepted),
-                                None => None,
-                            };
-                            let ff = matched_local.is_some();
-                            if let Some(ref local) = matched_local {
-                                self.set_last_synced(&checkout_id, &path, local, base_seq)?;
-                            }
-                            (Some(checkout_id.clone()), ff)
-                        } else {
-                            (None, false)
-                        }
-                    }
+                    None => (None, false),
                 };
                 let mut out = self.advance_cycles_to_pending()?;
                 if let Some(ck_name) = accepted_ck {
                     if master_seq > 0 {
                         let ff = self.checkouts.get_mut(&ck_name).is_some_and(|ck| {
                             ck.known_master_seq = ck.known_master_seq.max(master_seq);
-                            can_fast_forward
-                                && master_seq == ck.synced_seq.saturating_add(1)
-                                && !ck.is_catching_up()
+                            if !can_fast_forward || ck.is_catching_up() || master_seq <= ck.synced_seq {
+                                return false;
+                            }
+                            if op_seqs.is_empty() {
+                                master_seq == ck.synced_seq.saturating_add(1)
+                            } else {
+                                let unique: HashSet<u64> = op_seqs.iter().copied().collect();
+                                (master_seq - ck.synced_seq) == op_seqs.len() as u64
+                                    && unique.len() == op_seqs.len()
+                                    && op_seqs.iter().all(|&s| s > ck.synced_seq && s <= master_seq)
+                            }
                         });
-                        if ff {
-                            self.advance_synced_seq(&ck_name, master_seq)?;
-                        }
-                        if self.subscribed {
-                            out.extend(self.maybe_request_changes(&ck_name, false));
-                        }
+                        if ff { self.advance_synced_seq(&ck_name, master_seq)?; }
+                        if self.subscribed { out.extend(self.maybe_request_changes(&ck_name, false)); }
                     }
                     self.maybe_emit_root_report(&ck_name, &mut out)?;
                 }
@@ -1429,18 +1400,19 @@ impl Slave {
                     return Ok(Vec::new());
                 }
                 let mut check_recreated = false;
-                match op.as_ref().map(|(_, inner)| inner) {
-                    Some(InFlightOp::Rename { from, to }) => {
-                        if path == *from {
-                            check_recreated = true;
-                            self.mark_dirty(&checkout_id, to.clone(), DirtyMode::CHANGED);
-                        }
-                        if let Some(ck) = self.checkouts.get_mut(&checkout_id) {
-                            ck.verify = Verify::Pending(None);
+                if let Some((_, commit)) = commit {
+                    let multi = commit.ops.len() > 1;
+                    for entry in commit.ops {
+                        let p = entry.path();
+                        if p == &path {
+                            check_recreated |= matches!(entry, InFlightEntry::Delete { .. });
+                        } else {
+                            self.mark_dirty(&checkout_id, p.clone(), DirtyMode::CHANGED);
                         }
                     }
-                    Some(InFlightOp::Delete { .. }) => check_recreated = true,
-                    Some(InFlightOp::Announce { .. }) | None => {}
+                    if multi {
+                        if let Some(ck) = self.checkouts.get_mut(&checkout_id) { ck.verify.request(); }
+                    }
                 }
                 if master_seq > 0 {
                     if let Some(ck) = self.checkouts.get_mut(&checkout_id) {
@@ -1456,15 +1428,11 @@ impl Slave {
                 self.clear_dirty_for_path(&checkout_id, &path, keep_strict_descendants);
                 let mut msgs = match current {
                     None => {
-                        self.remove_path_with_policy(&checkout_id, &path, SidecarPolicy::AlwaysIfDiffers)?;
+                        self.remove_path_for_sync(&checkout_id, &path, SidecarPolicy::AlwaysIfDiffers, false)?;
                         Vec::new()
                     }
                     Some(winner) => self.apply_new(
-                        &checkout_id,
-                        path,
-                        winner,
-                        SidecarPolicy::AlwaysIfDiffers,
-                        (master_seq > 0).then_some(master_seq),
+                        &checkout_id, path, winner, SidecarPolicy::AlwaysIfDiffers, (master_seq > 0).then_some(master_seq), None,
                     )?,
                 };
                 msgs.extend(self.advance_cycles_to_pending()?);
@@ -1476,7 +1444,17 @@ impl Slave {
             }
             TransferOutcome::Failed(failure) => {
                 if failure == TransferFailure::MissingBlob && self.checkouts.contains_key(&checkout_id) {
-                    self.mark_dirty(&checkout_id, path, DirtyMode::CHANGED);
+                    if let Some((_, commit)) = commit {
+                        for entry in commit.ops {
+                            let mode = match entry {
+                                InFlightEntry::Put { .. } => DirtyMode::FORCE_OFFER,
+                                InFlightEntry::Delete { .. } => DirtyMode::CHANGED,
+                            };
+                            self.mark_dirty(&checkout_id, entry.path().clone(), mode);
+                        }
+                    } else {
+                        self.mark_dirty(&checkout_id, path, DirtyMode::FORCE_OFFER);
+                    }
                 }
                 let mut out = self.advance_cycles_to_pending()?;
                 self.maybe_emit_root_report(&checkout_id, &mut out)?;
@@ -1485,17 +1463,20 @@ impl Slave {
         }
     }
 
-    pub(super) fn apply_new(
+    fn apply_new(
         &mut self,
         checkout_id: &str,
         path: CanonicalPath,
         new: FileMetadata,
         sidecar_policy: SidecarPolicy,
         incoming_seq: Option<u64>,
+        local_renames: Option<&mut LocalRenameCtx>,
     ) -> Result<Vec<ProtocolMessage>, SlaveError> {
         let want_hash = new.content_hash();
         let immediate = if new.is_dir() || new.size() == 0 {
             Some(apply::LiveSource::Bytes(&[]))
+        } else if let Some(part) = self.take_local_rename_source(checkout_id, &new, local_renames)? {
+            Some(apply::LiveSource::Part(part))
         } else {
             self.stage_local_blob(checkout_id, want_hash, new.kind(), new.size())?
         };
@@ -1510,17 +1491,98 @@ impl Slave {
             self.maybe_emit_root_report(checkout_id, &mut out)?;
             return Ok(out);
         }
-        let is_first = self.track_pending_download(
-            checkout_id,
-            path,
-            new,
-            sidecar_policy,
-            incoming_seq,
-        )?;
-        Ok(is_first
-            .then_some(ProtocolMessage::NeedBlob { content_hash: want_hash })
-            .into_iter()
-            .collect())
+        let is_first = self.track_pending_download(checkout_id, path, new, sidecar_policy, incoming_seq)?;
+        Ok(is_first.then_some(ProtocolMessage::NeedBlob { content_hash: want_hash }).into_iter().collect())
+    }
+
+    fn record_catchup_trash(&mut self, checkout_id: &str, hash: ContentHash, size: u64, path: PathBuf) {
+        if let Some(ck) = self.checkouts.get_mut(checkout_id) {
+            ck.catchup_trash.entry(hash).or_default().push((size, path));
+        }
+    }
+
+    fn take_local_rename_source(
+        &mut self,
+        checkout_id: &str,
+        new: &FileMetadata,
+        local_renames: Option<&mut LocalRenameCtx>,
+    ) -> Result<Option<crate::cdc::StagedPart>, SlaveError> {
+        if !new.is_file() || new.size() == 0 {
+            return Ok(None);
+        }
+        let (want_hash, want_size) = (new.content_hash(), new.size());
+        if let Some(ck) = self.checkouts.get_mut(checkout_id) {
+            while let Some(entries) = ck.catchup_trash.get_mut(&want_hash) {
+                let Some(pos) = entries.iter().position(|(sz, _)| *sz == want_size) else { break };
+                let (_, trash_path) = entries.swap_remove(pos);
+                if entries.is_empty() { ck.catchup_trash.remove(&want_hash); }
+                if fs::symlink_metadata(&trash_path).is_ok_and(|md| md.file_type().is_file() && md.len() == want_size) {
+                    return Ok(Some(crate::cdc::StagedPart::from_verified(trash_path, want_size, want_hash)));
+                }
+            }
+        }
+        if let Some(ctx) = local_renames {
+            while let Some(from) = ctx.pending_deletes.get_mut(&want_hash).and_then(Vec::pop) {
+                if !ctx.consumed_deletes.contains(&from) {
+                    if let Some(part) = self.stash_unchanged_file(checkout_id, &from, Some((want_hash, want_size)), true)? {
+                        ctx.consumed_deletes.insert(from);
+                        return Ok(Some(part));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Move an unchanged synced regular file at `path` into `.arborsync-tmp/trash/`
+    /// and return a verified `StagedPart` (0 hashing on clean `StatFingerprint`, <=1 hash on fallback).
+    fn stash_unchanged_file(
+        &self,
+        checkout_id: &str,
+        path: &CanonicalPath,
+        expect: Option<(ContentHash, u64)>,
+        slow_fallback: bool,
+    ) -> Result<Option<crate::cdc::StagedPart>, SlaveError> {
+        let (Some(ls), Some(host)) = (self.last_synced_row(checkout_id, path)?, self.resolve_present_host(checkout_id, path)?) else {
+            return Ok(None);
+        };
+        let local = self.checkout(checkout_id)?.local.clone();
+        if let Some(row) = self.meta_row(checkout_id, path)? {
+            let (hash, size) = (row.meta.content_hash(), row.meta.size());
+            if row.meta.is_file()
+                && size > 0
+                && expect.is_none_or(|e| e == (hash, size))
+                && (ls.content_hash == Some(hash) || ls.node == file_node(&row.meta))
+            {
+                if let (Some(prev_fp), Some(before_fp)) = (row.stat, meta::StatFingerprint::from_path(&host).map_err(SlaveError::io(&host))?) {
+                    if prev_fp.matches_clean(&before_fp, row.observed_at_ns) {
+                        let Some(trash) = apply::move_to_catchup_trash(&local, host.as_path())? else { return Ok(None) };
+                        if fs::symlink_metadata(&trash).is_ok_and(|md| {
+                            md.file_type().is_file() && meta::StatFingerprint::from_metadata(&md).rename_key() == before_fp.rename_key()
+                        }) {
+                            return Ok(Some(crate::cdc::StagedPart::from_verified(trash, size, hash)));
+                        }
+                        let _ = fs::rename(&trash, host.as_path());
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        let Some((want_hash, want_size)) = expect.filter(|_| slow_fallback) else { return Ok(None) };
+        if ls.content_hash != Some(want_hash)
+            || !fs::symlink_metadata(&host).is_ok_and(|md| md.file_type().is_file() && md.len() == want_size)
+        {
+            return Ok(None);
+        }
+        let Some(trash) = apply::move_to_catchup_trash(&local, host.as_path())? else { return Ok(None) };
+        if matches!(
+            meta::observe_isolated_path(&trash).map_err(SlaveError::io(&trash))?,
+            Observation::Present(p) if p.as_meta().is_file() && p.as_meta().size() == want_size && p.content_hash() == want_hash
+        ) {
+            return Ok(Some(crate::cdc::StagedPart::from_verified(trash, want_size, want_hash)));
+        }
+        let _ = fs::rename(&trash, host.as_path());
+        Ok(None)
     }
 
     pub(super) fn detect_on_disk_case_collision(
@@ -1560,7 +1622,7 @@ impl Slave {
             };
             if let Ok(md) = fs::symlink_metadata(&anc_host) {
                 if !md.file_type().is_dir() {
-                    self.remove_path_with_policy(checkout_id, &anc, SidecarPolicy::AlwaysIfDiffers)?;
+                    self.remove_path_for_sync(checkout_id, &anc, SidecarPolicy::AlwaysIfDiffers, false)?;
                 }
             }
         }
@@ -1587,13 +1649,14 @@ impl Slave {
             }
         };
         if let Some(old) = applied.old() {
-            self.preserve_displaced(
+            let _ = self.preserve_displaced(
                 checkout_id,
                 path,
                 old,
                 Some(new.kind()),
                 new.content_hash(),
                 sidecar_policy,
+                false,
             )?;
         }
         let ck = self.checkout(checkout_id)?.id.clone();
@@ -1693,48 +1756,46 @@ impl Slave {
         Ok(true)
     }
 
-    pub(super) fn remove_path_with_policy(
+    pub(super) fn remove_path_for_sync(
         &mut self,
         checkout_id: &str,
         path: &CanonicalPath,
         policy: SidecarPolicy,
+        stash_trash: bool,
     ) -> Result<(), SlaveError> {
         self.clear_pending_under(checkout_id, path);
         self.clear_dirty_for_path(checkout_id, path, false);
         let indexed = self.meta(checkout_id, path)?;
+        if stash_trash {
+            if let Some(part) = self.stash_unchanged_file(checkout_id, path, None, false)? {
+                let (hash, size) = (part.content_hash(), part.size());
+                self.record_catchup_trash(checkout_id, hash, size, part.into_path());
+                return self.purge_deleted_index(checkout_id, path, true);
+            }
+        }
         let (local, relative) = self.checkout_target(checkout_id, path)?;
-        let applied = match apply::mutate(
-            &local,
-            &relative,
-            apply::Mutation::ForceRemove { recursive: true },
-        ) {
+        let mut applied = match apply::mutate(&local, &relative, apply::Mutation::ForceRemove { recursive: true }) {
             Ok(apply::MutationResult::Applied(applied)) => applied,
-            Ok(apply::MutationResult::Diverged(_)) => {
-                unreachable!("recursive ForceRemove never diverges")
-            }
-            Err(apply::ApplyError::EscapesRoot) => {
-                return self.purge_deleted_index(checkout_id, path, indexed.is_some());
-            }
+            Ok(apply::MutationResult::Diverged(_)) => unreachable!("recursive ForceRemove never diverges"),
+            Err(apply::ApplyError::EscapesRoot) => return self.purge_deleted_index(checkout_id, path, indexed.is_some()),
             Err(err) => return Err(err.into()),
         };
-        if let Some(old) = applied.old() {
-            self.preserve_displaced(
-                checkout_id,
-                path,
-                old,
-                None,
-                ContentHash::ZERO,
-                policy,
-            )?;
+        let had_old = applied.old().is_some();
+        if let Some(old) = applied.take_old() {
+            if let Some((hash, size)) = self.preserve_displaced(
+                checkout_id, path, &old, None, ContentHash::ZERO, policy, stash_trash,
+            )? {
+                let tmp = old.into_trash_path();
+                match apply::move_to_catchup_trash(&local, &tmp)? {
+                    Some(trash_path) => self.record_catchup_trash(checkout_id, hash, size, trash_path),
+                    None => { let _ = fs::remove_file(&tmp); }
+                }
+            }
         }
-        self.purge_deleted_index(
-            checkout_id,
-            path,
-            applied.old().is_some() || indexed.is_some(),
-        )
+        self.purge_deleted_index(checkout_id, path, had_old || indexed.is_some())
     }
 
-    fn purge_deleted_index(
+    pub(super) fn purge_deleted_index(
         &mut self,
         checkout_id: &str,
         path: &CanonicalPath,
@@ -1752,7 +1813,8 @@ impl Slave {
         }
     }
 
-    pub(super) fn preserve_displaced(
+    #[allow(clippy::too_many_arguments)]
+    fn preserve_displaced(
         &mut self,
         checkout_id: &str,
         path: &CanonicalPath,
@@ -1760,17 +1822,19 @@ impl Slave {
         incoming_kind: Option<EntryKind>,
         incoming_hash: ContentHash,
         policy: SidecarPolicy,
-    ) -> Result<(), SlaveError> {
+        stash_trash: bool,
+    ) -> Result<Option<(ContentHash, u64)>, SlaveError> {
         let verified = match old.observe().map_err(SlaveError::io(old.tmp_path()))? {
-            Observation::Absent => return Ok(()),
+            Observation::Absent => return Ok(None),
             Observation::Unreadable => return Err(self.unreadable_err(checkout_id, path)?),
             Observation::Present(meta) => meta,
         };
         if verified.is_dir() {
-            return self.sidecar_dir_tree(checkout_id, path, old.tmp_path());
+            self.sidecar_dir_tree(checkout_id, path, old.tmp_path(), stash_trash)?;
+            return Ok(None);
         }
         if incoming_kind == Some(verified.kind()) && verified.content_hash() == incoming_hash {
-            return Ok(());
+            return Ok(None);
         }
         if let SidecarPolicy::IfChangedFrom(expected) = policy {
             let row = self.last_synced_row(checkout_id, path)?;
@@ -1778,17 +1842,17 @@ impl Slave {
             let last_content = row.as_ref().and_then(|r| r.content_hash).or(expected);
             let basis = last_node.unwrap_or(FileNode::ZERO);
             if expected == Some(verified.content_hash())
-                || decide_master_won_delete(
-                    Some(verified.as_meta()),
-                    basis,
-                    last_node,
-                    last_content,
-                ) != DeleteAction::SidecarThenRemove
+                || decide_master_won_delete(Some(verified.as_meta()), basis, last_node, last_content)
+                    != DeleteAction::SidecarThenRemove
             {
-                return Ok(());
+                return Ok(
+                    (stash_trash && verified.as_meta().is_file() && verified.as_meta().size() > 0)
+                        .then(|| (verified.content_hash(), verified.as_meta().size())),
+                );
             }
         }
-        self.save_conflict_sidecar(checkout_id, path, old.tmp_path(), verified.kind(), &verified.content_hash())
+        self.save_conflict_sidecar(checkout_id, path, old.tmp_path(), verified.kind(), &verified.content_hash())?;
+        Ok(None)
     }
 
     fn save_conflict_sidecar(
@@ -1828,7 +1892,9 @@ impl Slave {
         checkout_id: &str,
         dir_path: &CanonicalPath,
         host_dir: &Path,
+        stash_trash: bool,
     ) -> Result<(), SlaveError> {
+        let local = self.checkout(checkout_id)?.local.clone();
         let mut stack: Vec<(Option<CanonicalPath>, PathBuf)> =
             vec![(Some(dir_path.clone()), host_dir.to_path_buf())];
         while let Some((canon_dir, cur_host)) = stack.pop() {
@@ -1881,6 +1947,10 @@ impl Slave {
                             .unwrap_or_else(|_| dir_path.clone())
                     });
                     self.save_conflict_sidecar(checkout_id, &sidecar_key, &child_host, live.kind(), &live.content_hash())?;
+                } else if stash_trash && live.as_meta().is_file() && live.as_meta().size() > 0 {
+                    if let Some(trash_path) = apply::move_to_catchup_trash(&local, &child_host)? {
+                        self.record_catchup_trash(checkout_id, live.content_hash(), live.as_meta().size(), trash_path);
+                    }
                 }
             }
         }

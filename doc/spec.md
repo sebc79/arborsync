@@ -49,7 +49,7 @@ All paths on the wire and in storage are `CanonicalPath` strings:
 
 ### 2.3 Case-Insensitivity Detection & Collision Handling
 - At startup (and on checkout registration), each slave probes its checkout root with `pathconf(_PC_CASE_SENSITIVE)` on macOS (defaulting to `false` on non-macOS platforms) and reports `case_insensitive: bool` per checkout in `Subscribe`.
-- **Master collision rejection**: Master checks for case-folded NFC sibling collisions (`fold_case_nfc`) on `Commit` (put and rename). If a colliding sibling exists under any subscribed case-insensitive checkout, master rejects the mutation with `TransferFailure::CaseCollision { existing }`.
+- **Master collision rejection**: Master checks for case-folded NFC sibling collisions (`fold_case_nfc`) on every `Put` in a `Commit` (ignoring paths deleted in the same `Commit`). If a colliding sibling exists under any subscribed case-insensitive checkout, master rejects the mutation with `TransferFailure::CaseCollision { existing }`.
 - **Slave diversion**: When a case-insensitive slave applies an incoming `ChangeKind::Present` entry whose target collides case-insensitively with a differently-spelled existing sibling on disk, the slave diverts the incoming entry to `<checkout>/.arborsync-conflicts/` rather than silently overwriting the sibling.
 
 ### 2.4 Local Change Detection & macOS FSEvents Catch-Up
@@ -169,31 +169,32 @@ A slave initiates a **Path-Ordered Re-Snapshot (`since_seq = 0`)** in four cases
 3. The page batch is sorted (directories shallowest-first, files/symlinks next, deletes deepest-first) and executed through the single unified entry decision function, then `merge_cursor` advances to `next_after_path`.
 4. On the final page (`next_after_path == None`), any remaining local `META` path under `checkout.central` with no `LAST_SYNCED` row is genuinely new (deleted directories and their contents were already moved to `.arborsync-conflicts/` and removed) and is marked dirty to commit. The slave persists `SYNCED_SEQ = start_seq`, pulls an incremental `GetChanges(start_seq)` tail if `known_master_seq > start_seq`, runs any deferred reconnect rescan, and confirms convergence via `RootReport`.
 
-### 4.4 Unified `Commit` & Seq-Only CAS
+### 4.4 Unified Generic Multi-Op `Commit` & Seq-Only CAS
 All slave-to-master mutations use a single control message:
 ```
 Commit { transfer_id, checkout_id, ops: Vec<CommitOp> }
 CommitOp { path, base_seq: Option<u64>, base: Option<FileMetadata>, new: Option<FileMetadata> }
 ```
-- **1 op, `new: Some(meta)`** — Put (create or update a file, directory, or symlink).
-- **1 op, `new: None`** — Delete `path`.
-- **2 ops, `[CommitOp { path: from, new: None, .. }, CommitOp { path: to, new: Some(to_new), .. }]`** — Atomic rename from `from` to `to`, executed in one master redb write transaction after atomic filesystem rename.
-- Any other op count or shape fails with `TransferFailure::InvalidCommit`.
+- Each `CommitOp` is either a **Put** (`new: Some(meta)`) or a **Delete** (`new: None`).
+- `ops` must be non-empty and contain no duplicate paths; otherwise master fails the commit with `TransferFailure::InvalidCommit`.
+- There is no separate rename message or special-case rename op: a rename of `a` to `b` is expressed as a generic multi-op `Commit` carrying `Put(b)` and `Delete(a)` in one transaction.
 
-Each `LAST_SYNCED` row on slave records `(node: FileNode, content_hash, meta: Option<FileMetadata>, base_seq: Option<u64>)`. Master enforces **seq-only CAS** against `ENTRY_SEQ`:
+Each `LAST_SYNCED` row on slave records `(node: FileNode, content_hash, meta: Option<FileMetadata>, base_seq: Option<u64>)`. Master validates every op in `ops` (ACL, reserved names, case collisions ignoring paths deleted in the same commit, and seq-only CAS against `ENTRY_SEQ`) before mutating disk or redb:
 - **Put**:
   - Idempotent no-op if `current == Some(&new)` (`Accepted` at `live_seq`).
   - Fast path if creating (`current == None && base_seq == None && base == None`) or updating at exact version (`current.is_some() && base_seq == ENTRY_SEQ[path]`).
   - Concurrent update (`base_seq.is_some() && current.is_some()` with `base_seq != live_seq`): delegates to pure `merge_cas(base, live, new)`, which performs a three-way merge over content and metadata (yielding `new` when `live == base`, and resolving disjoint content/metadata edits; see §5.1).
-  - Any other mismatch returns `TransferOutcome::Rejected(current)`.
-- **Delete**: Idempotent `Accepted` if already absent; otherwise requires `base_seq.is_some() && base_seq == ENTRY_SEQ[path]` (and no children for directories), else `Rejected(Some(current))`.
-- **Rename**: Idempotent `Accepted` if `from` is already absent and `to == Some(&to_new)`; otherwise requires `from_seq == ENTRY_SEQ[from]` with unchanged kind and content, plus a target CAS check on `to`:
-  - If `to` is absent on master: requires `to_seq == None && to_base == None`, applied with a no-replace rename (`RENAME_EXCL` / `RENAME_NOREPLACE`).
-  - If `to` exists on master (e.g., atomic save renaming a synced temp file over an existing target): requires `to_seq == ENTRY_SEQ[to]` and compatible replacement kind (non-dir over non-dir, or dir over an empty dir), applied with one atomic replacing filesystem rename after verifying both `from` and `to` on disk.
-  - Both cases commit in a single master redb write transaction that tombstones `from` (and any replaced subtree) and records `to` at the new seq. Any seq mismatch or incompatible target returns `TransferOutcome::Rejected(current)`.
-  - On the slave, renaming a locally created path that was never synced to master (`from` has no `base_seq`) drops local index state for `from` and commits `to` as a normal `Put` with `to`'s `LAST_SYNCED` `base_seq`.
+  - Any other mismatch (or replacing a non-empty directory with a non-directory when children remain outside the commit's deletes, or having a non-directory ancestor not replaced by a directory in the commit) returns `TransferOutcome::Rejected(current)`.
+- **Delete**: Idempotent `Accepted` if already absent; otherwise requires `base_seq.is_some() && base_seq == ENTRY_SEQ[path]` and (for directories) no remaining live children outside the commit's deletes, else `Rejected(Some(current))`.
 
-Master replies to every `Commit` with `TransferResult { id, checkout_id, path, outcome: Accepted(Option<FileNode>) | Rejected(Option<FileMetadata>) | Failed(TransferFailure), master_seq }`.
+Execution and atomicity on master:
+- **Local `rename(2)` optimization**: If a `Put(b)` has the same non-empty kind and content hash as a `Delete(a)` in the same `Commit` (and `b` is not replacing a directory, and no other `Put` in the commit still needs `a`), master verifies `a` (and `b` when replacing) is unchanged on disk (via clean `StatFingerprint` without re-hashing, falling back to full verification) and executes one atomic `rename(2)` from `a` to `b` instead of copying and unlinking. Otherwise `Put(b)` installs from the peer's staged `.part` file or CoW-clones from `CONTENT_INDEX`, or fails with `TransferFailure::MissingBlob`.
+- **Single redb transaction, puts before deletes**: Master writes all missing ancestors, then all `Put`s (shallowest-first, assigning lower `seq`s), then all `Delete`s (deepest-first, assigning higher `seq`s) in **one** ACID redb write transaction so consumers always see `Present(b)` before `Deleted(a)` in the change feed.
+- Master replies to every `Commit` with `TransferResult { id, checkout_id, path, outcome: Accepted(Option<FileNode>) | Rejected(Option<FileMetadata>) | Failed(TransferFailure), master_seq, op_seqs }`, where `op_seqs` carries the exact per-op `ENTRY_SEQ` / `TOMBSTONES` seq (in `ops` order) so the slave records the exact `base_seq` for every op and fast-forwards `synced_seq` when `op_seqs` covers `(synced_seq, master_seq]` bijectively.
+
+On local observation (both slave and master), watchers emit only `Changed` / `Metadata` / `Removed` (no OS rename pairing). To skip re-hashing moved files (even 50 MB or `0o000` files), observation matches newly-present regular files against absent or moved-from `META` rows by `(dev, ino, size, mtime_ns)` (deliberately omitting `ctime_ns`, which POSIX updates on rename):
+- **Synced source (`from` has `base_seq` and matching synced content)**: Slave pairs `[Put(to), Delete(from)]` into one multi-op `Commit` and sends it directly without a `BlobOffer` (falling back once to `BlobOffer -> NeedChunks -> Commit` only if master replies `TransferFailure::MissingBlob`). Similarly, a `Put` whose content hash already exists in a synced `LAST_SYNCED` entry on the slave skips `BlobOffer` (with the same `MissingBlob` fallback); pure creates commit before overwrites in the same batch so chained swaps (`mv a a.old; mv a.new a`) clone on master with zero bulk transfer.
+- **Unsynced source (e.g. atomic save `write .notes.md.tmp` -> `rename .notes.md.tmp notes.md`)**: Slave drops local index state for the unsynced temp path (taking over any pending `BlobOffer` for it) and commits a single-op `Put(notes.md)` using `notes.md`'s existing `LAST_SYNCED.base_seq`, with zero re-hashing and zero conflict.
 
 ---
 
@@ -233,28 +234,30 @@ Changes do not follow moves. A folder or file move is treated as a delete at the
 
 ---
 
-## 6. Content-Addressed FastCDC Transfers (Protocol v12)
+## 6. Content-Addressed FastCDC Transfers (Protocol v13)
 
 ### 6.1 Wire Framing & Limits
-- `PROTOCOL_VERSION = 12`, `PROTOCOL_PREAMBLE = b"arborsync-v12"`.
-- Control stream: `u32be length || bincode(Envelope { version: 12, msg: ProtocolMessage })`. Maximum frame size: **`MAX_CONTROL_FRAME = 2 MiB`** (`CHANGES_PAGE_MAX_BYTES = 1 MiB`). Oversized frames, mismatched versions, or trailing bytes terminate the connection.
+- `PROTOCOL_VERSION = 13`, `PROTOCOL_PREAMBLE = b"arborsync-v13"`.
+- Control stream: `u32be length || bincode(Envelope { version: 13, msg: ProtocolMessage })`. Maximum frame size: **`MAX_CONTROL_FRAME = 2 MiB`** (`CHANGES_PAGE_MAX_BYTES = 1 MiB`). Oversized frames, mismatched versions, or trailing bytes terminate the connection.
 - Bulk stream: `u32be header_len || bincode(BulkHeader { content_hash, chunk_count, size }) || framed_chunks...`.
   - Transport chunks are `u32be len || bytes` (`len <= MAX_BULK_CHUNK = 16 MiB`) whose concatenation has exact length `header.size` and contains chunk records `ChunkHash[32] || u32be chunk_len || chunk_bytes[chunk_len]` (`CHUNK_RECORD_HEADER_LEN = 36`).
 
-### 6.2 FastCDC Chunking & Single-`.part` Staging Lifecycle
+### 6.2 FastCDC Chunking, Single-`.part` Staging & Catch-Up Trash Lifecycle
 - ArborSync uses a zero-dependency streaming **FastCDC** chunker with a 256-entry Gear rolling hash table and normalized two-level cut-point masks:
   - `MIN_CHUNK = 16 KiB`
   - `AVG_CHUNK = 64 KiB`
   - `MAX_CHUNK = 256 KiB`
 - Each chunk is identified by `ChunkHash = BLAKE3(chunk_bytes)`; the whole file is identified by `ContentHash = BLAKE3(file_bytes)`.
 - **`CONTENT_INDEX` points directly at live installed files** — there is no persistent chunk or blob cache on disk.
-- `<root>/.arborsync-tmp/` holds **only** active in-flight `<unique>.part` files (plus transient swap/trash entries during atomic install/remove):
-  - Each transfer allocates one `.part` file sized to `manifest.size`, writes matched local basis chunks and verified incoming network chunks directly at their manifest offset(s) via `pwrite` (`write_all_at`) with zero per-chunk fsyncs.
-  - On completion, the receiver performs **one** streaming whole-file BLAKE3 verification pass and **one** `sync_all()`, then atomically installs that exact `.part` file via rename / `RENAME_SWAP` (`RENAME_EXCHANGE` on Linux) without re-hashing or re-fsyncing.
-  - **RAII & startup cleanup**: In-flight and finalized `.part` handles unlink automatically on `Drop` (any error, hash mismatch, rejection, cancellation, or peer disconnect), and `<root>/.arborsync-tmp/` is wiped cleanly at startup (`Master::open`, `Slave::open`) and checkout reload.
+- `<root>/.arborsync-tmp/` holds **only**:
+  1. Active in-flight `<unique>.part` files (plus transient swap/trash entries during atomic install/remove):
+     - Each transfer allocates one `.part` file sized to `manifest.size`, writes matched local basis chunks and verified incoming network chunks directly at their manifest offset(s) via `pwrite` (`write_all_at`) with zero per-chunk fsyncs.
+     - On completion, the receiver performs **one** streaming whole-file BLAKE3 verification pass and **one** `sync_all()`, then atomically installs that exact `.part` file via rename / `RENAME_SWAP` (`RENAME_EXCHANGE` on Linux) without re-hashing or re-fsyncing.
+  2. **Catch-up trash-as-source (`<checkout>/.arborsync-tmp/trash/`)**: During active catch-up (incremental or snapshot), when a slave applies a remote `ChangeKind::Deleted(a)` for an unchanged regular file (matching `LAST_SYNCED` and `META`), it moves `a` into `<checkout>/.arborsync-tmp/trash/<unique>` and indexes `(content_hash, size, trash_path)` in memory instead of unlinking immediately, so a later `ChangeKind::Present(b)` on a subsequent feed page can rename that file directly into `b` without re-transferring or copying bytes.
+  - **Bounded lifecycle, RAII & startup cleanup**: In-flight and finalized `.part` handles unlink automatically on `Drop`. Catch-up trash is reclaimed immediately (`unlink` all remaining files + remove `trash/` dir) as soon as catch-up returns to `Catchup::Idle`, on `reset_catchup` / `reset_session_state`, and on `Checkout::drop`. `<root>/.arborsync-tmp/` is also wiped cleanly at startup (`Master::open`, `Slave::open`) and checkout reload.
 
 ### 6.3 Upload-Then-Commit Handshake (Slave -> Master)
-For non-empty regular files and symlinks:
+For non-empty regular files and symlinks whose content is not already known to be synced on master (renames and copies of already-synced files skip directly to step 5, falling back once to step 1 on `TransferFailure::MissingBlob`):
 1. Slave computes the FastCDC manifest and sends:
    ```
    BlobOffer { content_hash, size, chunks: Vec<ChunkRef>, hint_path }
@@ -264,15 +267,22 @@ For non-empty regular files and symlinks:
    - Otherwise master allocates one `.arborsync-tmp/<unique>.part` file, `pwrite`s any matching chunks from an ACL-allowed live basis file at `hint_path`, and replies **`NeedChunks { content_hash, missing: Vec<ChunkHash> }`**.
 3. Slave opens a bulk stream and streams only the requested `missing` chunks. (If the local file changed or vanished before streaming, slave sends **`BlobMissing { content_hash }`**, master drops and unlinks the `.part` file, and slave marks the path dirty to re-offer.)
 4. Master verifies each received chunk hash in memory, `pwrite`s it to `.part`, performs one whole-file BLAKE3 verification and one `sync_all()`, and replies **`BlobReady { content_hash }`**.
-5. Upon receiving `BlobReady`, the slave releases the queued **`Commit`**. Master atomically installs the staged `.part` file by direct rename (or CoW-clones from a live `CONTENT_INDEX` hit), unlinks any unconsumed `.part` file immediately via RAII on rejection/no-op/disconnect, and replies **`TransferResult { id, checkout_id, path, outcome, master_seq }`**.
+5. Upon receiving `BlobReady` (or directly for renames/synced copies), the slave sends **`Commit`**. Master atomically installs via direct `rename(2)` from a paired `Delete` in the same commit, from the peer's staged `.part` file, or by CoW-cloning from a live `CONTENT_INDEX` hit, unlinks any unconsumed `.part` file immediately via RAII on rejection/no-op/disconnect, and replies **`TransferResult { id, checkout_id, path, outcome, master_seq, op_seqs }`**.
 
-### 6.4 Download Handshake (Master -> Slave)
-When a slave needs content for an incoming `FileMetadata` from `ChangesResponse`:
-1. **Zero-transfer dedup**: Slave first checks live `CONTENT_INDEX` across **all** its checkouts for a verified local copy of `content_hash`. If found, it stages a `.part` file via CoW clone/copy with zero network transfer.
-2. Otherwise slave sends **`NeedBlob { content_hash }`**.
-3. Master ACL-checks `CONTENT_INDEX` and replies **`BlobManifest { content_hash, size, chunks }`** (or **`BlobMissing { content_hash }`** if the source disappeared).
-4. Slave allocates one `.arborsync-tmp/<unique>.part` file, `pwrite`s any matching chunks from live basis files at the target path(s), and sends **`NeedChunks { content_hash, missing }`**.
-5. Master streams only the missing chunks over a bulk stream; slave verifies each chunk in memory, `pwrite`s it to `.part`, verifies the whole `.part` file and fsyncs once, and atomically installs it by direct rename (CoW-cloning for any additional concurrent waiters for the same blob).
+### 6.4 Download Handshake & Zero-Transfer Rename Invariant (Master -> Slave)
+**Invariant**: The content of a renamed file never crosses the network again; every machine holding an unchanged local copy renames (or CoW-clones) that copy locally.
+
+When a slave applies an incoming non-empty `FileMetadata` from `ChangesResponse` (incremental or re-snapshot), it resolves the content in strict three-step order:
+1. **Local rename (zero copy, zero transfer, zero re-hash on clean `StatFingerprint`)**:
+   - First check active `catchup_trash` (files stashed in `<checkout>/.arborsync-tmp/trash/` by earlier deletes in the same catch-up); if found, pop and atomically rename/swap it directly into the target path.
+   - Else check unchanged regular files slated for `ChangeKind::Deleted(a)` later on the same feed page; if found, move `a` through `trash/` into the target path via atomic rename/swap and mark `a` already moved so its delete only clears index state.
+2. **Local dedup clone/copy (zero network transfer)**:
+   - Search live `CONTENT_INDEX` across **all** checkouts on this slave (plus any remaining catch-up trash entries) for a verified local copy of `content_hash`. If found, stage a `.part` file via CoW clone (`clonefile` / `FICLONE`) or copy and install atomically.
+3. **Network fetch (`NeedBlob`)**:
+   - Only if Steps 1 and 2 find no unchanged local copy anywhere on the slave (for example, local `a` was edited offline and sidecared to `.arborsync-conflicts/` under §5.2), slave sends **`NeedBlob { content_hash }`**.
+   - Master ACL-checks `CONTENT_INDEX` and replies **`BlobManifest { content_hash, size, chunks }`** (or **`BlobMissing { content_hash }`** if the source disappeared).
+   - Slave allocates one `.arborsync-tmp/<unique>.part` file, `pwrite`s any matching chunks from live basis files at the target path(s), and sends **`NeedChunks { content_hash, missing }`**.
+   - Master streams only the missing chunks over a bulk stream; slave verifies each chunk in memory, `pwrite`s it to `.part`, verifies the whole `.part` file and fsyncs once, and atomically installs it by direct rename (CoW-cloning for any additional concurrent waiters for the same blob).
 
 ---
 
@@ -282,7 +292,7 @@ When a slave needs content for an incoming `FileMetadata` from `ChangesResponse`
 All live filesystem mutations go through the `apply` layer:
 - **Copy-on-Write**: Staging from local dedup sources uses `clonefile` on macOS and `ioctl(FICLONE)` on Linux, falling back to a streaming copy if the filesystem does not support reflinks.
 - **Atomic swap**: Replacing an existing live entry uses `renameatx_np(RENAME_SWAP)` on macOS and `renameat2(RENAME_EXCHANGE)` on Linux so the live path is never absent mid-replace and the displaced entry is captured in a temporary path for post-swap verification or sidecar preservation.
-- **Precondition verification**: Conditional create, replace, remove, and rename operations check expected on-disk metadata before committing and report `Diverged` on concurrent modification rather than clobbering.
+- **Precondition verification**: Conditional create, replace, and remove operations check expected on-disk metadata before committing (comparing directories by normalized `mode` and emptiness, excluding kernel-mutated directory `mtime`) and report `Diverged` on concurrent modification rather than clobbering.
 - **Single-pass hash verification**: Regular file content is verified once against `FileMetadata.content_hash()` before install.
 
 ### 7.2 Symlink-Safe Root Confinement (`HostPath`)
@@ -292,7 +302,7 @@ Every filesystem read, stat, hash, chunking, and mutation below a checkout root 
 Each checkout runs an explicit state machine (`Observe -> Diff -> Transfer/Commit -> Apply`) with:
 - **Dirty coalescing**: Rapid local watcher events on the same path merge via a commutative/idempotent `DirtyMode` lattice; parents are drained before children.
 - **In-flight subtree protection**:
-  - An in-flight delete or rename `Commit` blocks overlapping descendant/ancestor mutations until `TransferResult` settles, preventing out-of-order races (such as rename-and-recreate in the same debounce window).
+  - An in-flight structural delete `Commit` blocks overlapping descendant/ancestor mutations until `TransferResult` settles, and every in-flight `Commit` tracks all of its op paths uniformly.
   - An in-flight directory put `Commit` pipelines child commits while preventing duplicate commits on the same path.
 - **Echo suppression without blind timers**: After applying a remote update, the slave writes `META` and `LAST_SYNCED` atomically with the on-disk `StatFingerprint`. Subsequent watcher echoes that match the indexed metadata produce no outbound messages, while an immediate genuine local edit (content, mode, or mtime) commits right away.
 

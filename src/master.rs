@@ -793,13 +793,7 @@ fn watch_central(
             (!path.has_reserved_root_name()).then_some(path)
         },
         |events| {
-            let Some(res) = master.call_blocking(move |st| {
-                let mut hash = Vec::new();
-                for event in events {
-                    hash.extend(st.plan_local(event)?.hash);
-                }
-                Ok::<_, MasterError>(hash)
-            }) else {
+            let Some(res) = master.call_blocking(move |st| Ok::<_, MasterError>(st.plan_local_batch(events)?.hash)) else {
                 return Ok(());
             };
             submit_master_hashes(hash_tx, res?);

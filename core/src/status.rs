@@ -60,7 +60,6 @@ impl Flow {
 pub struct Queues {
     pub outbox: usize,
     pub pending: usize,
-    pub pending_renames: usize,
     pub parked: usize,
     pub sending: usize,
     pub work: usize,
@@ -73,7 +72,6 @@ impl Default for Queues {
         Self {
             outbox: 0,
             pending: 0,
-            pending_renames: 0,
             parked: 0,
             sending: 0,
             work: 0,
@@ -87,13 +85,11 @@ impl Queues {
     pub fn stalled(&self, flow: &Flow) -> bool {
         (self.outbox > 0 && flow.flushed == 0)
             || (self.pending > 0 && flow.bulk_in == 0 && flow.apply_ok == 0)
-            || (self.pending_renames > 0 && flow.cas_accept == 0 && flow.cas_reject == 0)
     }
 
     fn add_assign(&mut self, other: &Self) {
         self.outbox += other.outbox;
         self.pending += other.pending;
-        self.pending_renames += other.pending_renames;
         self.writable = self.writable && other.writable;
         self.fanout_dropped += other.fanout_dropped;
     }
@@ -538,12 +534,8 @@ fn status_tail(flow: &Flow, queues: &Queues, master: bool, error: &Option<LastEr
     } else {
         let _ = write!(
             s,
-            "pending={} pending_renames={} parked={} sending={} work={} ",
-            queues.pending,
-            queues.pending_renames,
-            queues.parked,
-            queues.sending,
-            queues.work,
+            "pending={} parked={} sending={} work={} ",
+            queues.pending, queues.parked, queues.sending, queues.work,
         );
     }
     let _ = write!(s, "last_error={}", display_error(error));

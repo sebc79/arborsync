@@ -486,13 +486,12 @@ fn seq_only_cas_merges_reverted_live_eq_base_and_rejects_stale_delete_or_diverge
     assert_eq!(sandbox.read_central("src/aba.txt"), b"B");
     assert_eq!(master.master_seq().unwrap(), s4);
 
-    // 6. Malformed Commit ops (empty or >2 ops) fail cleanly with InvalidCommit.
+    // 6. Malformed Commit ops (empty or duplicate paths) fail cleanly with InvalidCommit.
     for ops in [
         Vec::new(),
         vec![
             CommitOp { path: p("/src/a"), base_seq: None, base: None, new: None },
-            CommitOp { path: p("/src/b"), base_seq: None, base: None, new: None },
-            CommitOp { path: p("/src/c"), base_seq: None, base: None, new: None },
+            CommitOp { path: p("/src/a"), base_seq: None, base: None, new: None },
         ],
     ] {
         assert!(matches!(

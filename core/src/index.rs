@@ -3,11 +3,89 @@ use std::ops::ControlFlow;
 
 use crate::hash::{DirNode, SubtreeRoot};
 use crate::merkle::{DirChild, dir_node, empty_dir_node, file_node};
-use crate::meta::{EntryKind, FileMetadata, StatFingerprint, now_wall_ns};
-use crate::path::{CanonicalPath, EntryName, join_central, strip_central};
+use crate::meta::{EntryKind, FileMetadata, RegularFileMetadata, StatFingerprint, now_wall_ns};
+use crate::path::{CanonicalPath, EntryName, HostPath};
 use crate::storage::{
-    CheckoutId, LastSyncedRow, RedbReadTxn, RedbStorage, RedbStoreError, RedbWriteBatch,
+    CheckoutId, RedbReadTxn, RedbStorage, RedbStoreError, RedbWriteBatch,
 };
+
+pub(crate) type RenameKey = (u64, u64, u64, i64);
+
+pub(crate) enum RenameHit {
+    Moved { from: CanonicalPath, meta: FileMetadata },
+    Recreated(FileMetadata),
+}
+
+/// Lazy `(dev, ino, size, mtime_ns) -> (path, RegularFileMetadata)` lookup over
+/// a checkout's `META` table for zero-rehash rename detection.
+#[derive(Default)]
+pub(crate) struct RenameLookup {
+    gone: HashMap<RenameKey, (CanonicalPath, RegularFileMetadata)>,
+    all: Option<HashMap<RenameKey, (CanonicalPath, RegularFileMetadata)>>,
+}
+
+impl RenameLookup {
+    pub(crate) fn add_gone(
+        &mut self,
+        store: &RedbStorage,
+        ck: &CheckoutId,
+        prefix: &CanonicalPath,
+    ) -> Result<(), RedbStoreError> {
+        let txn = store.begin_read()?;
+        for (path, row) in txn.range_meta_rows(ck, prefix)? {
+            if let (FileMetadata::File(f), Some(fp)) = (row.meta, row.stat) {
+                self.gone.entry(fp.rename_key()).or_insert((path, f));
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn find(
+        &mut self,
+        store: &RedbStorage,
+        ck: &CheckoutId,
+        scope: &CanonicalPath,
+        target: &CanonicalPath,
+        cur_fp: StatFingerprint,
+        mode: u32,
+        skip: &HashSet<CanonicalPath>,
+        resolve: impl Fn(&CanonicalPath) -> Option<HostPath>,
+    ) -> Option<RenameHit> {
+        let key = cur_fp.rename_key();
+        let make = |f: RegularFileMetadata| f.with_mode(mode).with_mtime(cur_fp.mtime_ns).into_file_metadata();
+        if let Some((from, f)) = self.gone.get(&key) {
+            if from != target && !skip.contains(from) {
+                return Some(RenameHit::Moved { from: from.clone(), meta: make(*f) });
+            }
+        }
+        let all = self.all.get_or_insert_with(|| {
+            let mut m = HashMap::new();
+            if let Ok(txn) = store.begin_read() {
+                if let Ok(rows) = txn.range_meta_rows(ck, scope) {
+                    for (path, row) in rows {
+                        if let (FileMetadata::File(f), Some(fp)) = (row.meta, row.stat) {
+                            m.entry(fp.rename_key()).or_insert((path, f));
+                        }
+                    }
+                }
+            }
+            m
+        });
+        let (from, f) = all.get(&key)?;
+        if from == target || skip.contains(from) {
+            return None;
+        }
+        match resolve(from) {
+            None => Some(RenameHit::Moved { from: from.clone(), meta: make(*f) }),
+            Some(host) => match StatFingerprint::from_path(&host) {
+                Ok(None) => Some(RenameHit::Moved { from: from.clone(), meta: make(*f) }),
+                Ok(Some(live)) if live.rename_key() != key => Some(RenameHit::Recreated(make(*f))),
+                _ => None,
+            },
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LastSynced {
@@ -45,6 +123,7 @@ pub fn commit_leaf(
 
 /// Commit many leaves and recompute each dirty directory once inside a single
 /// ACID write transaction backed by the parent-indexed `CHILDREN` table.
+#[cfg(test)]
 pub fn commit_leaves<'a>(
     store: &RedbStorage,
     ck: &CheckoutId,
@@ -68,104 +147,6 @@ pub fn commit_leaves_with_stats<'a>(
     let observed_at_ns = now_wall_ns();
     store.write_batch(|batch| {
         apply_leaves_in_batch(batch, ck, &changes, &[], &stat_for, observed_at_ns)
-    })
-}
-
-fn remap_prefix(
-    from: &CanonicalPath,
-    to: &CanonicalPath,
-    path: &CanonicalPath,
-) -> CanonicalPath {
-    if path == from {
-        return to.clone();
-    }
-    let rel = strip_central(from, path).expect("descendant under from");
-    join_central(to, rel.as_str().trim_start_matches('/')).expect("valid remapped path")
-}
-
-/// Atomically remap `from` (and any indexed descendants when `to_new` is a
-/// directory) to `to` in a single write transaction, moving descendant
-/// `last_synced` rows and updating all affected `DIR_NODES` and ancestors.
-pub fn rename_subtree(
-    store: &RedbStorage,
-    ck: &CheckoutId,
-    from: &CanonicalPath,
-    to: &CanonicalPath,
-    to_new: &FileMetadata,
-    ancestors: &[(CanonicalPath, FileMetadata)],
-    last_synced: LastSynced,
-) -> Result<(), RedbStoreError> {
-    store.write_batch(|batch| {
-        let purge_to = to != from
-            && (batch.entry_kind(ck, to)? == Some(EntryKind::Dir)
-                || (to_new.is_dir() && last_synced == LastSynced::AdoptLeaf));
-        let (descendant_meta, descendant_last_synced) = if to_new.is_dir() {
-            let metas: Vec<(CanonicalPath, FileMetadata)> = batch
-                .range_meta(ck, from)?
-                .into_iter()
-                .filter(|(path, _)| path != from)
-                .map(|(old_path, meta)| (remap_prefix(from, to, &old_path), meta))
-                .collect();
-            let synced: Vec<(CanonicalPath, CanonicalPath, LastSyncedRow)> = batch
-                .range_last_synced(ck, from)?
-                .into_iter()
-                .filter(|(path, _)| path != from)
-                .map(|(old_path, row)| {
-                    let new_path = remap_prefix(from, to, &old_path);
-                    (old_path, new_path, row)
-                })
-                .collect();
-            (metas, synced)
-        } else {
-            (Vec::new(), Vec::new())
-        };
-
-        let mut changes: Vec<LeafChange<'_>> =
-            Vec::with_capacity(ancestors.len() + descendant_meta.len() + 3);
-        for (dir, found) in ancestors {
-            changes.push(LeafChange {
-                path: dir,
-                meta: Some(found),
-                last_synced,
-            });
-        }
-        changes.push(LeafChange {
-            path: from,
-            meta: None,
-            last_synced,
-        });
-        if purge_to {
-            changes.push(LeafChange {
-                path: to,
-                meta: None,
-                last_synced,
-            });
-        }
-        changes.push(LeafChange {
-            path: to,
-            meta: Some(to_new),
-            last_synced,
-        });
-        for (new_path, meta) in &descendant_meta {
-            changes.push(LeafChange {
-                path: new_path,
-                meta: Some(meta),
-                last_synced: LastSynced::Keep,
-            });
-        }
-
-        let observed_at_ns = now_wall_ns();
-        apply_leaves_in_batch(batch, ck, &changes, &[], &|_| None, observed_at_ns)?;
-
-        if last_synced == LastSynced::Keep {
-            for (old_path, _, _) in &descendant_last_synced {
-                batch.del_last_synced(ck, old_path)?;
-            }
-        }
-        for (_, new_path, row) in &descendant_last_synced {
-            batch.put_last_synced_row(ck, new_path, row)?;
-        }
-        Ok(())
     })
 }
 

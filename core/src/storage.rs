@@ -775,6 +775,14 @@ impl RedbReadTxn {
         collect_prefix(self.meta_table()?, ck, prefix, decode_meta)
     }
 
+    pub fn range_meta_rows(
+        &self,
+        ck: &CheckoutId,
+        prefix: &CanonicalPath,
+    ) -> Result<Vec<(CanonicalPath, MetaRow)>, RedbStoreError> {
+        collect_prefix(self.meta_table()?, ck, prefix, decode_meta_row)
+    }
+
     /// Visit direct Merkle children of `dir` directly from the parent-indexed `CHILDREN` table
     /// without decoding `META` rows or issuing point lookups against `DIR_NODES`.
     pub(crate) fn visit_dir_children(
@@ -1030,22 +1038,6 @@ impl<'txn> RedbWriteBatch<'txn> {
         path: &CanonicalPath,
     ) -> Result<Option<LastSyncedRow>, RedbStoreError> {
         get_row_from_table(self.last_synced_table()?, ck, path, LastSyncedRow::decode)
-    }
-
-    pub fn range_meta(
-        &mut self,
-        ck: &CheckoutId,
-        prefix: &CanonicalPath,
-    ) -> Result<Vec<(CanonicalPath, FileMetadata)>, RedbStoreError> {
-        collect_prefix(self.meta_table()?, ck, prefix, decode_meta)
-    }
-
-    pub fn range_last_synced(
-        &mut self,
-        ck: &CheckoutId,
-        prefix: &CanonicalPath,
-    ) -> Result<Vec<(CanonicalPath, LastSyncedRow)>, RedbStoreError> {
-        collect_prefix(self.last_synced_table()?, ck, prefix, LastSyncedRow::decode)
     }
 
     /// Return the indexed [`EntryKind`] of `path` inside the active write transaction.

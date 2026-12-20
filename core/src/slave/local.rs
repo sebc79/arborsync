@@ -6,11 +6,11 @@ use crate::index;
 use crate::merkle::file_node;
 use crate::meta::{self, FileMetadata};
 use crate::path::CanonicalPath;
-use crate::protocol::ProtocolMessage;
+use crate::protocol::{CommitOp, ProtocolMessage};
 use crate::storage::CheckoutId;
 use crate::watch::LocalEvent;
 
-use super::cycle::DirtyMode;
+use super::cycle::{DirtyMode, InFlightEntry};
 use super::{Slave, SlaveError, StagedAnnounce, is_reserved, stat_for_target};
 
 impl Slave {
@@ -260,6 +260,10 @@ impl Slave {
             base,
             base_seq,
             dirty,
+            force_offer: false,
+            paired_delete: None,
+            drop_unsynced_source: None,
+            takeover_upload: None,
         }))
     }
 
@@ -270,29 +274,40 @@ impl Slave {
         if staged.is_empty() {
             return Ok(Vec::new());
         }
+        let mut synced_hashes: HashSet<crate::hash::ContentHash> = HashSet::new();
+        for row in staged.iter().filter(|r| !r.force_offer && !r.found.is_dir() && r.found.size() > 0 && r.paired_delete.is_none()) {
+            let h = row.found.content_hash();
+            if !synced_hashes.contains(&h) && self.has_synced_blob_on_master(h)? {
+                synced_hashes.insert(h);
+            }
+        }
         let mut by_ck: HashMap<CheckoutId, Vec<index::LeafChange<'_>>> = HashMap::new();
-        let mut stats_by_ck: HashMap<CheckoutId, HashMap<&CanonicalPath, meta::StatFingerprint>> =
-            HashMap::new();
-        for row in staged.iter().filter(|row| row.dirty) {
-            self.index_ancestors(&row.checkout_id, &row.path, index::LastSynced::Keep)?;
-            by_ck.entry(row.ck.clone()).or_default().push(index::LeafChange {
-                path: &row.path,
-                meta: Some(&row.found),
-                last_synced: index::LastSynced::Keep,
-            });
-            if let Some(fp) = row.stat {
-                stats_by_ck
-                    .entry(row.ck.clone())
-                    .or_default()
-                    .insert(&row.path, fp);
+        let mut stats_by_ck: HashMap<CheckoutId, HashMap<&CanonicalPath, meta::StatFingerprint>> = HashMap::new();
+        for row in &staged {
+            if let Some(ref src) = row.takeover_upload {
+                self.cancel_pending_upload(&row.checkout_id, src, row.found.content_hash());
+            }
+            if row.dirty {
+                self.index_ancestors(&row.checkout_id, &row.path, index::LastSynced::Keep)?;
+                by_ck.entry(row.ck.clone()).or_default().push(index::LeafChange {
+                    path: &row.path, meta: Some(&row.found), last_synced: index::LastSynced::Keep,
+                });
+                if let Some(fp) = row.stat {
+                    stats_by_ck.entry(row.ck.clone()).or_default().insert(&row.path, fp);
+                }
+            }
+            if let Some(src) = row.paired_delete.as_ref().map(|(p, _, _)| p)
+                .or(row.drop_unsynced_source.as_ref())
+                .or(row.takeover_upload.as_ref())
+            {
+                by_ck.entry(row.ck.clone()).or_default().push(index::LeafChange {
+                    path: src, meta: None, last_synced: index::LastSynced::Keep,
+                });
             }
         }
         for (ck, changes) in by_ck {
             let stats = stats_by_ck.remove(&ck).unwrap_or_default();
-            let target = self
-                .checkouts
-                .get(ck.as_str())
-                .map(|c| (c.local.clone(), c.central.clone()));
+            let target = self.checkouts.get(ck.as_str()).map(|c| (c.local.clone(), c.central.clone()));
             self.write_indexes_with_stats(&ck, changes, |path| {
                 stats.get(path).copied().or_else(|| stat_for_target(target.as_ref(), path))
             })?;
@@ -300,69 +315,43 @@ impl Slave {
         let mut out = Vec::new();
         for row in staged {
             let transfer_id = self.alloc_transfer_id();
-            if let Some(ck) = self.checkouts.get_mut(&row.checkout_id) {
-                ck.cycle
-                    .record_announce(transfer_id, row.path.clone(), row.found.clone());
+            let same_synced = row.base.as_ref().is_some_and(|b| b.kind() == row.found.kind() && b.content() == row.found.content());
+            let content_hash = row.found.content_hash();
+            let needs_blob = !row.found.is_dir() && row.found.size() > 0 && !same_synced;
+            let skip_offer = !row.force_offer && needs_blob && (row.paired_delete.is_some() || synced_hashes.contains(&content_hash));
+
+            let mut in_flight_ops = vec![InFlightEntry::Put { path: row.path.clone(), sent: row.found.clone() }];
+            let mut commit_ops = vec![CommitOp { path: row.path.clone(), base_seq: row.base_seq, base: row.base, new: Some(row.found) }];
+            if let Some((from, from_seq, from_base)) = row.paired_delete {
+                in_flight_ops.push(InFlightEntry::Delete { path: from.clone(), had_base_seq: true });
+                commit_ops.push(CommitOp { path: from, base_seq: Some(from_seq), base: from_base, new: None });
             }
-            let same_synced_content = row.base.as_ref().is_some_and(|base| {
-                base.kind() == row.found.kind() && base.content() == row.found.content()
-            });
-            let needs_blob = !row.found.is_dir() && row.found.size() > 0 && !same_synced_content;
-            let checkout_id = row.checkout_id;
-            let path = row.path;
-            let found = row.found;
-            let content_hash = found.content_hash();
-            let commit = ProtocolMessage::commit_put(
-                transfer_id,
-                checkout_id.clone(),
-                path.clone(),
-                row.base_seq,
-                row.base,
-                found,
-            );
-            if !needs_blob {
+            if let Some(ck) = self.checkouts.get_mut(&row.checkout_id) {
+                ck.cycle.record_commit(transfer_id, in_flight_ops, None);
+            }
+            let (checkout_id, path) = (row.checkout_id, row.path);
+            let commit = ProtocolMessage::Commit { transfer_id, checkout_id: checkout_id.clone(), ops: commit_ops };
+            if !needs_blob || skip_offer {
                 out.push(commit);
                 continue;
             }
+            let pending = super::bulk::PendingUpload { checkout_id: checkout_id.clone(), path: path.clone(), transfer_id, commit };
             if let Some(queue) = self.pending_uploads.get_mut(&content_hash) {
-                queue.push(super::bulk::PendingUpload {
-                    checkout_id,
-                    path,
-                    transfer_id,
-                    commit,
-                });
+                queue.push(pending);
                 continue;
             }
             let manifest = match self.resolve_present_host(&checkout_id, &path)? {
-                Some(host) => crate::cdc::manifest_for_host(
-                    &host,
-                    content_hash,
-                    crate::cdc::FastCdc::default(),
-                )
-                .map_err(SlaveError::io(&host))?,
+                Some(host) => crate::cdc::manifest_for_host(&host, content_hash, crate::cdc::FastCdc::default()).map_err(SlaveError::io(&host))?,
                 None => None,
             };
             match manifest {
                 Some(manifest) => {
-                    let hint_path = Some(path.clone());
-                    self.pending_uploads.insert(
-                        content_hash,
-                        vec![super::bulk::PendingUpload {
-                            checkout_id,
-                            path,
-                            transfer_id,
-                            commit,
-                        }],
-                    );
+                    self.pending_uploads.insert(content_hash, vec![pending]);
                     out.push(ProtocolMessage::BlobOffer {
-                        content_hash: manifest.content_hash,
-                        size: manifest.size,
-                        chunks: manifest.chunks,
-                        hint_path,
+                        content_hash: manifest.content_hash, size: manifest.size, chunks: manifest.chunks, hint_path: Some(path),
                     });
                 }
                 None => {
-                    // File changed or vanished before we could chunk it; release in-flight op and re-scan path.
                     let _ = self.take_in_flight_op(&checkout_id, transfer_id);
                     self.mark_dirty(&checkout_id, path, DirtyMode::CHANGED);
                 }
@@ -430,11 +419,13 @@ impl Slave {
             let base = row.and_then(|r| r.meta);
             let transfer_id = self.alloc_transfer_id();
             if let Some(ck) = self.checkouts.get_mut(checkout_id) {
-                ck.cycle.record_delete(
+                ck.cycle.record_commit(
                     transfer_id,
-                    path.clone(),
-                    entry_path.clone(),
-                    base_seq.is_some(),
+                    vec![InFlightEntry::Delete {
+                        path: entry_path.clone(),
+                        had_base_seq: base_seq.is_some(),
+                    }],
+                    Some(path.clone()),
                 );
             }
             msgs.push(ProtocolMessage::commit_delete(

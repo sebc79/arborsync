@@ -328,10 +328,43 @@ impl Slave {
         self.advance_cycles_to_pending()
     }
 
+    pub(super) fn has_pending_upload(&self, checkout_id: &str, path: &CanonicalPath, hash: ContentHash) -> bool {
+        self.pending_uploads
+            .get(&hash)
+            .is_some_and(|ups| ups.iter().any(|u| u.checkout_id == checkout_id && &u.path == path))
+    }
+
+    pub(super) fn cancel_pending_upload(&mut self, checkout_id: &str, path: &CanonicalPath, hash: ContentHash) {
+        let mut removed = Vec::new();
+        if let Some(ups) = self.pending_uploads.get_mut(&hash) {
+            ups.retain(|u| if u.checkout_id == checkout_id && &u.path == path { removed.push(u.transfer_id); false } else { true });
+        }
+        for tid in removed {
+            let _ = self.take_in_flight_op(checkout_id, tid);
+        }
+    }
+
+    pub(super) fn has_synced_blob_on_master(&self, hash: ContentHash) -> Result<bool, SlaveError> {
+        let txn = self.store.begin_read().map_err(SlaveError::index)?;
+        for ck in self.checkouts.values() {
+            for path in txn.find_paths_by_content_hash(&ck.id, hash).map_err(SlaveError::index)? {
+                if txn.get_last_synced_row(&ck.id, &path).map_err(SlaveError::index)?
+                    .is_some_and(|r| r.base_seq.is_some() && r.content_hash == Some(hash))
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     pub(super) fn abort_pending_uploads(&mut self, content_hash: ContentHash) {
-        if let Some(uploads) = self.pending_uploads.remove(&content_hash) {
-            for u in uploads {
-                let _ = self.take_in_flight_op(&u.checkout_id, u.transfer_id);
+        for u in self.pending_uploads.remove(&content_hash).unwrap_or_default() {
+            if let Some((ck, commit)) = self.take_in_flight_op(&u.checkout_id, u.transfer_id) {
+                for entry in commit.ops {
+                    self.mark_dirty(&ck, entry.path().clone(), DirtyMode::CHANGED);
+                }
+            } else {
                 self.mark_dirty(&u.checkout_id, u.path, DirtyMode::CHANGED);
             }
         }
@@ -357,9 +390,8 @@ impl Slave {
         }
     }
 
-    /// Search `CONTENT_INDEX` across ALL checkouts on this slave for a verified
-    /// live local copy of `want_hash` (zero-transfer dedup for renames, copies,
-    /// and cross-checkout moves).
+    /// Search `CONTENT_INDEX` and active catch-up trash across ALL checkouts on
+    /// this slave for a verified local copy of `want_hash` (zero-transfer dedup).
     pub(super) fn stage_local_blob(
         &self,
         target_checkout_id: &str,
@@ -368,10 +400,18 @@ impl Slave {
         expected_size: u64,
     ) -> Result<Option<apply::LiveSource<'static>>, SlaveError> {
         let stage_root = self.checkout(target_checkout_id)?.local.clone();
-        for src in self.local_blob_sources(want_hash)? {
-            if let Some(source) =
-                apply::stage_verified_from_path(&stage_root, &src, kind, want_hash)?
-            {
+        let live = self.local_blob_sources(want_hash)?;
+        let trash = self.sorted_checkout_ids().into_iter().flat_map(|id| {
+            self.checkouts
+                .get(&id)
+                .and_then(|ck| ck.catchup_trash.get(&want_hash))
+                .into_iter()
+                .flat_map(move |entries| {
+                    entries.iter().filter_map(move |&(sz, ref p)| (sz == expected_size).then_some(p.as_path()))
+                })
+        });
+        for src in live.iter().map(HostPath::as_path).chain(trash) {
+            if let Some(source) = apply::stage_verified_from_path(&stage_root, src, kind, want_hash)? {
                 if source.size() == expected_size {
                     return Ok(Some(source));
                 }

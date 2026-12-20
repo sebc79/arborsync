@@ -14,27 +14,10 @@ fn canon(host: &Path) -> Option<arborsync_core::CanonicalPath> {
 }
 
 #[test]
-fn both_path_rename_is_one_renamed() {
+fn remove_becomes_removed() {
     let events = [WatchEvent {
         path: PathBuf::from("/src/old.txt"),
-        kind: WatchKind::Rename {
-            to: Some(PathBuf::from("/src/new.txt")),
-        },
-    }];
-    assert_eq!(
-        to_local_events(events, canon),
-        vec![LocalEvent::Renamed {
-            from: p("/src/old.txt"),
-            to: p("/src/new.txt"),
-        }]
-    );
-}
-
-#[test]
-fn from_only_rename_is_removed() {
-    let events = [WatchEvent {
-        path: PathBuf::from("/src/old.txt"),
-        kind: WatchKind::Rename { to: None },
+        kind: WatchKind::Remove,
     }];
     assert_eq!(
         to_local_events(events, canon),
@@ -43,16 +26,23 @@ fn from_only_rename_is_removed() {
 }
 
 #[test]
-fn to_only_rename_is_changed() {
-    let events = [WatchEvent {
-        path: PathBuf::from("/outside/old.txt"),
-        kind: WatchKind::Rename {
-            to: Some(PathBuf::from("/src/new.txt")),
+fn rename_pair_is_removed_and_changed() {
+    let events = [
+        WatchEvent {
+            path: PathBuf::from("/src/old.txt"),
+            kind: WatchKind::Remove,
         },
-    }];
+        WatchEvent {
+            path: PathBuf::from("/src/new.txt"),
+            kind: WatchKind::Create,
+        },
+    ];
     assert_eq!(
         to_local_events(events, canon),
-        vec![LocalEvent::Changed(p("/src/new.txt"))]
+        vec![
+            LocalEvent::Removed(p("/src/old.txt")),
+            LocalEvent::Changed(p("/src/new.txt")),
+        ]
     );
 }
 
@@ -99,31 +89,26 @@ fn outside_map_is_dropped() {
 }
 
 #[test]
-fn renames_are_ordered_before_other_events_in_same_batch() {
+fn preserves_event_order_in_batch() {
     let events = [
         WatchEvent {
             path: PathBuf::from("/src/old.txt"),
+            kind: WatchKind::Remove,
+        },
+        WatchEvent {
+            path: PathBuf::from("/src/new.txt"),
             kind: WatchKind::Create,
         },
         WatchEvent {
             path: PathBuf::from("/src/file.txt"),
             kind: WatchKind::Write,
         },
-        WatchEvent {
-            path: PathBuf::from("/src/old.txt"),
-            kind: WatchKind::Rename {
-                to: Some(PathBuf::from("/src/new.txt")),
-            },
-        },
     ];
     assert_eq!(
         to_local_events(events, canon),
         vec![
-            LocalEvent::Renamed {
-                from: p("/src/old.txt"),
-                to: p("/src/new.txt"),
-            },
-            LocalEvent::Changed(p("/src/old.txt")),
+            LocalEvent::Removed(p("/src/old.txt")),
+            LocalEvent::Changed(p("/src/new.txt")),
             LocalEvent::Changed(p("/src/file.txt")),
         ]
     );

@@ -281,7 +281,10 @@ impl ExpectedEntry {
     }
 
     pub fn matches(&self, observed: &VerifiedMetadata) -> bool {
-        self.0 == *observed.as_meta()
+        match (&self.0, observed.as_meta()) {
+            (FileMetadata::Dir(a), FileMetadata::Dir(b)) => a.mode() == b.mode(),
+            (a, b) => a == b,
+        }
     }
 }
 
@@ -451,12 +454,6 @@ impl Applied {
 pub enum MutationResult {
     Applied(Applied),
     Diverged(ObservedEntry),
-}
-
-pub enum RenameMutationResult {
-    Applied,
-    DivergedFrom(ObservedEntry),
-    DivergedTo(ObservedEntry),
 }
 
 // ---------------------------------------------------------------------------
@@ -969,7 +966,7 @@ fn observe_for_divergence(target: &HostPath) -> Result<ObservedEntry, ApplyError
     Ok(ObservedEntry::from_observation(obs))
 }
 
-fn verify_expected(
+pub(crate) fn verify_expected(
     target: &HostPath,
     expected: &ExpectedEntry,
     require_empty_dir: bool,
@@ -1077,7 +1074,7 @@ fn swap_staged_into(
 }
 
 // ---------------------------------------------------------------------------
-// Idempotent mutate / mutate_rename
+// Idempotent mutate & local rename / catch-up trash helpers
 // ---------------------------------------------------------------------------
 
 /// Execute a conditional or authoritative idempotent filesystem mutation at
@@ -1390,79 +1387,65 @@ pub(crate) fn mutate(
     }
 }
 
-/// Conditional rename (`from` -> `to`) that verifies `from` matches
-/// `expected_from` on disk. When `expected_to` is `None`, fails without
-/// overwriting if `to` exists; when `Some`, verifies `to` matches on disk and
-/// atomically replaces it with one POSIX rename.
-pub(crate) fn mutate_rename(
+/// Atomically rename an already-verified regular file or symlink `from` -> `to`
+/// under `root` (creating missing parent directories for `to`, applying `to_new`
+/// mode/mtime, and fsyncing affected parent directories). When `replace == false`,
+/// uses no-replace rename (`RENAME_EXCL` / `RENAME_NOREPLACE`).
+pub(crate) fn rename_file(
     root: &Path,
     from: &CanonicalPath,
     to: &CanonicalPath,
-    expected_from: ExpectedEntry,
-    expected_to: Option<ExpectedEntry>,
+    replace: bool,
     to_new: &FileMetadata,
-) -> Result<RenameMutationResult, ApplyError> {
+) -> Result<Result<(), (CanonicalPath, ObservedEntry)>, ApplyError> {
     let from_host = HostPath::resolve(root, from)?;
     let to_host = HostPath::resolve(root, to)?;
     let (from_path, to_path) = (from_host.as_path(), to_host.as_path());
-
-    if let Err(obs) = verify_expected(&from_host, &expected_from, false)? {
-        return Ok(RenameMutationResult::DivergedFrom(obs));
-    }
-    if let Some(ref exp_to) = expected_to {
-        if let Err(obs) = verify_expected(&to_host, exp_to, true)? {
-            return Ok(RenameMutationResult::DivergedTo(obs));
-        }
-    }
     if let Some(parent) = to_path.parent() {
         if !ensure_parents(parent)? {
-            return Ok(RenameMutationResult::DivergedTo(
-                ObservedEntry::NonDirAncestor,
-            ));
+            return Ok(Err((to.clone(), ObservedEntry::NonDirAncestor)));
         }
     }
     let _widen_from = widen_parent(from_path)?;
     let _widen_to = widen_parent(to_path)?;
-    let is_dir = expected_from.expects_dir();
-    let replace = expected_to.is_some();
-    match rename_entry_with_dir_widen(from_path, to_path, Some(is_dir), replace) {
+    match rename_entry_with_dir_widen(from_path, to_path, Some(false), replace) {
         Ok(_) => {
-            if !is_dir && !replace {
-                let post_obs = meta::observe_path(&to_host).map_err(at(to_path))?;
-                let matched = matches!(
-                    &post_obs,
-                    Observation::Present(v) if expected_from.matches(v)
-                );
-                if !matched {
-                    let _ = rename_noreplace(to_path, from_path, false);
-                    return Ok(RenameMutationResult::DivergedFrom(
-                        ObservedEntry::from_observation(post_obs),
-                    ));
-                }
-            }
             apply_entry_meta(to_path, to_new)?;
             sync_parent(to_path)?;
             if from_path.parent() != to_path.parent() {
                 sync_parent(from_path)?;
             }
-            Ok(RenameMutationResult::Applied)
+            Ok(Ok(()))
         }
-        Err(err) if is_exists_err(&err) => Ok(RenameMutationResult::DivergedTo(
-            observe_for_divergence(&to_host)?,
-        )),
         Err(err) if meta::is_absent_err(&err) => {
-            Ok(RenameMutationResult::DivergedFrom(ObservedEntry::Absent))
+            Ok(Err((from.clone(), ObservedEntry::Absent)))
         }
-        Err(err) if is_not_dir_err(&err) || err.raw_os_error() == Some(libc::EISDIR) => {
-            Ok(RenameMutationResult::DivergedTo(
-                if is_not_dir_err(&err) && !replace {
-                    ObservedEntry::NonDirAncestor
-                } else {
-                    observe_for_divergence(&to_host)?
-                },
-            ))
+        Err(err) if is_exists_err(&err) || is_not_dir_err(&err) || err.raw_os_error() == Some(libc::EISDIR) => {
+            let obs = if is_not_dir_err(&err) && !replace {
+                ObservedEntry::NonDirAncestor
+            } else {
+                observe_for_divergence(&to_host)?
+            };
+            Ok(Err((to.clone(), obs)))
         }
         Err(err) => Err(at(to_path)(err)),
+    }
+}
+
+/// Move a regular file into `<root>/.arborsync-tmp/trash/<unique>` for reuse as
+/// a local rename source during active catch-up. Returns `Ok(None)` if `src` is absent.
+pub(crate) fn move_to_catchup_trash(root: &Path, src: &Path) -> Result<Option<PathBuf>, ApplyError> {
+    let dir = root.join(RESERVED_TMP).join("trash");
+    fs::create_dir_all(&dir).map_err(at(&dir))?;
+    let dst = dir.join(unique_tmp_name("f-"));
+    let _widen = widen_parent(src)?;
+    match fs::rename(src, &dst) {
+        Ok(()) => {
+            sync_parent(src)?;
+            Ok(Some(dst))
+        }
+        Err(err) if meta::is_absent_err(&err) => Ok(None),
+        Err(err) => Err(at(src)(err)),
     }
 }
 

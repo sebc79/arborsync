@@ -362,41 +362,50 @@ pub fn classify(
             need_rescan = true;
             continue;
         }
-        if let Some(watch) = from_notify(event) {
-            mapped.push(watch);
-        }
+        mapped.extend(from_notify(event));
     }
     (need_rescan, mapped)
 }
 
-pub fn from_notify(event: &Event) -> Option<WatchEvent> {
+pub fn from_notify(event: &Event) -> Vec<WatchEvent> {
     if event.need_rescan() {
-        return None;
+        return Vec::new();
     }
-    let path = event.paths.first()?.clone();
-    let kind = match event.kind {
-        EventKind::Create(_) => WatchKind::Create,
-        EventKind::Modify(ModifyKind::Data(_)) => WatchKind::Write,
-        EventKind::Modify(ModifyKind::Metadata(_)) => WatchKind::Metadata,
-        EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => WatchKind::Rename {
-            to: event.paths.get(1).cloned(),
-        },
-        EventKind::Modify(ModifyKind::Name(RenameMode::From)) => WatchKind::Rename { to: None },
-        EventKind::Modify(ModifyKind::Name(RenameMode::To)) => WatchKind::Create,
+    let Some(path) = event.paths.first().cloned() else {
+        return Vec::new();
+    };
+    match event.kind {
+        EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(RenameMode::To)) => {
+            vec![WatchEvent { path, kind: WatchKind::Create }]
+        }
+        EventKind::Modify(ModifyKind::Data(_))
+        | EventKind::Modify(ModifyKind::Any | ModifyKind::Other)
+        | EventKind::Any => vec![WatchEvent { path, kind: WatchKind::Write }],
+        EventKind::Modify(ModifyKind::Metadata(_)) => {
+            vec![WatchEvent { path, kind: WatchKind::Metadata }]
+        }
+        EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(RenameMode::From)) => {
+            vec![WatchEvent { path, kind: WatchKind::Remove }]
+        }
+        EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => {
+            let mut out = vec![WatchEvent { path, kind: WatchKind::Remove }];
+            if let Some(to) = event.paths.get(1).cloned() {
+                out.push(WatchEvent { path: to, kind: WatchKind::Create });
+            }
+            out
+        }
         EventKind::Modify(ModifyKind::Name(RenameMode::Any | RenameMode::Other)) => {
-            if event.paths.len() >= 2 {
-                WatchKind::Rename {
-                    to: event.paths.get(1).cloned(),
-                }
+            if let Some(to) = event.paths.get(1).cloned() {
+                vec![
+                    WatchEvent { path, kind: WatchKind::Remove },
+                    WatchEvent { path: to, kind: WatchKind::Create },
+                ]
             } else {
-                WatchKind::Write
+                vec![WatchEvent { path, kind: WatchKind::Write }]
             }
         }
-        EventKind::Remove(_) => WatchKind::Remove,
-        EventKind::Modify(ModifyKind::Any | ModifyKind::Other) | EventKind::Any => WatchKind::Write,
-        EventKind::Access(_) | EventKind::Other => return None,
-    };
-    Some(WatchEvent { path, kind })
+        EventKind::Access(_) | EventKind::Other => Vec::new(),
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -688,84 +697,71 @@ pub(crate) mod tests {
 
     #[test]
     fn maps_notify_kinds() {
-        let create = from_notify(&event(EventKind::Create(CreateKind::File), &["/a"])).unwrap();
-        assert_eq!(create.path, PathBuf::from("/a"));
-        assert_eq!(create.kind, WatchKind::Create);
+        let create = from_notify(&event(EventKind::Create(CreateKind::File), &["/a"]));
+        assert_eq!(create, vec![arborsync_core::watch::WatchEvent { path: PathBuf::from("/a"), kind: WatchKind::Create }]);
 
         let write = from_notify(&event(
             EventKind::Modify(ModifyKind::Data(DataChange::Content)),
             &["/w"],
-        ))
-        .unwrap();
-        assert_eq!(write.kind, WatchKind::Write);
+        ));
+        assert_eq!(write[0].kind, WatchKind::Write);
 
         let meta = from_notify(&event(
             EventKind::Modify(ModifyKind::Metadata(MetadataKind::Permissions)),
             &["/m"],
-        ))
-        .unwrap();
-        assert_eq!(meta.kind, WatchKind::Metadata);
+        ));
+        assert_eq!(meta[0].kind, WatchKind::Metadata);
 
         let both = from_notify(&event(
             EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
             &["/old", "/new"],
-        ))
-        .unwrap();
-        assert_eq!(both.path, PathBuf::from("/old"));
-        assert_eq!(
-            both.kind,
-            WatchKind::Rename {
-                to: Some(PathBuf::from("/new"))
-            }
-        );
+        ));
+        assert_eq!(both, vec![
+            arborsync_core::watch::WatchEvent { path: PathBuf::from("/old"), kind: WatchKind::Remove },
+            arborsync_core::watch::WatchEvent { path: PathBuf::from("/new"), kind: WatchKind::Create },
+        ]);
 
         let from_only = from_notify(&event(
             EventKind::Modify(ModifyKind::Name(RenameMode::From)),
             &["/old"],
-        ))
-        .unwrap();
-        assert_eq!(from_only.kind, WatchKind::Rename { to: None });
+        ));
+        assert_eq!(from_only, vec![arborsync_core::watch::WatchEvent { path: PathBuf::from("/old"), kind: WatchKind::Remove }]);
 
         let to_only = from_notify(&event(
             EventKind::Modify(ModifyKind::Name(RenameMode::To)),
             &["/new"],
-        ))
-        .unwrap();
-        assert_eq!(to_only.kind, WatchKind::Create);
+        ));
+        assert_eq!(to_only, vec![arborsync_core::watch::WatchEvent { path: PathBuf::from("/new"), kind: WatchKind::Create }]);
 
         let any_pair = from_notify(&event(
             EventKind::Modify(ModifyKind::Name(RenameMode::Any)),
             &["/old", "/new"],
-        ))
-        .unwrap();
-        assert_eq!(
-            any_pair.kind,
-            WatchKind::Rename {
-                to: Some(PathBuf::from("/new"))
-            }
-        );
+        ));
+        assert_eq!(any_pair, vec![
+            arborsync_core::watch::WatchEvent { path: PathBuf::from("/old"), kind: WatchKind::Remove },
+            arborsync_core::watch::WatchEvent { path: PathBuf::from("/new"), kind: WatchKind::Create },
+        ]);
 
         let any_one = from_notify(&event(
             EventKind::Modify(ModifyKind::Name(RenameMode::Any)),
             &["/x"],
-        ))
-        .unwrap();
-        assert_eq!(any_one.kind, WatchKind::Write);
+        ));
+        assert_eq!(any_one[0].kind, WatchKind::Write);
 
-        let remove = from_notify(&event(EventKind::Remove(RemoveKind::File), &["/gone"])).unwrap();
-        assert_eq!(remove.kind, WatchKind::Remove);
+        let remove = from_notify(&event(EventKind::Remove(RemoveKind::File), &["/gone"]));
+        assert_eq!(remove[0].kind, WatchKind::Remove);
 
-        let any = from_notify(&event(EventKind::Any, &["/q"])).unwrap();
-        assert_eq!(any.kind, WatchKind::Write);
+        let any = from_notify(&event(EventKind::Any, &["/q"]));
+        assert_eq!(any[0].kind, WatchKind::Write);
 
         assert!(
             from_notify(&event(
                 EventKind::Access(notify::event::AccessKind::Any),
                 &["/a"]
             ))
-            .is_none()
+            .is_empty()
         );
-        assert!(from_notify(&event(EventKind::Other, &["/a"])).is_none());
+        assert!(from_notify(&event(EventKind::Other, &["/a"])).is_empty());
     }
 
     #[test]

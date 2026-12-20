@@ -582,6 +582,13 @@ impl StatFingerprint {
         }
     }
 
+    /// Key for matching a renamed regular file to its prior indexed entry
+    /// without re-hashing. Deliberately omits `ctime_ns` because `rename(2)`
+    /// updates `ctime` on POSIX/APFS.
+    pub(crate) const fn rename_key(&self) -> (u64, u64, u64, i64) {
+        (self.dev, self.ino, self.size, self.mtime_ns)
+    }
+
     /// True iff `self` matches `current` exactly on `(dev, ino, size, mtime_ns, ctime_ns)`
     /// AND is not racily clean under git's rule (`current.mtime_ns < observed_at_ns`
     /// and `current.ctime_ns < observed_at_ns`).
@@ -992,15 +999,24 @@ pub fn inspect_for_hash_with_stat(
     previous: Option<&FileMetadata>,
     stat: Option<(StatFingerprint, i64)>,
 ) -> Result<Inspected, io::Error> {
+    inspect_for_hash_or_rename(host, previous, stat, |_, _| None)
+}
+
+pub(crate) fn inspect_for_hash_or_rename(
+    host: &HostPath,
+    previous: Option<&FileMetadata>,
+    stat: Option<(StatFingerprint, i64)>,
+    mut on_miss: impl FnMut(StatFingerprint, u32) -> Option<FileMetadata>,
+) -> Result<Inspected, io::Error> {
     inspect_inner(host, |md, mode, _| {
-        let (Some(FileMetadata::File(prev)), Some((prev_fp, observed_at_ns))) = (previous, stat)
-        else {
-            return None;
-        };
         let current_fp = StatFingerprint::from_metadata(md);
-        prev_fp
-            .matches_clean(&current_fp, observed_at_ns)
-            .then(|| prev.with_mode(mode).into_file_metadata())
+        if let (Some(FileMetadata::File(prev)), Some((prev_fp, observed_at_ns))) = (previous, stat)
+        {
+            if prev_fp.matches_clean(&current_fp, observed_at_ns) {
+                return Some(prev.with_mode(mode).into_file_metadata());
+            }
+        }
+        on_miss(current_fp, mode)
     })
 }
 
@@ -1021,20 +1037,6 @@ pub fn inspect_for_hash(
     })
 }
 
-/// Like [`collect_for_rescan`], preserving whether a missing result was
-/// `NotFound` (`Absent`) or `PermissionDenied`/special (`Skipped`).
-pub fn collect_for_rescan_status(
-    host: &HostPath,
-    previous: Option<&FileMetadata>,
-) -> Result<Collected, io::Error> {
-    match inspect_for_hash(host, previous)? {
-        Inspected::Ready(meta) => Ok(Collected::Present(meta)),
-        Inspected::Absent => Ok(Collected::Absent),
-        Inspected::Skipped => Ok(Collected::Skipped),
-        Inspected::NeedHash(_) => collect_from_path_status(host),
-    }
-}
-
 /// Re-stat `host` and reuse `previous.content_hash` when kind, size, and
 /// mtime match (`spec.md` §6 / §7). Mode is not a miss. Missing row or a
 /// miss falls through to [`collect_from_path`].
@@ -1042,9 +1044,10 @@ pub fn collect_for_rescan(
     host: &HostPath,
     previous: Option<&FileMetadata>,
 ) -> Result<Option<FileMetadata>, io::Error> {
-    Ok(match collect_for_rescan_status(host, previous)? {
-        Collected::Present(meta) => Some(meta),
-        Collected::Absent | Collected::Skipped => None,
+    Ok(match inspect_for_hash(host, previous)? {
+        Inspected::Ready(meta) => Some(meta),
+        Inspected::Absent | Inspected::Skipped => None,
+        Inspected::NeedHash(_) => collect_from_path(host)?,
     })
 }
 

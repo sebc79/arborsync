@@ -11,8 +11,8 @@ use arborsync_core::protocol::{
 use arborsync_core::test_support::p;
 
 #[test]
-fn preamble_is_ascii_arborsync_v12() {
-    assert_eq!(PROTOCOL_PREAMBLE, b"arborsync-v12");
+fn preamble_is_ascii_arborsync_v13() {
+    assert_eq!(PROTOCOL_PREAMBLE, b"arborsync-v13");
 }
 
 #[test]
@@ -63,6 +63,7 @@ fn transfer_result_variants_round_trip_through_the_frame() {
             path: p("/src/a.txt"),
             outcome: TransferOutcome::Accepted(Some(FileNode::from_bytes([4; 32]))),
             master_seq: 1,
+            op_seqs: vec![1],
         }),
         ProtocolMessage::TransferResult(TransferResult {
             id: TransferId(2),
@@ -75,6 +76,7 @@ fn transfer_result_variants_round_trip_through_the_frame() {
                 ContentHash::from_bytes([5; 32]),
             ))),
             master_seq: 0,
+            op_seqs: Vec::new(),
         }),
         ProtocolMessage::TransferResult(TransferResult {
             id: TransferId(3),
@@ -82,6 +84,7 @@ fn transfer_result_variants_round_trip_through_the_frame() {
             path: p("/src/c.txt"),
             outcome: TransferOutcome::Failed(TransferFailure::SizeMismatch { got: 4, want: 8 }),
             master_seq: 0,
+            op_seqs: Vec::new(),
         }),
     ];
     for msg in cases {
@@ -139,7 +142,7 @@ fn wire_paths_and_names_are_parsed_not_trusted() {
 }
 
 #[test]
-fn envelope_version_constant_is_twelve() {
+fn envelope_version_constant_is_thirteen() {
     let env = Envelope {
         version: PROTOCOL_VERSION,
         msg: ProtocolMessage::Error {
@@ -147,7 +150,7 @@ fn envelope_version_constant_is_twelve() {
             message: "y".into(),
         },
     };
-    assert_eq!(env.version, 12);
+    assert_eq!(env.version, 13);
 }
 
 #[test]

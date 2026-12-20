@@ -1,8 +1,8 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use crate::hashing::{HashDone, HashKey, HashNeed, HashOutcome, HashPlan};
-use crate::index;
+use crate::index::{self, RenameHit, RenameLookup};
 use crate::meta::{self, FileMetadata, Inspected, PathPresence, StatFingerprint};
 use crate::path::{CanonicalPath, HostPath};
 use crate::storage::{CheckoutId, MetaRow, RedbStorage, RedbStoreError};
@@ -23,27 +23,206 @@ struct StagedLocal {
     stat: Option<StatFingerprint>,
 }
 
+fn inspect_central_entry(
+    store: &RedbStorage,
+    root: &Path,
+    path: &CanonicalPath,
+    host: &HostPath,
+    prev_row: Option<&MetaRow>,
+    lookup: &mut RenameLookup,
+) -> Result<(Inspected, Option<StatFingerprint>), MasterError> {
+    let empty_skip = HashSet::new();
+    let (ck, scope) = (CheckoutId::master(), CanonicalPath::root());
+    let mut reused_stat = None;
+    let inspected = meta::inspect_for_hash_or_rename(
+        host,
+        prev_row.map(|r| &r.meta),
+        prev_row.and_then(MetaRow::stat_pair),
+        |fp, mode| {
+            let hit = lookup.find(store, &ck, &scope, path, fp, mode, &empty_skip, |p| {
+                HostPath::resolve(root, p).ok()
+            })?;
+            reused_stat = Some(fp);
+            Some(match hit {
+                RenameHit::Moved { meta, .. } | RenameHit::Recreated(meta) => meta,
+            })
+        },
+    )
+    .map_err(MasterError::io(host))?;
+    Ok((inspected, reused_stat))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage_central_entry(
+    store: &RedbStorage,
+    root: &Path,
+    path: CanonicalPath,
+    host: &HostPath,
+    prev_row: Option<MetaRow>,
+    lookup: &mut RenameLookup,
+    staged_paths: &mut HashSet<CanonicalPath>,
+    staged: &mut Vec<StagedLocal>,
+    needs: &mut Vec<(CanonicalPath, HostPath, Option<FileMetadata>)>,
+) -> Result<Option<bool>, MasterError> {
+    let (inspected, reused_stat) =
+        inspect_central_entry(store, root, &path, host, prev_row.as_ref(), lookup)?;
+    match inspected {
+        Inspected::Ready(found) => {
+            let is_dir = found.is_dir();
+            let previous = prev_row.map(|r| r.meta);
+            if previous.as_ref() != Some(&found) {
+                staged_paths.insert(path.clone());
+                staged.push(StagedLocal {
+                    path,
+                    new: Some(found),
+                    previous,
+                    stat: reused_stat.or_else(|| StatFingerprint::from_path(host).ok().flatten()),
+                });
+            }
+            Ok(Some(is_dir))
+        }
+        Inspected::NeedHash(h) => {
+            needs.push((path, h, prev_row.map(|r| r.meta)));
+            Ok(None)
+        }
+        Inspected::Absent => Ok(Some(false)),
+        Inspected::Skipped => Ok(None),
+    }
+}
+
 impl Master {
     pub fn plan_local(&mut self, event: LocalEvent) -> Result<HashPlan, MasterError> {
-        let plan = match event {
-            LocalEvent::Changed(path) => self.note_changed(path)?,
-            LocalEvent::Metadata(path) => self.note_changed_inner(path, false)?,
-            LocalEvent::Removed(path) => {
-                if self.still_present_central(&path)? {
-                    self.note_changed(path)?
-                } else {
-                    self.note_removed(&path)?;
-                    HashPlan::default()
-                }
-            }
-            LocalEvent::Renamed { from, to } => self.note_renamed(from, to)?,
-        };
-        self.status.local(None);
-        Ok(plan)
+        self.plan_local_batch(std::iter::once(event))
     }
 
     pub fn note_local(&mut self, event: LocalEvent) -> Result<(), MasterError> {
-        let plan = self.plan_local(event)?;
+        self.note_local_batch(std::iter::once(event))
+    }
+
+    pub fn plan_local_batch(
+        &mut self,
+        events: impl IntoIterator<Item = LocalEvent>,
+    ) -> Result<HashPlan, MasterError> {
+        let mut changed: Vec<(CanonicalPath, bool)> = Vec::new();
+        let mut removed: Vec<CanonicalPath> = Vec::new();
+        let mut event_count = 0usize;
+        for event in events {
+            event_count += 1;
+            let (path, recurse) = match event {
+                LocalEvent::Changed(p) | LocalEvent::Removed(p) => (p, true),
+                LocalEvent::Metadata(p) => (p, false),
+            };
+            if path.has_reserved_root_name() {
+                continue;
+            }
+            if self.still_present_central(&path)? {
+                changed.push((path, recurse));
+            } else {
+                removed.push(path);
+            }
+        }
+
+        let mut lookup = RenameLookup::default();
+        for path in &removed {
+            lookup.add_gone(&self.store, &CheckoutId::master(), path).map_err(MasterError::index)?;
+        }
+
+        let mut plan = HashPlan::default();
+        let mut staged: Vec<StagedLocal> = Vec::new();
+        let mut staged_paths: HashSet<CanonicalPath> = HashSet::new();
+        let mut walk_dirs: Vec<CanonicalPath> = Vec::new();
+        let mut walked_dirs: HashSet<CanonicalPath> = HashSet::new();
+        let mut pending_needs: Vec<(CanonicalPath, HostPath, Option<FileMetadata>)> = Vec::new();
+
+        for (path, recurse_dirs) in changed {
+            if staged_paths.contains(&path) {
+                continue;
+            }
+            let Some(host) = self.central_host(&path) else {
+                removed.push(path);
+                continue;
+            };
+            let prev_row = self.meta_row(&path)?;
+            let had_prev = prev_row.is_some();
+            let prev_staged_len = staged.len();
+            let prev_needs_len = pending_needs.len();
+            match stage_central_entry(
+                &self.store,
+                &self.central_root,
+                path.clone(),
+                &host,
+                prev_row,
+                &mut lookup,
+                &mut staged_paths,
+                &mut staged,
+                &mut pending_needs,
+            )? {
+                Some(true) if (recurse_dirs || !had_prev) && walked_dirs.insert(path.clone()) => {
+                    walk_dirs.push(path);
+                }
+                Some(false) if staged.len() == prev_staged_len && pending_needs.len() == prev_needs_len && !self.still_present_central(&path)? => {
+                    removed.push(path);
+                }
+                _ => {}
+            }
+        }
+
+        let (root, store) = (self.central_root.clone(), self.store.clone());
+        for dir in walk_dirs {
+            crate::crawl::walk_children(
+                &root,
+                &CanonicalPath::root(),
+                &dir,
+                true,
+                false,
+                true,
+                |p, err| MasterError::io(p)(err),
+                MasterError::from,
+                |child, host_child| {
+                    if staged_paths.contains(&child) {
+                        return Ok(false);
+                    }
+                    let prev_row = store.get_meta_row(&CheckoutId::master(), &child).map_err(MasterError::index)?;
+                    Ok(stage_central_entry(
+                        &store,
+                        &root,
+                        child,
+                        &host_child,
+                        prev_row,
+                        &mut lookup,
+                        &mut staged_paths,
+                        &mut staged,
+                        &mut pending_needs,
+                    )? == Some(true))
+                },
+            )?;
+        }
+        for (path, host, prev) in pending_needs {
+            plan.hash.push(self.enqueue_hash(path, host, prev));
+        }
+
+        for path in removed {
+            if path.as_str() == "/" || path.has_reserved_root_name() || staged_paths.contains(&path) {
+                continue;
+            }
+            if let Some(previous) = self.meta(&path)? {
+                staged_paths.insert(path.clone());
+                staged.push(StagedLocal { path, new: None, previous: Some(previous), stat: None });
+            }
+        }
+
+        self.commit_staged_rows(staged, true)?;
+        for _ in 0..event_count {
+            self.status.local(None);
+        }
+        Ok(plan)
+    }
+
+    pub fn note_local_batch(
+        &mut self,
+        events: impl IntoIterator<Item = LocalEvent>,
+    ) -> Result<(), MasterError> {
+        let plan = self.plan_local_batch(events)?;
         self.drain_plan(plan)
     }
 
@@ -103,8 +282,7 @@ impl Master {
                         continue;
                     }
                     let current = self.meta(&path)?;
-                    let present = self.still_present_central(&path)?;
-                    if present || current.as_ref() != done.previous.as_ref() {
+                    if self.still_present_central(&path)? || current.as_ref() != done.previous.as_ref() {
                         if recheck_seen.insert(path.clone()) {
                             recheck.push(path);
                         }
@@ -122,81 +300,93 @@ impl Master {
                     });
                 }
                 HashOutcome::Skipped => {}
-                HashOutcome::Io(kind) => {
-                    log::warn!("hash {}: {kind}", path.as_str());
-                }
+                HashOutcome::Io(kind) => log::warn!("hash {}: {kind}", path.as_str()),
             }
         }
 
-        self.commit_staged_local(staged)?;
-        for path in recheck {
-            plan.append(self.note_changed(path)?);
+        self.commit_staged_rows(staged, true)?;
+        if !recheck.is_empty() {
+            plan.append(self.plan_local_batch(recheck.into_iter().map(LocalEvent::Changed))?);
         }
         Ok(plan)
-    }
-
-    fn commit_staged_local(&mut self, staged: Vec<StagedLocal>) -> Result<(), MasterError> {
-        self.commit_staged_rows(staged, None, true)
     }
 
     fn commit_staged_rows(
         &mut self,
         mut staged: Vec<StagedLocal>,
-        indexed: Option<&BTreeMap<CanonicalPath, FileMetadata>>,
         ensure_ancestors: bool,
     ) -> Result<(), MasterError> {
         if staged.is_empty() {
             return Ok(());
         }
-        if ensure_ancestors {
-            for row in &staged {
-                if row.new.is_some() && row.previous.is_none() {
-                    if let Some(existing) = self.find_case_collision(&row.path, None)? {
-                        return Err(MasterError::CaseCollision {
-                            path: row.path.clone(),
-                            existing,
-                        });
-                    }
-                }
-            }
-        } else {
-            let mut filtered = Vec::with_capacity(staged.len());
-            for row in staged {
-                if row.new.is_some() && row.previous.is_none() {
-                    if let Some(existing) = self.find_case_collision(&row.path, None)? {
-                        log::warn!(
-                            "skipping local path {} during rescan: case-insensitive collision with {}",
-                            row.path.as_str(),
-                            existing.as_str()
-                        );
-                        continue;
-                    }
-                }
-                filtered.push(row);
-            }
-            staged = filtered;
-            if staged.is_empty() {
-                return Ok(());
-            }
-        }
-        let _ = indexed;
-        for row in &staged {
-            if row.new.is_some() && ensure_ancestors {
-                self.index_ancestors(&row.path)?;
-            }
-        }
-        let stats: std::collections::HashMap<&CanonicalPath, StatFingerprint> = staged
+        staged.sort_by_key(|r| match r.new {
+            Some(_) => (0u8, r.path.depth()),
+            None => (1u8, usize::MAX - r.path.depth()),
+        });
+        let deleted: HashSet<CanonicalPath> = staged
             .iter()
-            .filter_map(|row| row.stat.map(|fp| (&row.path, fp)))
+            .filter(|r| r.new.is_none())
+            .map(|r| r.path.clone())
             .collect();
-        let changes: Vec<index::LeafChange<'_>> = staged
+        let mut filtered = Vec::with_capacity(staged.len());
+        for row in staged {
+            if row.new.is_some() && row.previous.is_none() {
+                if let Some(existing) = self.find_case_collision(&row.path, &deleted)? {
+                    if ensure_ancestors {
+                        return Err(MasterError::CaseCollision { path: row.path, existing });
+                    }
+                    log::warn!(
+                        "skipping local path {} during rescan: case-insensitive collision with {}",
+                        row.path.as_str(),
+                        existing.as_str()
+                    );
+                    continue;
+                }
+            }
+            filtered.push(row);
+        }
+        staged = filtered;
+        if staged.is_empty() {
+            return Ok(());
+        }
+
+        let mut missing_ancestors: Vec<(CanonicalPath, FileMetadata)> = Vec::new();
+        if ensure_ancestors {
+            let mut seen: HashSet<CanonicalPath> = staged
+                .iter()
+                .filter(|r| r.new.is_some())
+                .map(|r| r.path.clone())
+                .collect();
+            for row in staged.iter().filter(|r| r.new.is_some()) {
+                for (dir, found) in self.collect_missing_ancestors(&row.path)? {
+                    if seen.insert(dir.clone()) {
+                        missing_ancestors.push((dir, found));
+                    }
+                }
+            }
+            missing_ancestors.sort_by_key(|(dir, _)| dir.depth());
+        }
+
+        let stats: HashMap<&CanonicalPath, StatFingerprint> = staged
             .iter()
-            .map(|row| index::LeafChange {
+            .filter_map(|r| r.stat.map(|fp| (&r.path, fp)))
+            .collect();
+        let mut changes: Vec<index::LeafChange<'_>> =
+            Vec::with_capacity(missing_ancestors.len() + staged.len());
+        for (dir, found) in &missing_ancestors {
+            changes.push(index::LeafChange {
+                path: dir,
+                meta: Some(found),
+                last_synced: index::LastSynced::AdoptLeaf,
+            });
+        }
+        for row in &staged {
+            changes.push(index::LeafChange {
                 path: &row.path,
                 meta: row.new.as_ref(),
                 last_synced: index::LastSynced::AdoptLeaf,
-            })
-            .collect();
+            });
+        }
         let root = self.central_root.clone();
         self.write_indexes_with_stats(changes, |path| {
             stats.get(path).copied().or_else(|| {
@@ -207,12 +397,8 @@ impl Master {
         let seq = self.master_seq()?;
         for row in staged {
             match (row.new, row.previous) {
-                (Some(_), _) => {
-                    self.notify_change(&Origin::Local, &row.path, false, seq);
-                }
-                (None, Some(previous)) => {
-                    self.notify_change(&Origin::Local, &row.path, previous.is_dir(), seq);
-                }
+                (Some(_), _) => self.notify_change(&Origin::Local, &row.path, false, seq),
+                (None, Some(prev)) => self.notify_change(&Origin::Local, &row.path, prev.is_dir(), seq),
                 (None, None) => {}
             }
         }
@@ -222,11 +408,13 @@ impl Master {
     fn drain_plan(&mut self, plan: HashPlan) -> Result<(), MasterError> {
         let mut jobs = plan.hash;
         while !jobs.is_empty() {
-            let mut dones = Vec::with_capacity(jobs.len());
-            for need in jobs {
-                self.start_hashed(&need.key);
-                dones.push(need.run());
-            }
+            let dones: Vec<_> = jobs
+                .into_iter()
+                .map(|need| {
+                    self.start_hashed(&need.key);
+                    need.run()
+                })
+                .collect();
             jobs = self.commit_hashed_batch(dones)?.hash;
         }
         Ok(())
@@ -239,32 +427,27 @@ impl Master {
     pub fn rescan(&mut self) -> Result<(), MasterError> {
         let walk = survey_central(&self.central_root, &self.store)?;
         let plan = self.adopt_survey(walk)?;
-        self.drain_plan(plan)?;
-        Ok(())
+        self.drain_plan(plan)
     }
 
     /// Commit a survey taken without the session mutex.
-    ///
-    /// A row is removed only when the path is still missing. A surveyed row is
-    /// written only when a fresh stat still matches it. A file that appeared
-    /// or changed while the walk ran is left for the session that wrote it.
     pub fn adopt_survey(&mut self, walk: CentralWalk) -> Result<HashPlan, MasterError> {
         self.apply_survey(&walk)?;
         let mut plan = HashPlan::default();
         for mut need in walk.needs {
             if let HashKey::Central(path) = &need.key {
                 let current_row = self.meta_row(path)?;
-                let current_meta = current_row.as_ref().map(|r| &r.meta);
-                let current_stat = current_row.as_ref().and_then(MetaRow::stat_pair);
                 let Some(host) = self.central_host(path) else {
                     continue;
                 };
-                match meta::inspect_for_hash_with_stat(&host, current_meta, current_stat)
-                    .map_err(MasterError::io(&host))?
+                match meta::inspect_for_hash_with_stat(
+                    &host,
+                    current_row.as_ref().map(|r| &r.meta),
+                    current_row.as_ref().and_then(MetaRow::stat_pair),
+                )
+                .map_err(MasterError::io(&host))?
                 {
-                    Inspected::NeedHash(_) => {
-                        need.previous = current_row.map(|r| r.meta);
-                    }
+                    Inspected::NeedHash(_) => need.previous = current_row.map(|r| r.meta),
                     Inspected::Ready(_) | Inspected::Absent | Inspected::Skipped => continue,
                 }
             }
@@ -279,14 +462,14 @@ impl Master {
     }
 
     fn apply_survey(&mut self, walk: &CentralWalk) -> Result<(), MasterError> {
-        let indexed: BTreeMap<CanonicalPath, FileMetadata> = {
-            let read_txn = self.store.begin_read().map_err(MasterError::index)?;
-            read_txn
-                .range_meta(&CheckoutId::master(), &CanonicalPath::root())
-                .map_err(MasterError::index)?
-                .into_iter()
-                .collect()
-        };
+        let indexed: BTreeMap<CanonicalPath, FileMetadata> = self
+            .store
+            .begin_read()
+            .map_err(MasterError::index)?
+            .range_meta(&CheckoutId::master(), &CanonicalPath::root())
+            .map_err(MasterError::index)?
+            .into_iter()
+            .collect();
         let hashing: HashSet<_> = walk
             .needs
             .iter()
@@ -301,6 +484,42 @@ impl Master {
         let ancestor_removed = |path: &CanonicalPath, removed: &HashSet<CanonicalPath>| {
             !removed.is_empty() && path.ancestors().any(|anc| removed.contains(&anc))
         };
+
+        for (path, found) in &walk.ready {
+            let current = indexed.get(path);
+            if current == Some(found) {
+                continue;
+            }
+            let Some(host) = self.central_host(path) else {
+                continue;
+            };
+            match meta::inspect_for_hash(&host, Some(found)).map_err(MasterError::io(&host))? {
+                Inspected::Absent => {
+                    if let Some(previous) = current {
+                        if !ancestor_removed(path, &removed_dirs) {
+                            if previous.is_dir() {
+                                removed_dirs.insert(path.clone());
+                            }
+                            staged.push(StagedLocal {
+                                path: path.clone(),
+                                new: None,
+                                previous: Some(previous.clone()),
+                                stat: None,
+                            });
+                        }
+                    }
+                }
+                Inspected::Ready(live) if &live == found => {
+                    staged.push(StagedLocal {
+                        path: path.clone(),
+                        new: Some(live),
+                        previous: current.cloned(),
+                        stat: StatFingerprint::from_path(&host).ok().flatten(),
+                    });
+                }
+                _ => {}
+            }
+        }
 
         for (path, previous) in &indexed {
             if walk.ready.contains_key(path)
@@ -325,47 +544,7 @@ impl Master {
             });
         }
 
-        for (path, found) in &walk.ready {
-            let current = indexed.get(path);
-            if current == Some(found) {
-                continue;
-            }
-            let (inspected, host) = match self.central_host(path) {
-                Some(host) => (
-                    meta::inspect_for_hash(&host, Some(found)).map_err(MasterError::io(&host))?,
-                    Some(host),
-                ),
-                None => (Inspected::Absent, None),
-            };
-            match (inspected, host) {
-                (Inspected::Absent, _) => {
-                    if let Some(previous) = current {
-                        if !ancestor_removed(path, &removed_dirs) {
-                            if previous.is_dir() {
-                                removed_dirs.insert(path.clone());
-                            }
-                            staged.push(StagedLocal {
-                                path: path.clone(),
-                                new: None,
-                                previous: Some(previous.clone()),
-                                stat: None,
-                            });
-                        }
-                    }
-                }
-                (Inspected::Ready(live), Some(host)) if &live == found => {
-                    staged.push(StagedLocal {
-                        path: path.clone(),
-                        new: Some(live),
-                        previous: current.cloned(),
-                        stat: StatFingerprint::from_path(&host).ok().flatten(),
-                    });
-                }
-                _ => {}
-            }
-        }
-
-        self.commit_staged_rows(staged, Some(&indexed), false)
+        self.commit_staged_rows(staged, false)
     }
 
     fn enqueue_hash(
@@ -378,132 +557,7 @@ impl Master {
         let generation = self.alloc_hash_gen();
         self.hashing.insert(key.clone());
         self.active_hash_gen.insert(key.clone(), generation);
-        HashNeed {
-            key,
-            host,
-            previous,
-            generation,
-        }
-    }
-
-    pub(super) fn note_changed(&mut self, path: CanonicalPath) -> Result<HashPlan, MasterError> {
-        self.note_changed_inner(path, true)
-    }
-
-    fn note_changed_inner(
-        &mut self,
-        path: CanonicalPath,
-        recurse_dirs: bool,
-    ) -> Result<HashPlan, MasterError> {
-        if path.has_reserved_root_name() {
-            return Ok(HashPlan::default());
-        }
-        let Some(host) = self.central_host(&path) else {
-            self.note_removed(&path)?;
-            return Ok(HashPlan::default());
-        };
-        let prev_row = self.meta_row(&path)?;
-        let prev_meta = prev_row.as_ref().map(|r| &r.meta);
-        let prev_stat = prev_row.as_ref().and_then(MetaRow::stat_pair);
-        match meta::inspect_for_hash_with_stat(&host, prev_meta, prev_stat)
-            .map_err(MasterError::io(&host))?
-        {
-            Inspected::Ready(found) => {
-                let walk = found.is_dir() && (recurse_dirs || prev_row.is_none());
-                self.note_present(path.clone(), found)?;
-                if walk {
-                    self.plan_existing_children(&path)
-                } else {
-                    Ok(HashPlan::default())
-                }
-            }
-            Inspected::Absent => {
-                self.note_removed(&path)?;
-                Ok(HashPlan::default())
-            }
-            Inspected::Skipped => Ok(HashPlan::default()),
-            Inspected::NeedHash(host) => Ok(HashPlan {
-                send: Vec::new(),
-                hash: vec![self.enqueue_hash(path, host, prev_row.map(|r| r.meta))],
-            }),
-        }
-    }
-
-    pub(super) fn plan_existing_children(
-        &mut self,
-        dir: &CanonicalPath,
-    ) -> Result<HashPlan, MasterError> {
-        let mut plan = HashPlan::default();
-        let mut staged: Vec<StagedLocal> = Vec::new();
-        let root = self.central_root.clone();
-        crate::crawl::walk_children(
-            &root,
-            &CanonicalPath::root(),
-            dir,
-            true,
-            false,
-            true,
-            |p, err| MasterError::io(p)(err),
-            MasterError::from,
-            |child, host_child| {
-                let prev_row = self.meta_row(&child)?;
-                let prev_meta = prev_row.as_ref().map(|r| &r.meta);
-                let prev_stat = prev_row.as_ref().and_then(MetaRow::stat_pair);
-                match meta::inspect_for_hash_with_stat(&host_child, prev_meta, prev_stat)
-                    .map_err(MasterError::io(&host_child))?
-                {
-                    Inspected::Ready(found) => {
-                        let is_dir = found.is_dir();
-                        let previous = prev_row.map(|r| r.meta);
-                        if previous.as_ref() != Some(&found) {
-                            staged.push(StagedLocal {
-                                path: child,
-                                new: Some(found),
-                                previous,
-                                stat: StatFingerprint::from_path(&host_child).ok().flatten(),
-                            });
-                        }
-                        Ok(is_dir)
-                    }
-                    Inspected::NeedHash(host) => {
-                        plan.hash
-                            .push(self.enqueue_hash(child, host, prev_row.map(|r| r.meta)));
-                        Ok(false)
-                    }
-                    Inspected::Absent | Inspected::Skipped => Ok(false),
-                }
-            },
-        )?;
-        self.commit_staged_local(staged)?;
-        Ok(plan)
-    }
-
-    pub(super) fn note_present(
-        &mut self,
-        path: CanonicalPath,
-        found: FileMetadata,
-    ) -> Result<(), MasterError> {
-        let current = self.meta(&path)?;
-        if current.as_ref() == Some(&found) {
-            return Ok(());
-        }
-        if current.is_none() {
-            if let Some(existing) = self.find_case_collision(&path, None)? {
-                return Err(MasterError::CaseCollision { path, existing });
-            }
-        }
-        self.index_ancestors(&path)?;
-        self.commit(&Origin::Local, &path, Some(&found), current.as_ref())
-    }
-
-    pub(super) fn note_removed(&mut self, path: &CanonicalPath) -> Result<(), MasterError> {
-        if path.as_str() == "/" || path.has_reserved_root_name() {
-            return Ok(());
-        }
-        let Some(previous) = self.meta(path)? else {
-            return Ok(());
-        };
-        self.commit(&Origin::Local, path, None, Some(&previous))
+        HashNeed { key, host, previous, generation }
     }
 }
 
@@ -517,30 +571,37 @@ pub fn survey_central(root: &Path, store: &RedbStorage) -> Result<CentralWalk, M
     let mut ready = BTreeMap::new();
     let mut needs = Vec::new();
     let root_path = CanonicalPath::root();
-    let ck = CheckoutId::master();
-    let read_txn = store.begin_read().map_err(MasterError::index)?;
-    let root_prev = read_txn
-        .get_meta_row(&ck, &root_path)
-        .map_err(MasterError::index)?;
-    let root_host = HostPath::resolve(root, &root_path).expect("root resolves");
-    match meta::inspect_for_hash_with_stat(
-        &root_host,
-        root_prev.as_ref().map(|r| &r.meta),
-        root_prev.as_ref().and_then(MetaRow::stat_pair),
-    )
-    .map_err(MasterError::io(root))?
-    {
-        Inspected::Ready(found) => {
-            ready.insert(root_path.clone(), found);
+    let existing: HashMap<CanonicalPath, MetaRow> = store
+        .begin_read()
+        .map_err(MasterError::index)?
+        .range_meta_rows(&CheckoutId::master(), &root_path)
+        .map_err(MasterError::index)?
+        .into_iter()
+        .collect();
+    let mut lookup = RenameLookup::default();
+
+    let mut visit = |path: CanonicalPath, host: &HostPath| -> Result<bool, MasterError> {
+        let prev_row = existing.get(&path);
+        match inspect_central_entry(store, root, &path, host, prev_row, &mut lookup)?.0 {
+            Inspected::Ready(found) => {
+                let is_dir = found.is_dir();
+                ready.insert(path, found);
+                Ok(is_dir)
+            }
+            Inspected::NeedHash(h) => {
+                needs.push(HashNeed {
+                    key: HashKey::Central(path),
+                    host: h,
+                    previous: prev_row.map(|r| r.meta.clone()),
+                    generation: 0,
+                });
+                Ok(false)
+            }
+            Inspected::Absent | Inspected::Skipped => Ok(false),
         }
-        Inspected::NeedHash(host) => needs.push(HashNeed {
-            key: HashKey::Central(root_path.clone()),
-            host,
-            previous: root_prev.map(|r| r.meta),
-            generation: 0,
-        }),
-        Inspected::Absent | Inspected::Skipped => {}
-    }
+    };
+    let root_host = HostPath::resolve(root, &root_path).expect("root resolves");
+    let _ = visit(root_path.clone(), &root_host)?;
     crate::crawl::walk_children(
         root,
         &root_path,
@@ -550,34 +611,7 @@ pub fn survey_central(root: &Path, store: &RedbStorage) -> Result<CentralWalk, M
         true,
         |p, err| MasterError::io(p)(err),
         MasterError::from,
-        |child, host_child| {
-            let prev_row = read_txn
-                .get_meta_row(&ck, &child)
-                .map_err(MasterError::index)?;
-            match meta::inspect_for_hash_with_stat(
-                &host_child,
-                prev_row.as_ref().map(|r| &r.meta),
-                prev_row.as_ref().and_then(MetaRow::stat_pair),
-            )
-            .map_err(MasterError::io(&host_child))?
-            {
-                Inspected::Ready(found) => {
-                    let is_dir = found.is_dir();
-                    ready.insert(child, found);
-                    Ok(is_dir)
-                }
-                Inspected::NeedHash(host) => {
-                    needs.push(HashNeed {
-                        key: HashKey::Central(child),
-                        host,
-                        previous: prev_row.map(|r| r.meta),
-                        generation: 0,
-                    });
-                    Ok(false)
-                }
-                Inspected::Absent | Inspected::Skipped => Ok(false),
-            }
-        },
+        |child, host_child| visit(child, &host_child),
     )?;
     Ok(CentralWalk { ready, needs })
 }
