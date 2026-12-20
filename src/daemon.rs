@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use arborsync_core::control::serve_control;
-use arborsync_core::hashing::{HashDone, HashKey, HashNeed};
+use arborsync_core::hashing::{HashDone, HashNeed};
 use arborsync_core::keys::{format_hex_key, public_from_secret, read_static_key};
 use arborsync_core::master::{Master, MasterError, Reply as MasterReply};
 use arborsync_core::protocol::{BulkHeader, ProtocolMessage};
@@ -114,15 +114,11 @@ pub fn send_control<T>(tx: &UnboundedSender<T>, value: T) -> anyhow::Result<()> 
 
 pub trait HashActor: Send + 'static {
     fn hash_worker_cap(&self) -> usize;
-    fn start_hashed(&mut self, key: &HashKey);
 }
 
 impl HashActor for Master {
     fn hash_worker_cap(&self) -> usize {
         self.tune().hashing_workers().get()
-    }
-    fn start_hashed(&mut self, key: &HashKey) {
-        Master::start_hashed(self, key);
     }
 }
 
@@ -130,39 +126,12 @@ impl HashActor for Slave {
     fn hash_worker_cap(&self) -> usize {
         self.tune().hashing_workers().get()
     }
-    fn start_hashed(&mut self, key: &HashKey) {
-        Slave::start_hashed(self, key);
-    }
-}
-
-fn notify_started_hashes<S: HashActor>(actor: &Actor<S>, started: Vec<HashKey>) {
-    if !started.is_empty() {
-        actor.send(move |st| {
-            for key in &started {
-                st.start_hashed(key);
-            }
-        });
-    }
-}
-
-pub fn offer_hashes_with_cap<S: HashActor>(
-    actor: &Actor<S>,
-    pump: &mut HashPump,
-    needs: Vec<HashNeed>,
-    cap: usize,
-) {
-    if needs.is_empty() {
-        return;
-    }
-    let mut started = Vec::new();
-    pump.offer(needs, cap, |key| started.push(key.clone()));
-    notify_started_hashes(actor, started);
 }
 
 pub async fn offer_hashes<S: HashActor>(actor: &Actor<S>, pump: &mut HashPump, needs: Vec<HashNeed>) {
     if !needs.is_empty() {
         if let Some(cap) = actor.try_call(|st| st.hash_worker_cap()).await {
-            offer_hashes_with_cap(actor, pump, needs, cap);
+            pump.offer(needs, cap);
         }
     }
 }
@@ -174,9 +143,7 @@ pub async fn finish_hash_step<S: HashActor>(
 ) -> Option<Vec<HashDone>> {
     pump.absorb_ready(first);
     if let Some(cap) = actor.try_call(|st| st.hash_worker_cap()).await {
-        let mut started = Vec::new();
-        pump.kick(cap, |key| started.push(key.clone()));
-        notify_started_hashes(actor, started);
+        pump.kick(cap);
     }
     pump.take_ready_batch()
 }

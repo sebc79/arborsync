@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::sync::Arc;
 
-use arborsync_core::hashing::{HashDone, HashKey, HashNeed, HashOutcome};
+use arborsync_core::hashing::{HashDone, HashNeed, HashOutcome};
 use tokio::task::{JoinError, JoinSet};
 
 pub const DEFAULT_BATCH_SIZE: usize = 64;
@@ -57,26 +57,18 @@ impl HashPump {
         }
     }
 
-    pub fn offer(
-        &mut self,
-        needs: impl IntoIterator<Item = HashNeed>,
-        cap: usize,
-        on_start: impl FnMut(&HashKey),
-    ) {
+    pub fn offer(&mut self, needs: impl IntoIterator<Item = HashNeed>, cap: usize) {
         self.queued.extend(needs);
-        self.kick(cap, on_start);
+        self.kick(cap);
     }
 
-    pub fn kick(&mut self, cap: usize, mut on_start: impl FnMut(&HashKey)) {
+    pub fn kick(&mut self, cap: usize) {
         let cap = cap.max(1);
         while self.tasks.len() < cap {
             let Some(need) = self.queued.pop_front() else {
                 break;
             };
-            on_start(&need.key);
             let key = need.key.clone();
-            let previous = need.previous.clone();
-            let generation = need.generation;
             let runner = Arc::clone(&self.runner);
             self.tasks.spawn(async move {
                 match tokio::task::spawn_blocking(move || runner(need)).await {
@@ -85,8 +77,6 @@ impl HashPump {
                         log::warn!("hash worker failed for {key:?}: {err}");
                         HashDone {
                             key,
-                            previous,
-                            generation,
                             outcome: HashOutcome::Io(io::ErrorKind::Other),
                             stat: None,
                         }
@@ -152,6 +142,7 @@ mod tests {
 
     use arborsync_core::{CanonicalPath, HostPath};
     use arborsync_core::hash::ContentHash;
+    use arborsync_core::hashing::HashKey;
     use arborsync_core::meta::FileMetadata;
 
     use super::*;
@@ -161,16 +152,12 @@ mod tests {
         HashNeed {
             key: HashKey::Central(CanonicalPath::parse(&format!("/src/{name}")).unwrap()),
             host: HostPath::resolve(Path::new("/"), &rel).unwrap(),
-            previous: None,
-            generation: 0,
         }
     }
 
     fn ok_done(need: HashNeed, byte: u8) -> HashDone {
         HashDone {
             key: need.key,
-            previous: need.previous,
-            generation: need.generation,
             outcome: HashOutcome::File(FileMetadata::file(
                 4,
                 1,
@@ -185,10 +172,13 @@ mod tests {
     async fn bounded_concurrency_never_exceeds_worker_cap() {
         let active = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(AtomicUsize::new(0));
         let active_bg = Arc::clone(&active);
         let peak_bg = Arc::clone(&peak);
+        let started_bg = Arc::clone(&started);
 
         let mut pump = HashPump::with_runner(64, move |need| {
+            started_bg.fetch_add(1, Ordering::SeqCst);
             let now = active_bg.fetch_add(1, Ordering::SeqCst) + 1;
             peak_bg.fetch_max(now, Ordering::SeqCst);
             std::thread::sleep(Duration::from_millis(10));
@@ -197,9 +187,7 @@ mod tests {
         });
 
         let needs: Vec<_> = (0..18).map(|i| need(&format!("f{i:02}"))).collect();
-        let mut started = 0usize;
-        pump.offer(needs, 3, |_| started += 1);
-        assert_eq!(started, 3);
+        pump.offer(needs, 3);
         assert_eq!(pump.inflight_len(), 3);
         assert_eq!(pump.queued_len(), 15);
 
@@ -207,12 +195,12 @@ mod tests {
         while pump.has_inflight() {
             let first = pump.next_done().await.expect("inflight task");
             pump.absorb_ready(first);
-            pump.kick(3, |_| started += 1);
+            pump.kick(3);
             if let Some(batch) = pump.take_ready_batch() {
                 completed.extend(batch);
             }
         }
-        assert_eq!(started, 18);
+        assert_eq!(started.load(Ordering::SeqCst), 18);
         assert_eq!(completed.len(), 18);
         assert_eq!(pump.inflight_len(), 0);
         assert_eq!(pump.queued_len(), 0);
@@ -227,14 +215,14 @@ mod tests {
     async fn batching_groups_results_and_flushes_final_remainder() {
         let mut pump = HashPump::with_runner(4, |need| ok_done(need, 2));
         let needs: Vec<_> = (0..10).map(|i| need(&format!("b{i:02}"))).collect();
-        pump.offer(needs, 4, |_| {});
+        pump.offer(needs, 4);
 
         let mut batch_sizes = Vec::new();
         let mut keys = HashSet::new();
         while pump.has_inflight() {
             let first = pump.next_done().await.expect("inflight task");
             pump.absorb_ready(first);
-            pump.kick(4, |_| {});
+            pump.kick(4);
             if let Some(batch) = pump.take_ready_batch() {
                 assert!(batch.len() <= 4, "batch exceeded configured size: {}", batch.len());
                 batch_sizes.push(batch.len());
@@ -268,14 +256,14 @@ mod tests {
             need("ok-2"),
             need("ok-3"),
         ];
-        pump.offer(needs, 2, |_| {});
+        pump.offer(needs, 2);
 
         let mut ok_count = 0usize;
         let mut io_err_keys = HashSet::new();
         while pump.has_inflight() {
             let first = pump.next_done().await.expect("inflight task");
             pump.absorb_ready(first);
-            pump.kick(2, |_| {});
+            pump.kick(2);
             if let Some(batch) = pump.take_ready_batch() {
                 for done in batch {
                     match done.outcome {
@@ -295,13 +283,13 @@ mod tests {
         assert_eq!(pump.queued_len(), 0);
 
         // Subsequent work must still run cleanly with full capacity available.
-        pump.offer([need("after-1"), need("after-2")], 2, |_| {});
+        pump.offer([need("after-1"), need("after-2")], 2);
         assert_eq!(pump.inflight_len(), 2);
         let mut after = 0usize;
         while pump.has_inflight() {
             let first = pump.next_done().await.expect("inflight task");
             pump.absorb_ready(first);
-            pump.kick(2, |_| {});
+            pump.kick(2);
             if let Some(batch) = pump.take_ready_batch() {
                 after += batch.len();
             }

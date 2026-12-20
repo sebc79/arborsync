@@ -931,49 +931,75 @@ pub enum Inspected {
     Skipped,
 }
 
+pub(crate) enum InspectedStat {
+    Ready(FileMetadata, StatFingerprint),
+    NeedHash {
+        host: HostPath,
+        stat: StatFingerprint,
+        mode: u32,
+    },
+    Absent,
+    Skipped,
+}
+
+impl InspectedStat {
+    fn into_inspected(self) -> Inspected {
+        match self {
+            Self::Ready(meta, _) => Inspected::Ready(meta),
+            Self::NeedHash { host, .. } => Inspected::NeedHash(host),
+            Self::Absent => Inspected::Absent,
+            Self::Skipped => Inspected::Skipped,
+        }
+    }
+}
+
 fn inspect_inner(
     host: &HostPath,
-    reuse_file: impl FnOnce(&fs::Metadata, u32, i64) -> Option<FileMetadata>,
-) -> Result<Inspected, io::Error> {
+    reuse_file: impl FnOnce(&fs::Metadata, StatFingerprint, u32, i64) -> Option<FileMetadata>,
+) -> Result<InspectedStat, io::Error> {
     let md = match fs::symlink_metadata(host) {
         Ok(md) => md,
-        Err(err) if is_absent_err(&err) => return Ok(Inspected::Absent),
+        Err(err) if is_absent_err(&err) => return Ok(InspectedStat::Absent),
         Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
             log::warn!("skipping {}: permission denied", host.as_path().display());
-            return Ok(Inspected::Skipped);
+            return Ok(InspectedStat::Skipped);
         }
         Err(err) => return Err(err),
     };
     let mode = md.mode();
     let file_mtime_ns = mtime_ns(&md);
+    let fp = StatFingerprint::from_metadata(&md);
     let ft = md.file_type();
     if ft.is_dir() {
-        return Ok(Inspected::Ready(FileMetadata::directory(
-            file_mtime_ns,
-            mode,
-        )));
+        return Ok(InspectedStat::Ready(
+            FileMetadata::directory(file_mtime_ns, mode),
+            fp,
+        ));
     }
     if ft.is_symlink() {
         return match fs::read_link(host) {
             Ok(target) => {
                 let bytes = target.as_os_str().as_bytes();
-                Ok(Inspected::Ready(FileMetadata::symlink(
-                    bytes.len() as u64,
-                    file_mtime_ns,
-                    SYMLINK_MODE,
-                    hash_bytes(bytes),
-                )))
+                Ok(InspectedStat::Ready(
+                    FileMetadata::symlink(
+                        bytes.len() as u64,
+                        file_mtime_ns,
+                        SYMLINK_MODE,
+                        hash_bytes(bytes),
+                    ),
+                    fp,
+                ))
             }
-            Err(err) if is_absent_err(&err) => Ok(Inspected::Absent),
+            Err(err) if is_absent_err(&err) => Ok(InspectedStat::Absent),
             Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
                 log::warn!("skipping {}: permission denied", host.as_path().display());
-                Ok(Inspected::Skipped)
+                Ok(InspectedStat::Skipped)
             }
             Err(err) if err.raw_os_error() == Some(libc::EINVAL) => {
-                Ok(match collect_from_path_status(host)? {
-                    Collected::Present(meta) => Inspected::Ready(meta),
-                    Collected::Absent => Inspected::Absent,
-                    Collected::Skipped => Inspected::Skipped,
+                Ok(match collect_from_path_with_stat(host)? {
+                    (Collected::Present(meta), stat) => InspectedStat::Ready(meta, stat.unwrap_or(fp)),
+                    (Collected::Absent, _) => InspectedStat::Absent,
+                    (Collected::Skipped, _) => InspectedStat::Skipped,
                 })
             }
             Err(err) => Err(err),
@@ -981,12 +1007,31 @@ fn inspect_inner(
     }
     if !ft.is_file() {
         log::warn!("skipping special file {}", host.as_path().display());
-        return Ok(Inspected::Skipped);
+        return Ok(InspectedStat::Skipped);
     }
-    if let Some(reused) = reuse_file(&md, mode, file_mtime_ns) {
-        return Ok(Inspected::Ready(reused));
+    if let Some(reused) = reuse_file(&md, fp, mode, file_mtime_ns) {
+        return Ok(InspectedStat::Ready(reused, fp));
     }
-    Ok(Inspected::NeedHash(host.clone()))
+    Ok(InspectedStat::NeedHash {
+        host: host.clone(),
+        stat: fp,
+        mode,
+    })
+}
+
+pub(crate) fn inspect_stat(
+    host: &HostPath,
+    previous: Option<&FileMetadata>,
+    stat: Option<(StatFingerprint, i64)>,
+) -> Result<InspectedStat, io::Error> {
+    inspect_inner(host, |_, current_fp, mode, _| {
+        let (Some(FileMetadata::File(prev)), Some((prev_fp, observed_at_ns))) = (previous, stat) else {
+            return None;
+        };
+        prev_fp
+            .matches_clean(&current_fp, observed_at_ns)
+            .then(|| prev.with_mode(mode).into_file_metadata())
+    })
 }
 
 /// Stat, directory, and symlink using a stored [`StatFingerprint`] and
@@ -999,25 +1044,7 @@ pub fn inspect_for_hash_with_stat(
     previous: Option<&FileMetadata>,
     stat: Option<(StatFingerprint, i64)>,
 ) -> Result<Inspected, io::Error> {
-    inspect_for_hash_or_rename(host, previous, stat, |_, _| None)
-}
-
-pub(crate) fn inspect_for_hash_or_rename(
-    host: &HostPath,
-    previous: Option<&FileMetadata>,
-    stat: Option<(StatFingerprint, i64)>,
-    mut on_miss: impl FnMut(StatFingerprint, u32) -> Option<FileMetadata>,
-) -> Result<Inspected, io::Error> {
-    inspect_inner(host, |md, mode, _| {
-        let current_fp = StatFingerprint::from_metadata(md);
-        if let (Some(FileMetadata::File(prev)), Some((prev_fp, observed_at_ns))) = (previous, stat)
-        {
-            if prev_fp.matches_clean(&current_fp, observed_at_ns) {
-                return Some(prev.with_mode(mode).into_file_metadata());
-            }
-        }
-        on_miss(current_fp, mode)
-    })
+    Ok(inspect_stat(host, previous, stat)?.into_inspected())
 }
 
 /// Stat, directory, and symlink. A regular file whose mtime, size, and kind
@@ -1028,13 +1055,14 @@ pub fn inspect_for_hash(
     host: &HostPath,
     previous: Option<&FileMetadata>,
 ) -> Result<Inspected, io::Error> {
-    inspect_inner(host, |md, mode, file_mtime_ns| {
+    Ok(inspect_inner(host, |md, _, mode, file_mtime_ns| {
         let Some(FileMetadata::File(prev)) = previous else {
             return None;
         };
         (prev.size() == md.len() && prev.mtime_ns() == file_mtime_ns)
             .then(|| prev.with_mode(mode).into_file_metadata())
-    })
+    })?
+    .into_inspected())
 }
 
 /// Re-stat `host` and reuse `previous.content_hash` when kind, size, and

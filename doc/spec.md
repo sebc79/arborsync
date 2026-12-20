@@ -298,8 +298,12 @@ All live filesystem mutations go through the `apply` layer:
 ### 7.2 Symlink-Safe Root Confinement (`HostPath`)
 Every filesystem read, stat, hash, chunking, and mutation below a checkout root or `central_root` goes through a single resolver, `HostPath::resolve` (and `HostPath::resolve_in_checkout`, which delegates to it), walking component-by-component from the bound root without following symlinks while preserving on-disk NFC-equivalent spelling for non-ASCII components. Unchecked host-path joins are absent from production code. If any ancestor component is a symlink (or escapes the root), resolution returns `EscapesRoot`: reads, rescans, and local checks treat the path as absent (skipping it and never reading, statting, or hashing through the symlink), and mutations refuse to touch anything outside the root.
 
-### 7.3 Batched Per-Checkout Slave Sync Cycles
-Each checkout runs an explicit state machine (`Observe -> Diff -> Transfer/Commit -> Apply`) with:
+### 7.3 Unified Local-Change Observation & Batched Slave Sync Cycles
+Both `Master` (for `central_root`) and each `Slave` checkout turn filesystem events and cooperative incremental rescans into verified `Observation`s through one `Observer` implementation (`observe.rs`):
+- **Single cooperative rescan & rename reuse**: Rescans step cooperatively in bounded stat batches (off-actor `lstat`), enforcing `HostPath` confinement, git's racy-clean `StatFingerprint::matches_clean` rule, and `(dev, ino, size, mtime_ns)` `RenameLookup` without re-hashing unchanged or renamed files.
+- **Fingerprint-verified hash acceptance (no hash generations)**: `Observer` tracks each in-flight off-actor hash by the `pre_stat: StatFingerprint` observed right before scheduling. A completed `HashDone` is accepted only if the path is still tracked and its live on-disk `StatFingerprint` matches both `pre_stat` and `HashDone.stat`; if the file changed while hashing, the stale hash is dropped and a fresh `HashNeed` is re-queued. Concurrent index writes or deletes drop overlapping in-flight entries directly from `Observer`.
+
+Each checkout additionally runs a batched sync cycle (`Observe -> Diff -> Transfer/Commit -> Apply`) with:
 - **Dirty coalescing**: Rapid local watcher events on the same path merge via a commutative/idempotent `DirtyMode` lattice; parents are drained before children.
 - **In-flight subtree protection**:
   - An in-flight structural delete `Commit` blocks overlapping descendant/ancestor mutations until `TransferResult` settles, and every in-flight `Commit` tracks all of its op paths uniformly.

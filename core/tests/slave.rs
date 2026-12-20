@@ -4,7 +4,7 @@ use arborsync_core::LoadedSlave;
 use arborsync_core::LocalEvent;
 use arborsync_core::config::ReloadError;
 use arborsync_core::hash::ContentHash;
-use arborsync_core::hashing::{HashDone, HashKey, HashOutcome, HashPlan};
+use arborsync_core::hashing::{HashOutcome, HashPlan};
 use arborsync_core::merkle::{dir_node, file_node};
 use arborsync_core::meta::{EntryKind, FileMetadata, hash_bytes};
 use arborsync_core::path::{RESERVED_CONFLICTS, conflict_sidecar_path};
@@ -540,7 +540,7 @@ fn hashed_siblings_announce_with_matching_index_rows() {
         plan.append(slave.plan_local("src", LocalEvent::Changed(p(canon))).unwrap());
     }
     assert!(plan.send.is_empty());
-    let dones: Vec<_> = plan.hash.into_iter().map(|n| { slave.start_hashed(&n.key); n.run() }).collect();
+    let dones: Vec<_> = plan.hash.into_iter().map(arborsync_core::HashNeed::run).collect();
     let out = slave.commit_hashed_batch(dones).unwrap();
     let out = slave.settle_offers(out);
     let hashes: Vec<_> = out
@@ -1109,18 +1109,22 @@ fn slave_note_removed_does_not_swallow_genuine_delete_right_after_apply() {
 fn slave_hash_outcome_absent_does_not_delete_concurrently_recreated_file() {
     let sandbox = SyncSandbox::new();
     let mut slave = alice_slave(&sandbox, MemoryContent::new());
-    let v1_meta = slave.seed_local_src("f.txt", b"v1");
+    let _v1_meta = slave.seed_local_src("f.txt", b"v1");
+
+    std::fs::write(slave.local("src").join("f.txt"), b"v1-edit").unwrap();
+    let need = slave
+        .plan_local("src", LocalEvent::Changed(p("/src/f.txt")))
+        .unwrap()
+        .hash
+        .into_iter()
+        .next()
+        .unwrap();
+    std::fs::remove_file(slave.local("src").join("f.txt")).unwrap();
+    let absent_done = need.run();
+    assert!(matches!(absent_done.outcome, HashOutcome::Absent));
 
     std::fs::write(slave.local("src").join("f.txt"), b"v2-recreated").unwrap();
-    let out = slave
-        .commit_hashed(HashDone {
-            key: HashKey::Checkout { id: "src".into(), path: p("/src/f.txt") },
-            previous: Some(v1_meta),
-            generation: 0,
-            outcome: HashOutcome::Absent,
-            stat: None,
-        })
-        .unwrap();
+    let out = slave.commit_hashed(absent_done).unwrap();
     assert!(!out.iter().any(|m| matches!(m, ProtocolMessage::Commit { ops, .. } if ops.iter().any(|op| op.new.is_none()))));
     let drained = slave.drain_hashes().unwrap();
     let drained = slave.settle_offers(drained);
@@ -1185,20 +1189,19 @@ fn commit_hashed_batch_deduplicates_identical_concurrent_hashes() {
     let sandbox = SyncSandbox::new();
     let mut slave = alice_slave(&sandbox, MemoryContent::new());
     sandbox.tree(&slave.local("src")).file("dup.txt", b"payload");
-    let found = file_meta(b"payload");
-    let make = || HashDone {
-        key: HashKey::Checkout { id: "src".into(), path: p("/src/dup.txt") },
-        previous: None,
-        generation: 0,
-        outcome: HashOutcome::File(found.clone()),
-        stat: None,
-    };
-    let out = slave.commit_hashed_batch([make(), make()]).unwrap();
+    let need = slave
+        .plan_local("src", LocalEvent::Changed(p("/src/dup.txt")))
+        .unwrap()
+        .hash
+        .into_iter()
+        .next()
+        .unwrap();
+    let out = slave.commit_hashed_batch([need.clone().run(), need.run()]).unwrap();
     let out = slave.settle_offers(out);
     assert!(matches!(
         &out[..],
         [ProtocolMessage::Commit { ops, .. }]
-            if matches!(ops.as_slice(), [CommitOp { path, new: Some(new), .. }] if path == &p("/src/dup.txt") && new == &found)
+            if matches!(ops.as_slice(), [CommitOp { path, new: Some(new), .. }] if path == &p("/src/dup.txt") && new.content_hash() == hash_bytes(b"payload"))
     ));
 }
 

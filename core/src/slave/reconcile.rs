@@ -1,13 +1,15 @@
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
-use crate::crawl::{RescanEntry, RescanStat, RescanStated, RescanWalk, STEP_BUDGET, WalkError, Walked};
 use crate::hash::ContentHash;
-use crate::hashing::{HashKey, HashPlan};
+use crate::hashing::{HashKey, HashNeed, HashPlan};
 use crate::index;
 use crate::merkle::file_node;
 use crate::meta::{self, FileMetadata, Inspected, Observation, StatFingerprint};
-use crate::path::{CanonicalPath, HostPath};
+use crate::observe::{
+    Observation as LocalObservation, ObservationOutcome, RescanStat, RescanStated, STEP_BUDGET,
+};
+use crate::path::CanonicalPath;
 use crate::protocol::{ChangeEntry, ChangeKind, ProtocolMessage};
 use crate::storage::{CheckoutId, LastSyncedRow};
 
@@ -21,12 +23,24 @@ pub(super) struct LocalRenameCtx {
 }
 
 impl Slave {
+    fn front_rescan_id(&self) -> Option<&str> {
+        self.rescan_queue.front().map(String::as_str)
+    }
+
+    fn rescanning(&self, checkout_id: &str) -> bool {
+        self.checkouts
+            .get(checkout_id)
+            .is_some_and(|ck| ck.observer.is_rescanning())
+    }
+
     pub fn crawl_pending(&self) -> bool {
-        self.crawl.pending()
+        !self.rescan_queue.is_empty()
     }
 
     pub fn should_step_crawl(&self) -> bool {
-        self.crawl.runnable()
+        self.front_rescan_id()
+            .and_then(|id| self.checkouts.get(id))
+            .is_some_and(|ck| ck.observer.rescan_runnable())
     }
 
     pub fn crawl_step(&mut self) -> Result<Vec<ProtocolMessage>, SlaveError> {
@@ -39,80 +53,43 @@ impl Slave {
     }
 
     pub fn rescan_wants_stat(&self) -> bool {
-        self.crawl
-            .front_rescan()
-            .is_some_and(RescanWalk::wants_stat)
+        self.front_rescan_id()
+            .and_then(|id| self.checkouts.get(id))
+            .is_some_and(|ck| ck.observer.rescan_wants_stat())
     }
 
     pub fn take_rescan_stats(&mut self) -> Result<Vec<RescanStat>, SlaveError> {
-        let Some(walk) = self.crawl.front_rescan_mut() else {
+        let Some(front_id) = self.front_rescan_id().map(str::to_owned) else {
             return Ok(Vec::new());
         };
-        let ck = walk.ck.clone();
-        let read_txn = self.store.begin_read().map_err(SlaveError::index)?;
-        walk.take_unstated(STEP_BUDGET, |path| read_txn.get_meta_row(&ck, path))
-            .map_err(into_slave_walk_err)
+        let Some(ck) = self.checkouts.get_mut(&front_id) else {
+            self.rescan_queue.pop_front();
+            return Ok(Vec::new());
+        };
+        Ok(ck.observer.take_rescan_stats(&self.store, STEP_BUDGET)?)
     }
 
     pub fn abort_rescan(&mut self, checkout_id: &str) {
-        self.crawl.drop_rescan(checkout_id);
-        self.invalidate_hash_checkout(checkout_id);
+        self.rescan_queue.retain(|id| id != checkout_id);
+        if let Some(ck) = self.checkouts.get_mut(checkout_id) {
+            ck.observer.abort_rescan();
+        }
+        self.prune_pending_hash();
     }
 
     pub fn apply_rescan_stats(
         &mut self,
         done: Vec<RescanStated>,
     ) -> Result<Vec<ProtocolMessage>, SlaveError> {
-        if self.crawl.front_rescan().is_none() {
+        let Some(front_id) = self.front_rescan_id().map(str::to_owned) else {
             return Ok(Vec::new());
-        }
-        let front_id = self
-            .crawl
-            .front_rescan()
-            .expect("front checked")
-            .checkout_id
-            .clone();
-        let mut plan = HashPlan::default();
-        let mut first_err: Option<SlaveError> = None;
-        for stated in done {
-            let outcome = {
-                let Some(walk) = self.crawl.front_rescan_mut() else {
-                    break;
-                };
-                if stated.walk_id() != walk.id || stated.checkout_id() != walk.checkout_id {
-                    None
-                } else {
-                    Some(walk.apply_stated(stated))
-                }
-            };
-            let Some(outcome) = outcome else {
-                continue;
-            };
-            match outcome {
-                Ok(Some(row)) => {
-                    if first_err.is_none() {
-                        match self.absorb_walked(&front_id, std::iter::once(row)) {
-                            Ok(part) => plan.append(part),
-                            Err(err) => first_err = Some(err),
-                        }
-                    }
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    if first_err.is_none() {
-                        first_err = Some(into_slave_walk_err(err));
-                    }
-                }
-            }
-        }
-        if let Some(err) = first_err {
-            self.abort_rescan(&front_id);
-            return Err(err);
-        }
-        if let Some(walk) = self.crawl.take_finished_rescan() {
-            plan.send.extend(self.commit_rescan(walk)?);
-            self.status.rescan(None);
-        }
+        };
+        let Some(ck) = self.checkouts.get_mut(&front_id) else {
+            self.rescan_queue.pop_front();
+            return Ok(Vec::new());
+        };
+        let res = ck.observer.apply_rescan_stats(&self.store, done);
+        let plan = self.finish_rescan_step(&front_id, res)?;
         self.pending_hash.extend(plan.hash);
         for msg in &plan.send {
             self.status.outbound(None, msg);
@@ -126,9 +103,9 @@ impl Slave {
 
     pub fn finish_crawl(&mut self) -> Result<Vec<ProtocolMessage>, SlaveError> {
         let mut out = Vec::new();
-        while self.crawl.pending() || !self.pending_hash.is_empty() {
+        while self.crawl_pending() || !self.pending_hash.is_empty() {
             let mut jobs = self.take_hash_jobs();
-            if self.crawl.pending() {
+            if self.crawl_pending() {
                 let plan = self.step_crawl(usize::MAX)?;
                 for msg in &plan.send {
                     self.status.outbound(None, msg);
@@ -138,7 +115,7 @@ impl Slave {
             }
             if !jobs.is_empty() {
                 out.extend(self.drain_hash_jobs(jobs)?);
-            } else if !self.crawl.runnable() {
+            } else if !self.should_step_crawl() {
                 break;
             }
         }
@@ -148,7 +125,7 @@ impl Slave {
     pub fn rescan(&mut self, checkout_id: &str) -> Result<Vec<ProtocolMessage>, SlaveError> {
         self.start_rescan(checkout_id)?;
         let mut out = Vec::new();
-        while self.crawl.has_rescan() {
+        while self.rescanning(checkout_id) {
             let plan = self.step_crawl(usize::MAX)?;
             out.extend(plan.send);
             out.extend(self.drain_hash_jobs(plan.hash)?);
@@ -183,7 +160,11 @@ impl Slave {
     pub(super) fn on_subscribe_ack(&mut self, master_seq: u64) -> Result<Vec<ProtocolMessage>, SlaveError> {
         self.subscribed = true;
         self.clear_all_inflight();
-        self.invalidate_all_hashes();
+        self.rescan_queue.clear();
+        self.pending_hash.clear();
+        for ck in self.checkouts.values_mut() {
+            ck.observer.reset();
+        }
         let ids = self.sorted_checkout_ids();
         let mut out = Vec::new();
         let mut live_ids = Vec::new();
@@ -228,7 +209,7 @@ impl Slave {
             if let Some(ck) = self
                 .checkouts
                 .get(id)
-                .filter(|ck| self.crawl.rescanning(id) && !ck.is_catching_up())
+                .filter(|ck| ck.observer.is_rescanning() && !ck.is_catching_up())
             {
                 out.push(self.root_report(id, &ck.id, &ck.central, ck.synced_seq)?);
             }
@@ -343,8 +324,8 @@ impl Slave {
     }
 
     pub(super) fn is_checkout_busy(&self, checkout_id: &str) -> bool {
-        self.checkouts.get(checkout_id).is_some_and(|ck| ck.cycle.is_active())
-            || self.crawl.rescanning(checkout_id)
+        self.checkouts.get(checkout_id).is_some_and(Checkout::is_active)
+            || self.rescanning(checkout_id)
             || self.pending_downloads.values().any(|dl| dl.waiters.iter().any(|w| w.checkout_id == checkout_id))
             || self.pending_uploads.values().any(|ups| ups.iter().any(|u| u.checkout_id == checkout_id))
             || self.pending_hash.iter().any(|n| matches!(&n.key, HashKey::Checkout { id, .. } if id == checkout_id))
@@ -647,221 +628,163 @@ impl Slave {
     }
 
     pub(super) fn start_rescan(&mut self, checkout_id: &str) -> Result<(), SlaveError> {
-        if self.crawl.rescanning(checkout_id) {
+        let ck = self
+            .checkouts
+            .get_mut(checkout_id)
+            .ok_or_else(|| SlaveError::UnknownCheckout(checkout_id.into()))?;
+        if ck.observer.is_rescanning() {
             return Ok(());
         }
-        let (ck, local, central) = self.checkout_info(checkout_id)?;
-        let previous = self
-            .store
-            .get_meta(&ck, &central)
-            .map_err(SlaveError::index)?;
-        let root_host = HostPath::resolve(&local, &CanonicalPath::root()).expect("root resolves");
-        let root = meta::collect_for_rescan(&root_host, previous.as_ref())
-            .map_err(SlaveError::io(&local))?;
-        self.crawl.push_rescan(RescanWalk::begin(
-            checkout_id.into(),
-            ck,
-            local,
-            central,
-            CanonicalPath::root(),
-            root,
-            previous,
-        )?);
+        ck.observer.start_rescan(&self.store)?;
+        self.rescan_queue.push_back(checkout_id.into());
         Ok(())
     }
 
     pub(super) fn step_crawl(&mut self, budget: usize) -> Result<HashPlan, SlaveError> {
-        let Some(walk) = self.crawl.front_rescan_mut() else {
+        let Some(front_id) = self.front_rescan_id().map(str::to_owned) else {
             return Ok(HashPlan::default());
         };
-        let ck = walk.ck.clone();
-        let checkout_id = walk.checkout_id.clone();
-        let newly = {
-            let read_txn = self.store.begin_read().map_err(SlaveError::index)?;
-            match walk
-                .collect(budget, |path| read_txn.get_meta_row(&ck, path))
-                .map_err(into_slave_walk_err)
-            {
-                Ok(newly) => newly,
-                Err(err) => {
-                    drop(read_txn);
-                    self.abort_rescan(&checkout_id);
-                    return Err(err);
-                }
+        let Some(ck) = self.checkouts.get_mut(&front_id) else {
+            self.rescan_queue.pop_front();
+            return Ok(HashPlan::default());
+        };
+        let res = ck.observer.step_rescan(&self.store, budget);
+        self.finish_rescan_step(&front_id, res)
+    }
+
+    fn finish_rescan_step(
+        &mut self,
+        front_id: &str,
+        res: Result<(Vec<LocalObservation>, Vec<HashNeed>), crate::observe::ObserveError>,
+    ) -> Result<HashPlan, SlaveError> {
+        let (observations, needs) = match res {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.abort_rescan(front_id);
+                return Err(err.into());
             }
         };
-        let mut plan = match self.absorb_walked(&checkout_id, newly) {
+        let mut plan = match self.absorb_rescan_batch(front_id, observations, needs) {
             Ok(plan) => plan,
             Err(err) => {
-                self.abort_rescan(&checkout_id);
+                self.abort_rescan(front_id);
                 return Err(err);
             }
         };
-        let Some(walk) = self.crawl.take_finished_rescan() else {
-            return Ok(plan);
-        };
-        plan.send.extend(self.commit_rescan(walk)?);
-        self.status.rescan(None);
+        if self.checkouts.get(front_id).is_some_and(|ck| ck.observer.rescan_ready_to_finish()) {
+            self.rescan_queue.pop_front();
+            plan.send.extend(self.commit_rescan(front_id)?);
+            self.status.rescan(None);
+        }
         Ok(plan)
     }
 
-    fn absorb_walked(
+    fn absorb_rescan_batch(
         &mut self,
         checkout_id: &str,
-        newly: impl IntoIterator<Item = Walked>,
+        observations: Vec<LocalObservation>,
+        needs: Vec<HashNeed>,
     ) -> Result<HashPlan, SlaveError> {
         let mut plan = HashPlan::default();
-        let mut lookup = index::RenameLookup::default();
-        let empty_skip = HashSet::new();
-        for row in newly {
-            match row {
-                Walked::Ready(path, found, previous) => {
-                    if self.has_structural_cover(checkout_id, &path) {
-                        self.mark_dirty(checkout_id, path.clone(), DirtyMode::CHANGED);
-                        if let Some(walk) = self.crawl.front_rescan_mut() {
-                            if walk.checkout_id == checkout_id {
-                                walk.found.remove(&path);
-                            }
-                        }
-                        continue;
-                    }
-                    let current = self.meta(checkout_id, &path)?;
-                    if current != previous {
-                        if let Some(walk) = self.crawl.front_rescan_mut() {
-                            if walk.checkout_id == checkout_id {
-                                walk.found.remove(&path);
-                            }
-                        }
-                        continue;
-                    }
-                    let msgs = self.announce_new_to_index(checkout_id, path.clone(), found.clone())?;
-                    if !msgs.is_empty() {
-                        if let Some(walk) = self.crawl.front_rescan_mut() {
-                            if walk.checkout_id == checkout_id {
-                                if let Some(entry) = walk.found.get_mut(&path) {
-                                    entry.expected = Some(found);
-                                }
-                            }
-                        }
-                    }
-                    plan.send.extend(msgs);
+        let mut staged = Vec::new();
+        let mut meta_only = Vec::new();
+        for obs in observations {
+            let ObservationOutcome::Present {
+                meta,
+                stat,
+                renamed_from,
+            } = obs.outcome
+            else {
+                continue;
+            };
+            let source_busy = renamed_from
+                .as_ref()
+                .is_some_and(|from| self.is_path_busy(checkout_id, from, false));
+            if self.has_structural_cover(checkout_id, &obs.path) || source_busy {
+                self.mark_dirty(checkout_id, obs.path.clone(), DirtyMode::CHANGED);
+                if let Some(ck) = self.checkouts.get_mut(checkout_id) {
+                    ck.observer.unsee_rescan(&obs.path, renamed_from.as_ref());
                 }
-                Walked::Needs(need) => {
-                    if let HashKey::Checkout { id, path } = &need.key {
-                        if self.has_structural_cover(id, path)
-                            || (self.is_path_busy(id, path, true) && !self.is_hashing(id, path))
+                continue;
+            }
+            if let Some(mut row) = self.stage_announce(checkout_id, obs.path.clone(), meta.clone())? {
+                row.stat = Some(stat);
+                if let Some(from) = renamed_from {
+                    match self.last_synced_row(checkout_id, &from)? {
+                        Some(ls)
+                            if ls.base_seq.is_some()
+                                && ls.content_hash == Some(meta.content_hash()) =>
                         {
-                            self.mark_dirty(id, path.clone(), DirtyMode::CHANGED);
-                            if let Some(walk) = self.crawl.front_rescan_mut() {
-                                if walk.checkout_id == checkout_id {
-                                    walk.awaiting_hash.remove(path);
-                                }
-                            }
-                            continue;
+                            row.paired_delete = Some((from, ls.base_seq.unwrap(), ls.meta));
                         }
-                        if need.previous.is_none()
-                            && self.try_absorb_renamed(checkout_id, id, path, &need.host, &mut lookup, &empty_skip, &mut plan)?
-                        {
-                            continue;
-                        }
+                        _ => row.drop_unsynced_source = Some(from),
                     }
-                    plan.append(self.enqueue_hash(need));
                 }
+                staged.push(row);
+            } else if self.meta(checkout_id, &obs.path)?.as_ref() != Some(&meta) {
+                meta_only.push((obs.path, meta, stat));
+            }
+        }
+        self.write_meta_only(checkout_id, meta_only)?;
+        plan.send.extend(self.commit_staged(staged)?);
+        for need in needs {
+            let path = need.key.path();
+            let busy = self
+                .checkouts
+                .get(checkout_id)
+                .is_some_and(|ck| ck.cycle.has_structural_cover(path) || ck.cycle.is_busy(path, true));
+            if busy {
+                let p = path.clone();
+                if let Some(ck) = self.checkouts.get_mut(checkout_id) {
+                    ck.observer.cancel_hash(&p);
+                }
+                self.mark_dirty(checkout_id, p, DirtyMode::CHANGED);
+            } else {
+                plan.hash.push(need);
             }
         }
         Ok(plan)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn try_absorb_renamed(
-        &mut self,
-        checkout_id: &str,
-        id: &str,
-        path: &CanonicalPath,
-        host: &HostPath,
-        lookup: &mut index::RenameLookup,
-        skip: &HashSet<CanonicalPath>,
-        plan: &mut HashPlan,
-    ) -> Result<bool, SlaveError> {
-        use std::os::unix::fs::MetadataExt;
-        let Ok(md) = std::fs::symlink_metadata(host) else { return Ok(false) };
-        if !md.file_type().is_file() {
-            return Ok(false);
-        }
-        let (ck_id, central) = self.checkout_id_central(id)?;
-        let Some(index::RenameHit::Moved { from, meta: reused }) = lookup.find(
-            &self.store, &ck_id, &central, path, StatFingerprint::from_metadata(&md), md.mode(), skip,
-            |p| self.resolve_present_host(id, p).ok().flatten(),
-        ) else {
-            return Ok(false);
-        };
-        if self.is_path_busy(id, &from, false) {
-            return Ok(false);
-        }
-        let Some(mut row) = self.stage_announce(id, path.clone(), reused.clone())? else {
-            return Ok(false);
-        };
-        if let Some(ls) = self.last_synced_row(id, &from)? {
-            if let Some(seq) = ls.base_seq.filter(|_| ls.content_hash == Some(reused.content_hash())) {
-                row.paired_delete = Some((from, seq, ls.meta));
-            }
-        }
-        if let Some(walk) = self.crawl.front_rescan_mut().filter(|w| w.checkout_id == checkout_id) {
-            walk.awaiting_hash.remove(path);
-            walk.found.insert(path.clone(), RescanEntry { expected: row.dirty.then(|| reused.clone()), meta: reused });
-        }
-        plan.send.extend(self.commit_staged(vec![row])?);
-        Ok(true)
-    }
-
-    fn commit_rescan(&mut self, walk: RescanWalk) -> Result<Vec<ProtocolMessage>, SlaveError> {
-        let indexed: BTreeMap<_, _> = self
-            .store
-            .range_meta(&walk.ck, &walk.central)
-            .map_err(SlaveError::index)?
-            .into_iter()
-            .collect();
-        let mut changes = Vec::new();
-        for path in indexed.keys() {
-            if walk.found.contains_key(path)
-                || self.has_structural_cover(&walk.checkout_id, path)
-            {
+    fn commit_rescan(&mut self, checkout_id: &str) -> Result<Vec<ProtocolMessage>, SlaveError> {
+        let tail = self
+            .checkouts
+            .get_mut(checkout_id)
+            .expect("checkout exists")
+            .observer
+            .finish_rescan(&self.store)?;
+        let ck_id = self.checkout(checkout_id)?.id.clone();
+        let mut updates: Vec<(CanonicalPath, Option<FileMetadata>, Option<StatFingerprint>)> =
+            Vec::new();
+        for obs in tail {
+            if self.has_structural_cover(checkout_id, &obs.path) {
                 continue;
             }
-            if let Ok(host) = HostPath::resolve_in_checkout(&walk.local, &walk.central, path) {
-                if meta::still_present(&host).map_err(SlaveError::io(&host))? {
-                    continue;
+            match obs.outcome {
+                ObservationOutcome::Present { meta, stat, .. } => {
+                    updates.push((obs.path, Some(meta), Some(stat)));
                 }
+                ObservationOutcome::Absent => updates.push((obs.path, None, None)),
+                ObservationOutcome::Unreadable => {}
             }
-            changes.push(index::LeafChange {
-                path,
-                meta: None,
-                last_synced: index::LastSynced::Keep,
-            });
         }
-        for (path, entry) in &walk.found {
-            if self.has_structural_cover(&walk.checkout_id, path) {
-                continue;
-            }
-            let current = indexed.get(path);
-            if current == Some(&entry.meta) {
-                continue;
-            }
-            if current != entry.expected.as_ref() {
-                continue;
-            }
-            changes.push(index::LeafChange {
-                path,
-                meta: Some(&entry.meta),
-                last_synced: index::LastSynced::Keep,
-            });
+        if !updates.is_empty() {
+            let stats: HashMap<&CanonicalPath, StatFingerprint> = updates
+                .iter()
+                .filter_map(|(p, _, fp)| fp.map(|fp| (p, fp)))
+                .collect();
+            let changes: Vec<index::LeafChange<'_>> = updates
+                .iter()
+                .map(|(path, meta, _)| index::LeafChange {
+                    path,
+                    meta: meta.as_ref(),
+                    last_synced: index::LastSynced::Keep,
+                })
+                .collect();
+            self.write_indexes_with_stats(&ck_id, changes, |p| stats.get(p).copied())?;
         }
-        if !changes.is_empty() {
-            self.write_indexes(&walk.ck, changes)?;
-        }
-        let checkout_id = walk.checkout_id;
-        let (ck_id, central, seq) = {
-            let ck = self.checkouts.get_mut(&checkout_id).unwrap();
+        let (central, seq) = {
+            let ck = self.checkouts.get_mut(checkout_id).unwrap();
             let (conflicts, recent) = super::scan_conflicts_dir(&ck.local);
             if conflicts != ck.conflict_count {
                 (ck.conflict_count, ck.recent_conflicts) = (conflicts, recent);
@@ -874,16 +797,8 @@ impl Slave {
                 Verify::Pending(_) => Verify::Pending(None),
                 Verify::Idle | Verify::Snapshotted(_) => Verify::Idle,
             };
-            (ck.id.clone(), ck.central.clone(), ck.synced_seq)
+            (ck.central.clone(), ck.synced_seq)
         };
-        Ok(vec![self.root_report(&checkout_id, &ck_id, &central, seq)?])
-    }
-}
-
-fn into_slave_walk_err(err: WalkError<crate::storage::RedbStoreError>) -> SlaveError {
-    match err {
-        WalkError::Io { path, source } => SlaveError::Io { path, source },
-        WalkError::Index(err) => SlaveError::index(err),
-        WalkError::Path(err) => err.into(),
+        Ok(vec![self.root_report(checkout_id, &ck_id, &central, seq)?])
     }
 }

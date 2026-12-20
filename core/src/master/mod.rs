@@ -18,10 +18,10 @@ use crate::apply;
 use crate::cdc::{PartBuilder, StagedPart};
 use crate::config::{LoadedMaster, MasterReload, ReloadError};
 use crate::hash::ContentHash;
-use crate::hashing::HashKey;
 use crate::index;
 use crate::merkle::file_node;
 use crate::meta::{self, FileMetadata};
+use crate::observe::{ObserveError, Observer};
 use crate::path::{CanonicalPath, HostPath, PathError, fold_case_nfc, join_central, strip_central};
 use crate::protocol::{CommitOp, ProtocolMessage, TransferFailure, TransferId};
 use crate::status::{MasterStatus, PeerLive, Queues, StatusLedger};
@@ -34,8 +34,9 @@ use crate::tune::Tune;
 use roster::{InterestKey, NotSubscribed, Roster, Session};
 
 pub use crate::apply::ApplyError;
+pub use crate::observe::{RescanStat, RescanStated};
 pub use crate::transfer::FulfillJob;
-pub use local::{CentralWalk, recompute_index, survey_central};
+pub use local::recompute_index;
 pub use roster::{CheckoutName, Origin, SlaveId};
 
 #[derive(Debug)]
@@ -109,6 +110,16 @@ impl MasterError {
     }
 }
 
+impl From<ObserveError> for MasterError {
+    fn from(err: ObserveError) -> Self {
+        match err {
+            ObserveError::Io { path, source } => Self::Io { path, source },
+            ObserveError::Index(err) => Self::Index(err),
+            ObserveError::Path(err) => Self::BadHostName(err),
+        }
+    }
+}
+
 pub use crate::rules::{CasMergeDecision, merge_cas};
 
 pub struct Master {
@@ -120,9 +131,7 @@ pub struct Master {
     staged_uploads: HashMap<([u8; 32], ContentHash), StagedPart>,
     fulfilling: HashMap<u64, [u8; 32]>,
     next_fulfill_id: u64,
-    hashing: HashSet<HashKey>,
-    next_hash_gen: u64,
-    active_hash_gen: HashMap<HashKey, u64>,
+    observer: Observer,
     status: StatusLedger,
     pending_notifies: HashMap<u64, Arc<Notify>>,
     synced_seqs: HashMap<(String, String), u64>,
@@ -138,15 +147,13 @@ impl Master {
         let mut master = Self {
             cfg,
             store,
+            observer: Observer::central(central_root.clone()),
             central_root,
             roster: Roster::default(),
             in_flight_parts: HashMap::new(),
             staged_uploads: HashMap::new(),
             fulfilling: HashMap::new(),
             next_fulfill_id: 0,
-            hashing: HashSet::new(),
-            next_hash_gen: 1,
-            active_hash_gen: HashMap::new(),
             status: StatusLedger::default(),
             pending_notifies: HashMap::new(),
             synced_seqs,
@@ -160,42 +167,6 @@ impl Master {
         master.rescan()?;
         master.run_tombstone_gc()?;
         Ok(master)
-    }
-
-    pub(super) fn alloc_hash_gen(&mut self) -> u64 {
-        let generation = self.next_hash_gen;
-        self.next_hash_gen = self.next_hash_gen.wrapping_add(1).max(1);
-        generation
-    }
-
-    pub(super) fn invalidate_hash_for_write(&mut self, path: &CanonicalPath, is_dir: bool) {
-        self.active_hash_gen.retain(|key, _| match key {
-            HashKey::Central(p) => {
-                let overlaps = if is_dir {
-                    p.covers(path)
-                } else {
-                    crate::path::prefixes_overlap(path, p)
-                };
-                if overlaps {
-                    self.hashing.remove(key);
-                }
-                !overlaps
-            }
-            HashKey::Checkout { .. } => true,
-        });
-    }
-
-    pub(super) fn invalidate_hash_prefix(&mut self, prefix: &CanonicalPath) {
-        self.active_hash_gen.retain(|key, _| match key {
-            HashKey::Central(p) => {
-                let overlaps = crate::path::prefixes_overlap(prefix, p);
-                if overlaps {
-                    self.hashing.remove(key);
-                }
-                !overlaps
-            }
-            HashKey::Checkout { .. } => true,
-        });
     }
 
     pub fn handle(&mut self, peer: [u8; 32], msg: ProtocolMessage) -> Result<Reply, MasterError> {
@@ -1183,8 +1154,8 @@ impl Master {
         .map_err(MasterError::index)?;
         for change in &changes {
             match change.meta {
-                Some(meta) => self.invalidate_hash_for_write(change.path, meta.is_dir()),
-                None => self.invalidate_hash_prefix(change.path),
+                Some(meta) => self.observer.on_index_write(change.path, meta.is_dir()),
+                None => self.observer.on_index_delete(change.path),
             }
         }
         Ok(())
@@ -1192,13 +1163,6 @@ impl Master {
 
     pub(super) fn central_host(&self, path: &CanonicalPath) -> Option<HostPath> {
         HostPath::resolve(&self.central_root, path).ok()
-    }
-
-    pub(super) fn still_present_central(&self, path: &CanonicalPath) -> Result<bool, MasterError> {
-        match self.central_host(path) {
-            Some(host) => meta::still_present(&host).map_err(MasterError::io(&host)),
-            None => Ok(false),
-        }
     }
 
     pub(super) fn collect_missing_ancestors(

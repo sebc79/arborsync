@@ -3,7 +3,7 @@ mod cycle;
 mod local;
 mod reconcile;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -11,12 +11,12 @@ use std::time::SystemTime;
 
 use crate::apply;
 use crate::config::{ConfigError, LoadedSlave, ReloadError, SlaveReload};
-use crate::crawl::Crawl;
 use crate::hash::{ContentHash, FileNode};
 use crate::hashing::{HashKey, HashNeed};
 use crate::index;
 use crate::merkle::file_node;
 use crate::meta::{self, EntryKind, FileMetadata, Observation};
+use crate::observe::{ObserveError, Observer};
 use crate::path::{
     CanonicalPath, HostPath, PathError, RESERVED_CONFLICTS, conflict_sidecar_path,
     find_on_disk_case_collision, is_case_insensitive_path, local_paths_overlap, strip_central,
@@ -36,7 +36,7 @@ use cycle::{CheckoutCycle, DirtyMode, InFlightEntry};
 use reconcile::LocalRenameCtx;
 
 pub use crate::apply::ApplyError;
-pub use crate::crawl::{RescanStat, RescanStated};
+pub use crate::observe::{RescanStat, RescanStated};
 pub use crate::transfer::FulfillJob;
 
 struct StagedAnnounce {
@@ -107,6 +107,16 @@ impl SlaveError {
         move |source| Self::Io {
             path: path.to_path_buf(),
             source,
+        }
+    }
+}
+
+impl From<ObserveError> for SlaveError {
+    fn from(err: ObserveError) -> Self {
+        match err {
+            ObserveError::Io { path, source } => Self::Io { path, source },
+            ObserveError::Index(err) => Self::Index(err),
+            ObserveError::Path(err) => Self::Path(err),
         }
     }
 }
@@ -217,6 +227,7 @@ pub(super) struct Checkout {
     verify: Verify,
     plan_gate: PlanGate,
     cycle: CheckoutCycle,
+    observer: Observer,
     catchup_trash: HashMap<ContentHash, Vec<(u64, PathBuf)>>,
     conflict_count: u64,
     recent_conflicts: Vec<(SystemTime, String)>,
@@ -226,6 +237,7 @@ impl Checkout {
     fn new(id: CheckoutId, central: CanonicalPath, local: PathBuf, synced_seq: u64) -> Self {
         let case_insensitive = is_case_insensitive_path(&local);
         let (conflict_count, recent_conflicts) = scan_conflicts_dir(&local);
+        let observer = Observer::checkout(local.clone(), id.clone(), central.clone());
         Self {
             id,
             central,
@@ -237,10 +249,19 @@ impl Checkout {
             verify: Verify::Idle,
             plan_gate: PlanGate::Live,
             cycle: CheckoutCycle::default(),
+            observer,
             catchup_trash: HashMap::new(),
             conflict_count,
             recent_conflicts,
         }
+    }
+
+    pub(super) fn is_active(&self) -> bool {
+        self.cycle.is_active() || self.observer.has_in_flight_hashes()
+    }
+
+    pub(super) fn is_busy(&self, path: &CanonicalPath, needs_subtree: bool) -> bool {
+        self.cycle.is_busy(path, needs_subtree) || self.observer.is_hashing_busy(path, needs_subtree)
     }
 
     pub(super) fn is_catching_up(&self) -> bool {
@@ -313,11 +334,8 @@ pub struct Slave {
     pending_uploads: HashMap<ContentHash, Vec<PendingUpload>>,
     next_transfer_id: u64,
     denied_centrals: HashSet<CanonicalPath>,
-    crawl: Crawl,
-    hashing: HashSet<HashKey>,
+    rescan_queue: VecDeque<String>,
     pending_hash: Vec<HashNeed>,
-    next_hash_gen: u64,
-    active_hash_gen: HashMap<HashKey, u64>,
     status: StatusLedger,
     subscribed: bool,
     safe_mode: bool,
@@ -356,11 +374,8 @@ impl Slave {
             pending_uploads: HashMap::new(),
             next_transfer_id: 1,
             denied_centrals: HashSet::new(),
-            crawl: Crawl::default(),
-            hashing: HashSet::new(),
+            rescan_queue: VecDeque::new(),
             pending_hash: Vec::new(),
-            next_hash_gen: 1,
-            active_hash_gen: HashMap::new(),
             status: StatusLedger::default(),
             subscribed: false,
             safe_mode,
@@ -443,7 +458,7 @@ impl Slave {
         master_changes: &[ChangeEntry],
         is_snapshot: bool,
     ) -> Result<SyncPlan, SlaveError> {
-        let (ck, local, central) = self.checkout_info(checkout_id)?;
+        let (ck, _, central) = self.checkout_info(checkout_id)?;
         let last_synced_rows: BTreeMap<CanonicalPath, LastSyncedRow> = self
             .store
             .begin_read()
@@ -453,33 +468,7 @@ impl Slave {
             .into_iter()
             .collect();
 
-        let mut live_map: BTreeMap<CanonicalPath, FileMetadata> = BTreeMap::new();
-        crate::crawl::walk_children(
-            &local,
-            &central,
-            &central,
-            false,
-            false,
-            true,
-            |p, err| SlaveError::io(p)(err),
-            SlaveError::from,
-            |child, child_host| {
-                if is_reserved(&central, &child) {
-                    return Ok(false);
-                }
-                Ok(
-                    match meta::collect_from_path(&child_host).map_err(SlaveError::io(&child_host))?
-                    {
-                        Some(found) => {
-                            let is_dir = found.is_dir();
-                            live_map.insert(child, found);
-                            is_dir
-                        }
-                        None => false,
-                    },
-                )
-            },
-        )?;
+        let live_map = self.checkout(checkout_id)?.observer.walk_live_tree()?;
 
         let mut changes_by_path: BTreeMap<CanonicalPath, &ChangeEntry> = BTreeMap::new();
         for entry in master_changes {
@@ -629,75 +618,16 @@ impl Slave {
         TransferId(id)
     }
 
-    pub(super) fn alloc_hash_gen(&mut self) -> u64 {
-        let generation = self.next_hash_gen;
-        self.next_hash_gen = self.next_hash_gen.wrapping_add(1).max(1);
-        generation
-    }
-
-    fn invalidate_hash_matching(&mut self, mut pred: impl FnMut(&HashKey) -> bool) {
-        if self.active_hash_gen.is_empty() && self.pending_hash.is_empty() {
-            return;
+    pub(super) fn prune_pending_hash(&mut self) {
+        if !self.pending_hash.is_empty() {
+            self.pending_hash.retain(|n| match &n.key {
+                HashKey::Checkout { id, path } => self
+                    .checkouts
+                    .get(id)
+                    .is_some_and(|ck| ck.observer.is_hashing(path)),
+                HashKey::Central(_) => false,
+            });
         }
-        let mut dropped = Vec::new();
-        let hashing = &mut self.hashing;
-        let mut keep = |key: &HashKey| {
-            if !pred(key) {
-                return true;
-            }
-            hashing.remove(key);
-            if let HashKey::Checkout { id, path } = key {
-                dropped.push((id.clone(), path.clone()));
-            }
-            false
-        };
-        self.active_hash_gen.retain(|k, _| keep(k));
-        self.pending_hash.retain(|n| keep(&n.key));
-        for (id, path) in dropped {
-            if let Some(ck) = self.checkouts.get_mut(&id) {
-                ck.cycle.end_hashing(&path);
-            }
-            self.crawl.clear_awaiting_hash(&id, &path);
-        }
-    }
-
-    pub(super) fn invalidate_hash_for_write(
-        &mut self,
-        checkout_id: &str,
-        path: &CanonicalPath,
-        is_dir: bool,
-    ) {
-        self.invalidate_hash_matching(|key| match key {
-            HashKey::Checkout { id, path: p } if id == checkout_id => {
-                if is_dir {
-                    p.covers(path)
-                } else {
-                    crate::path::prefixes_overlap(path, p)
-                }
-            }
-            _ => false,
-        });
-    }
-
-    pub(super) fn invalidate_hash_prefix(&mut self, checkout_id: &str, prefix: &CanonicalPath) {
-        self.invalidate_hash_matching(|key| match key {
-            HashKey::Checkout { id, path: p } if id == checkout_id => {
-                crate::path::prefixes_overlap(prefix, p)
-            }
-            _ => false,
-        });
-    }
-
-    pub(super) fn invalidate_hash_checkout(&mut self, checkout_id: &str) {
-        self.invalidate_hash_matching(
-            |key| matches!(key, HashKey::Checkout { id, .. } if id == checkout_id),
-        );
-    }
-
-    pub(super) fn invalidate_all_hashes(&mut self) {
-        self.active_hash_gen.clear();
-        self.hashing.clear();
-        self.pending_hash.clear();
     }
 
     pub fn pin_check(&self, peer: [u8; 32]) -> Result<(), Reply> {
@@ -716,11 +646,12 @@ impl Slave {
     pub fn reset_session_state(&mut self) {
         self.subscribed = false;
         self.clear_all_inflight();
-        self.crawl.clear();
-        self.invalidate_all_hashes();
+        self.rescan_queue.clear();
+        self.pending_hash.clear();
         for checkout in self.checkouts.values_mut() {
             checkout.known_master_seq = 0;
             checkout.reset_catchup();
+            checkout.observer.reset();
         }
     }
 
@@ -899,13 +830,15 @@ impl Slave {
         let changes: Vec<index::LeafChange<'a>> = changes.into_iter().collect();
         index::commit_leaves_with_stats(&self.store, ck, changes.iter().copied(), stat_for)
             .map_err(SlaveError::index)?;
-        let checkout_id = ck.as_str();
-        for change in &changes {
-            match change.meta {
-                Some(meta) => self.invalidate_hash_for_write(checkout_id, change.path, meta.is_dir()),
-                None => self.invalidate_hash_prefix(checkout_id, change.path),
+        if let Some(checkout) = self.checkouts.get_mut(ck.as_str()) {
+            for change in &changes {
+                match change.meta {
+                    Some(meta) => checkout.observer.on_index_write(change.path, meta.is_dir()),
+                    None => checkout.observer.on_index_delete(change.path),
+                }
             }
         }
+        self.prune_pending_hash();
         Ok(())
     }
 
@@ -975,8 +908,8 @@ impl Slave {
                     .map_err(SlaveError::index)?;
             }
             self.drop_pending_checkout(id);
-            self.crawl.drop_checkout(id);
-            self.invalidate_hash_checkout(id);
+            self.rescan_queue.retain(|q| q != id);
+            self.prune_pending_hash();
         }
         for (id, checkout) in added {
             self.checkouts.insert(id, checkout);
@@ -1306,7 +1239,10 @@ impl Slave {
                     self.write_index(&ck, &path, Some(&new), index::LastSynced::AdoptLeaf)?;
                 }
                 self.set_last_synced(checkout_id, &path, &new, incoming_seq)?;
-                self.invalidate_hash_for_write(checkout_id, &path, new.is_dir());
+                if let Some(ck) = self.checkouts.get_mut(checkout_id) {
+                    ck.observer.on_index_write(&path, new.is_dir());
+                }
+                self.prune_pending_hash();
                 self.advance_cycles_to_pending()
             }
             ReplicaAction::ApplyMetaOnly => {
@@ -1808,7 +1744,10 @@ impl Slave {
             self.store
                 .write_batch(|batch| batch.del_last_synced_prefix(&ck, path))
                 .map_err(SlaveError::index)?;
-            self.invalidate_hash_prefix(checkout_id, path);
+            if let Some(ck) = self.checkouts.get_mut(checkout_id) {
+                ck.observer.on_index_delete(path);
+            }
+            self.prune_pending_hash();
             Ok(())
         }
     }

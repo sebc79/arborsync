@@ -389,7 +389,7 @@ impl ChaosCluster {
             }
             let jobs = slave.take_hash_jobs();
             if !jobs.is_empty() {
-                let dones: Vec<_> = jobs.into_iter().map(|n| { slave.start_hashed(&n.key); n.run() }).collect();
+                let dones: Vec<_> = jobs.into_iter().map(arborsync_core::HashNeed::run).collect();
                 outbound.extend(slave.commit_hashed_batch(dones).unwrap());
                 progressed = true;
             }

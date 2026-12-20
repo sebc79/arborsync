@@ -10,19 +10,23 @@ pub enum HashKey {
     Checkout { id: String, path: CanonicalPath },
 }
 
+impl HashKey {
+    pub fn path(&self) -> &CanonicalPath {
+        match self {
+            Self::Central(path) | Self::Checkout { path, .. } => path,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct HashNeed {
     pub key: HashKey,
     pub host: HostPath,
-    pub previous: Option<FileMetadata>,
-    pub generation: u64,
 }
 
 #[derive(Debug)]
 pub struct HashDone {
     pub key: HashKey,
-    pub previous: Option<FileMetadata>,
-    pub generation: u64,
     pub outcome: HashOutcome,
     pub stat: Option<StatFingerprint>,
 }
@@ -65,8 +69,6 @@ impl HashNeed {
         };
         HashDone {
             key: self.key,
-            previous: self.previous,
-            generation: self.generation,
             outcome,
             stat,
         }

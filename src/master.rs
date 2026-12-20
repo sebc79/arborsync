@@ -9,7 +9,7 @@ use arborsync_core::control::{MasterControlReq, MasterControlResp};
 use arborsync_core::hash::ContentHash;
 use arborsync_core::hashing::HashNeed;
 use arborsync_core::master::{
-    FulfillJob, Master, MasterError, MasterStep, Reply, reclaim_trash, survey_central,
+    FulfillJob, Master, MasterError, MasterStep, Reply, RescanStat, reclaim_trash,
 };
 use arborsync_core::path::host_to_canonical;
 use arborsync_core::protocol::ProtocolMessage;
@@ -764,15 +764,28 @@ async fn run_master_fulfill(
     }
 }
 
-fn rescan_off_lock(master: &MasterHandle) -> anyhow::Result<arborsync_core::HashPlan> {
-    let (root, store) = master
-        .call_blocking(|st| (st.central_root().to_path_buf(), st.storage_handle()))
-        .ok_or_else(|| anyhow::anyhow!("master actor stopped"))?;
-    let walk = survey_central(&root, &store)?;
+fn rescan_off_lock(master: &MasterHandle) -> anyhow::Result<Vec<HashNeed>> {
     master
-        .call_blocking(move |st| st.adopt_survey(walk))
-        .ok_or_else(|| anyhow::anyhow!("master actor stopped"))?
-        .map_err(Into::into)
+        .call_blocking(Master::start_rescan)
+        .ok_or_else(|| anyhow::anyhow!("master actor stopped"))??;
+    let mut hash = Vec::new();
+    loop {
+        let batch = master
+            .call_blocking(Master::take_rescan_stats)
+            .ok_or_else(|| anyhow::anyhow!("master actor stopped"))??;
+        if batch.is_empty() {
+            break;
+        }
+        let stated = batch.into_iter().map(RescanStat::inspect).collect();
+        let plan = master
+            .call_blocking(move |st| st.apply_rescan_stats(stated))
+            .ok_or_else(|| anyhow::anyhow!("master actor stopped"))??;
+        hash.extend(plan.hash);
+    }
+    master
+        .call_blocking(Master::finish_rescan)
+        .ok_or_else(|| anyhow::anyhow!("master actor stopped"))??;
+    Ok(hash)
 }
 
 fn watch_central(
@@ -799,7 +812,7 @@ fn watch_central(
             submit_master_hashes(hash_tx, res?);
             Ok(())
         },
-        || { submit_master_hashes(hash_tx, rescan_off_lock(master)?.hash); Ok(()) },
+        || { submit_master_hashes(hash_tx, rescan_off_lock(master)?); Ok(()) },
     )
 }
 
@@ -1305,8 +1318,6 @@ mod tests {
 
     #[tokio::test]
     async fn master_hash_pump_drains_multi_file_followup_plans_without_dropping_any() {
-        use arborsync_core::hashing::{HashKey, HashNeed};
-
         let (sandbox, master) = test_master();
         master
             .call(|st| {
@@ -1324,28 +1335,31 @@ mod tests {
         let _ = master.call(|st| st.poll(ALICE)).await;
         let seq0 = master.call(|st| st.master_seq().unwrap()).await;
 
+        // Schedule real in-flight hashes for modified /src/swap and new /src/extra.txt,
+        // then replace /src/swap with a directory containing 4 children while hashing.
+        sandbox.tree(&root).file("src/swap", b"modified-before-dir-swap");
+        sandbox.tree(&root).file("src/extra.txt", b"extra");
+        let needs = master
+            .call(|st| {
+                st.plan_local_batch([
+                    LocalEvent::Changed(p("/src/swap")),
+                    LocalEvent::Changed(p("/src/extra.txt")),
+                ])
+            })
+            .await
+            .unwrap()
+            .hash;
+        assert_eq!(needs.len(), 2);
+
         std::fs::remove_file(root.join("src/swap")).unwrap();
         for i in 0..4 {
             sandbox
                 .tree(&root)
                 .file(&format!("src/swap/c{i}.txt"), format!("child-{i}").as_bytes());
         }
-        sandbox.tree(&root).file("src/extra.txt", b"extra");
 
         let (tx, rx) = unbounded_channel();
-        let stale_need = HashNeed {
-            key: HashKey::Central(p("/src/swap")),
-            host: arborsync_core::HostPath::resolve(&root, &p("/src/swap")).unwrap(),
-            previous: None,
-            generation: 0,
-        };
-        let extra_need = HashNeed {
-            key: HashKey::Central(p("/src/extra.txt")),
-            host: arborsync_core::HostPath::resolve(&root, &p("/src/extra.txt")).unwrap(),
-            previous: None,
-            generation: 0,
-        };
-        super::submit_master_hashes(&tx, vec![stale_need, extra_need]);
+        super::submit_master_hashes(&tx, needs);
         drop(tx);
 
         super::run_master_hash_pump(master.clone(), rx).await;

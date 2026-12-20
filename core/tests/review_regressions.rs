@@ -173,8 +173,6 @@ fn slave_delayed_stale_hash_is_dropped_after_remote_update_aba_and_delete() {
     let plan = a.plan_local("src", LocalEvent::Changed(p(P))).unwrap();
     assert_eq!(plan.hash.len(), 1);
     let need = plan.hash.into_iter().next().unwrap();
-    assert_ne!(need.generation, 0);
-    a.start_hashed(&need.key);
     let stale_done = need.run();
 
     let v2 = file_meta_at(b"v2-remote-winner", MTIME + 10_000_000_000, 0o100644);
@@ -262,8 +260,6 @@ fn master_delayed_stale_hash_is_dropped_after_remote_update_and_aba() {
     let plan = m.plan_local(LocalEvent::Changed(p(P))).unwrap();
     assert_eq!(plan.hash.len(), 1);
     let need = plan.hash.into_iter().next().unwrap();
-    assert_ne!(need.generation, 0);
-    m.start_hashed(&need.key);
     let stale_done = need.run();
 
     fs::remove_file(root.join("src/x")).unwrap();
@@ -516,10 +512,7 @@ fn large_independent_batch_end_to_end_schedules_and_settles_linearly() {
     let dones: Vec<_> = plan
         .hash
         .into_iter()
-        .map(|need| {
-            a.start_hashed(&need.key);
-            need.run()
-        })
+        .map(arborsync_core::HashNeed::run)
         .collect();
 
     let commit_start = Instant::now();

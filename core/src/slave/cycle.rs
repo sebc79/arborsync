@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Bound;
 
-use crate::hashing::{HashKey, HashNeed, HashPlan};
-use crate::index::{RenameHit, RenameLookup};
-use crate::meta::{self, FileMetadata, Inspected, StatFingerprint};
+use crate::hashing::HashPlan;
+use crate::meta::FileMetadata;
+use crate::observe::{Probe, RenameLookup};
 use crate::path::CanonicalPath;
 use crate::protocol::TransferId;
 use crate::watch::LocalEvent;
@@ -14,26 +14,24 @@ use super::{Slave, SlaveError, StagedAnnounce, is_reserved};
 pub(super) struct DirtyMode {
     pub(super) recurse_dirs: bool,
     pub(super) skip_unchanged: bool,
-    pub(super) force_rehash: bool,
     pub(super) force_offer: bool,
 }
 
 impl DirtyMode {
-    const fn new(recurse_dirs: bool, skip_unchanged: bool, force_rehash: bool, force_offer: bool) -> Self {
-        Self { recurse_dirs, skip_unchanged, force_rehash, force_offer }
+    const fn new(recurse_dirs: bool, skip_unchanged: bool, force_offer: bool) -> Self {
+        Self { recurse_dirs, skip_unchanged, force_offer }
     }
 
-    pub(super) const CHANGED: Self = Self::new(true, false, false, false);
-    pub(super) const METADATA: Self = Self::new(false, true, false, false);
-    pub(super) const CHILD_SCAN: Self = Self::new(true, true, false, false);
-    pub(super) const SINGLE_ENTRY: Self = Self::new(false, false, false, false);
-    pub(super) const FORCE_OFFER: Self = Self::new(false, false, false, true);
+    pub(super) const CHANGED: Self = Self::new(true, false, false);
+    pub(super) const METADATA: Self = Self::new(false, true, false);
+    pub(super) const CHILD_SCAN: Self = Self::new(true, true, false);
+    pub(super) const SINGLE_ENTRY: Self = Self::new(false, false, false);
+    pub(super) const FORCE_OFFER: Self = Self::new(false, false, true);
 
     pub(super) fn merge(self, other: Self) -> Self {
         Self {
             recurse_dirs: self.recurse_dirs || other.recurse_dirs,
             skip_unchanged: self.skip_unchanged && other.skip_unchanged,
-            force_rehash: self.force_rehash || other.force_rehash,
             force_offer: self.force_offer || other.force_offer,
         }
     }
@@ -65,7 +63,6 @@ pub(super) struct InFlightCommit {
 #[derive(Default)]
 pub(super) struct CheckoutCycle {
     dirty: BTreeMap<(usize, CanonicalPath), DirtyMode>,
-    hashing: HashSet<CanonicalPath>,
     in_flight: HashMap<TransferId, InFlightCommit>,
     busy_paths: BTreeMap<String, u32>,
     non_dir_busy: BTreeMap<String, u32>,
@@ -78,7 +75,7 @@ impl CheckoutCycle {
     }
 
     pub(super) fn is_active(&self) -> bool {
-        self.has_pending_work() || !self.hashing.is_empty() || !self.in_flight.is_empty()
+        self.has_pending_work() || !self.in_flight.is_empty()
     }
 
     pub(super) fn mark_dirty(&mut self, path: CanonicalPath, mode: DirtyMode) {
@@ -90,26 +87,6 @@ impl CheckoutCycle {
 
     fn pop_dirty(&mut self) -> Option<(CanonicalPath, DirtyMode)> {
         self.dirty.pop_first().map(|((_, path), mode)| (path, mode))
-    }
-
-    pub(super) fn begin_hashing(&mut self, path: CanonicalPath) -> bool {
-        if !self.hashing.insert(path.clone()) {
-            return false;
-        }
-        inc_btree(&mut self.busy_paths, path.as_str());
-        inc_btree(&mut self.non_dir_busy, path.as_str());
-        true
-    }
-
-    pub(super) fn is_hashing(&self, path: &CanonicalPath) -> bool {
-        self.hashing.contains(path)
-    }
-
-    pub(super) fn end_hashing(&mut self, path: &CanonicalPath) {
-        if self.hashing.remove(path) {
-            dec_btree(&mut self.busy_paths, path.as_str());
-            dec_btree(&mut self.non_dir_busy, path.as_str());
-        }
     }
 
     pub(super) fn record_commit(
@@ -294,15 +271,11 @@ impl Slave {
     }
 
     pub(super) fn is_path_busy(&self, checkout_id: &str, path: &CanonicalPath, needs_subtree: bool) -> bool {
-        self.checkouts.get(checkout_id).is_some_and(|ck| ck.cycle.is_busy(path, needs_subtree))
+        self.checkouts.get(checkout_id).is_some_and(|ck| ck.is_busy(path, needs_subtree))
     }
 
     pub(super) fn has_structural_cover(&self, checkout_id: &str, path: &CanonicalPath) -> bool {
         self.checkouts.get(checkout_id).is_some_and(|ck| ck.cycle.has_structural_cover(path))
-    }
-
-    pub(super) fn is_hashing(&self, checkout_id: &str, path: &CanonicalPath) -> bool {
-        self.checkouts.get(checkout_id).is_some_and(|ck| ck.cycle.is_hashing(path))
     }
 
     pub(super) fn take_in_flight_op(&mut self, hint_checkout: &str, id: TransferId) -> Option<(String, InFlightCommit)> {
@@ -363,85 +336,43 @@ impl Slave {
                 if is_reserved(&central, &path) {
                     continue;
                 }
-                let prev_row = self.meta_row(checkout_id, &path)?;
-                let mut rename_from: Option<(CanonicalPath, StatFingerprint)> = None;
-                let mut rename_stat: Option<StatFingerprint> = None;
-                let inspected = match self.resolve_present_host(checkout_id, &path)? {
-                    Some(host) => match meta::inspect_for_hash_or_rename(
-                        &host,
-                        prev_row.as_ref().map(|r| &r.meta),
-                        prev_row.as_ref().and_then(crate::storage::MetaRow::stat_pair),
-                        |fp, file_mode| {
-                            if mode.force_rehash {
-                                return None;
-                            }
-                            let hit = lookup.find(
-                                &self.store,
-                                &ck_id,
-                                &central,
-                                &path,
-                                fp,
-                                file_mode,
-                                &claimed_sources,
-                                |p| self.resolve_present_host(checkout_id, p).ok().flatten(),
-                            )?;
-                            rename_stat = Some(fp);
-                            match hit {
-                                RenameHit::Moved { from, meta } => {
-                                    rename_from = Some((from, fp));
-                                    Some(meta)
+                let probe = self
+                    .checkout(checkout_id)?
+                    .observer
+                    .probe_path(&self.store, &path, &mut lookup, &claimed_sources)?;
+                match probe {
+                    Probe::Present {
+                        meta: found,
+                        stat,
+                        renamed_from,
+                        previous,
+                    } => {
+                        let mut takeover_from = None;
+                        if let Some(ref from) = renamed_from {
+                            if self.is_path_busy(checkout_id, from, false) {
+                                if self.last_synced_row(checkout_id, from)?.is_none()
+                                    && self.has_pending_upload(checkout_id, from, found.content_hash())
+                                {
+                                    takeover_from = Some(from.clone());
+                                } else {
+                                    deferred.push((path, mode));
+                                    continue;
                                 }
-                                RenameHit::Recreated(meta) => Some(meta),
                             }
-                        },
-                    )
-                    .map_err(SlaveError::io(&host))?
-                    {
-                        Inspected::Ready(found) if mode.force_rehash && found.is_file() => {
-                            Inspected::NeedHash(host)
                         }
-                        other => other,
-                    },
-                    None => Inspected::Absent,
-                };
-
-                let mut takeover_from = None;
-                if let Some((ref from, _)) = rename_from {
-                    if self.is_path_busy(checkout_id, from, false) {
-                        let hash = match &inspected {
-                            Inspected::Ready(m) => m.content_hash(),
-                            _ => crate::hash::ContentHash::ZERO,
-                        };
-                        if self.last_synced_row(checkout_id, from)?.is_none()
-                            && self.has_pending_upload(checkout_id, from, hash)
-                        {
-                            takeover_from = Some(from.clone());
-                        } else {
+                        if !found.is_dir() && self.is_path_busy(checkout_id, &path, true) {
                             deferred.push((path, mode));
                             continue;
                         }
-                    }
-                }
-
-                let previous = prev_row.map(|r| r.meta);
-                let needs_subtree = !matches!(&inspected, Inspected::Skipped)
-                    && !matches!(&inspected, Inspected::Ready(m) if m.is_dir());
-                if needs_subtree && self.is_path_busy(checkout_id, &path, true) {
-                    deferred.push((path, mode));
-                    continue;
-                }
-
-                match inspected {
-                    Inspected::Ready(found) => {
                         let recurse = found.is_dir() && mode.recurse_dirs;
                         if !mode.skip_unchanged || previous.as_ref() != Some(&found) || mode.force_offer {
                             if let Some(mut row) = self.stage_announce(checkout_id, path.clone(), found.clone())? {
                                 row.force_offer = mode.force_offer;
-                                row.stat = rename_stat;
+                                row.stat = Some(stat);
                                 if let Some(from) = takeover_from {
                                     claimed_sources.insert(from.clone());
                                     row.takeover_upload = Some(from);
-                                } else if let Some((from, _)) = rename_from {
+                                } else if let Some(from) = renamed_from {
                                     claimed_sources.insert(from.clone());
                                     match self.last_synced_row(checkout_id, &from)? {
                                         Some(ls) if ls.base_seq.is_some() && ls.content_hash == Some(found.content_hash()) => {
@@ -461,21 +392,30 @@ impl Slave {
                             self.mark_existing_children_dirty(checkout_id, &path)?;
                         }
                     }
-                    Inspected::NeedHash(host) => {
-                        plan.append(self.enqueue_hash(HashNeed {
-                            key: HashKey::Checkout { id: checkout_id.into(), path },
-                            host,
-                            previous,
-                            generation: 0,
-                        }));
+                    Probe::NeedHash { host, pre_stat } => {
+                        if self.is_path_busy(checkout_id, &path, true) {
+                            deferred.push((path, mode));
+                            continue;
+                        }
+                        if let Some(need) = self
+                            .checkouts
+                            .get_mut(checkout_id)
+                            .and_then(|ck| ck.observer.schedule_hash(path, host, pre_stat))
+                        {
+                            plan.hash.push(need);
+                        }
                     }
-                    Inspected::Absent => {
+                    Probe::Absent => {
+                        if self.is_path_busy(checkout_id, &path, true) {
+                            deferred.push((path, mode));
+                            continue;
+                        }
                         if absent_seen.insert(path.clone()) {
                             lookup.add_gone(&self.store, &ck_id, &path).map_err(SlaveError::index)?;
                             absent_paths.push(path);
                         }
                     }
-                    Inspected::Skipped => {}
+                    Probe::Unreadable => {}
                 }
             }
 
@@ -502,24 +442,11 @@ impl Slave {
     }
 
     pub(super) fn mark_existing_children_dirty(&mut self, checkout_id: &str, dir: &CanonicalPath) -> Result<(), SlaveError> {
-        let (local, central) = {
-            let ck = self.checkout(checkout_id)?;
-            (ck.local.clone(), ck.central.clone())
-        };
-        crate::crawl::walk_children(
-            &local,
-            &central,
-            dir,
-            true,
-            true,
-            true,
-            |p, err| SlaveError::io(p)(err),
-            SlaveError::from,
-            |child, _| {
-                self.mark_dirty(checkout_id, child, DirtyMode::CHILD_SCAN);
-                Ok(false)
-            },
-        )
+        let children = self.checkout(checkout_id)?.observer.direct_children(dir)?;
+        for child in children {
+            self.mark_dirty(checkout_id, child, DirtyMode::CHILD_SCAN);
+        }
+        Ok(())
     }
 }
 

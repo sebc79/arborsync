@@ -660,7 +660,7 @@ async fn session(
                 )
             })
             .await;
-        daemon::offer_hashes_with_cap(slave, &mut hasher, hash_needs, hash_cap);
+        hasher.offer(hash_needs, hash_cap);
 
         tokio::select! {
             _ = shutdown.recv() => {

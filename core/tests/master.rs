@@ -1,15 +1,12 @@
-use std::collections::BTreeMap;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
-
 use arborsync_core::config::{ReloadError, SlaveAcl};
 use arborsync_core::hash::ContentHash;
-use arborsync_core::hashing::{HashDone, HashKey, HashOutcome};
+use arborsync_core::hashing::HashOutcome;
 use arborsync_core::keys::format_hex_key;
 use arborsync_core::master::{
-    CentralWalk, Master, MasterStep, Reply, reclaim_trash, recompute_index, survey_central,
+    Master, MasterStep, Reply, RescanStat, reclaim_trash, recompute_index,
 };
 use arborsync_core::merkle::{self, file_node};
-use arborsync_core::meta::{EntryKind, FileMetadata, hash_bytes};
+use arborsync_core::meta::{EntryKind, hash_bytes};
 use arborsync_core::path::RESERVED_CONFLICTS;
 use arborsync_core::protocol::{
     ChangeEntry, ChangeKind, CommitOp, ProtocolMessage, TransferFailure, TransferId,
@@ -22,17 +19,25 @@ use arborsync_core::test_support::{
 };
 use arborsync_core::{LoadedMaster, LocalEvent, RedbStorage};
 
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
 fn empty_report(id: &str, central: &str) -> ProtocolMessage {
     mk_root_report(id, central, merkle::empty_dir_node().into(), 0)
 }
 
-fn ready_with(master: &Master, extra: &[(&str, FileMetadata)]) -> CentralWalk {
-    let mut ready = BTreeMap::new();
-    ready.insert(p("/"), master.meta(&p("/")).unwrap().unwrap());
-    for (path, meta) in extra {
-        ready.insert(p(path), meta.clone());
+fn plan_rescan(master: &mut Master) -> Vec<arborsync_core::HashNeed> {
+    master.start_rescan().unwrap();
+    let mut hash = Vec::new();
+    loop {
+        let batch = master.take_rescan_stats().unwrap();
+        if batch.is_empty() {
+            break;
+        }
+        let stated = batch.into_iter().map(RescanStat::inspect).collect();
+        hash.extend(master.apply_rescan_stats(stated).unwrap().hash);
     }
-    CentralWalk { ready, needs: Vec::new() }
+    master.finish_rescan().unwrap();
+    hash
 }
 
 #[test]
@@ -820,12 +825,18 @@ fn adopt_survey_keeps_a_file_the_survey_missed() {
     let sandbox = SyncSandbox::new();
     let mut master = two_slave_master(&sandbox, MemoryContent::new());
     let tree = sandbox.tree(&sandbox.central_root());
-    tree.file("keep.txt", b"keep");
     tree.file("seen.txt", b"seen");
     master.rescan().unwrap();
-    let seen = master.meta(&p("/seen.txt")).unwrap().unwrap();
-    let walk = ready_with(&master, &[("/seen.txt", seen)]);
-    master.adopt_survey(walk).unwrap();
+
+    master.start_rescan().unwrap();
+    let batch = master.take_rescan_stats().unwrap();
+    let stated = batch.into_iter().map(RescanStat::inspect).collect();
+    // Create and index keep.txt after the directory listing was taken.
+    tree.file("keep.txt", b"keep");
+    master.note_local(LocalEvent::Changed(p("/keep.txt"))).unwrap();
+
+    master.apply_rescan_stats(stated).unwrap();
+    master.finish_rescan().unwrap();
     assert!(master.meta(&p("/keep.txt")).unwrap().is_some());
 }
 
@@ -836,12 +847,16 @@ fn adopt_survey_does_not_overwrite_a_newer_row() {
     let tree = sandbox.tree(&sandbox.central_root());
     tree.file("edit.txt", b"old bytes");
     master.rescan().unwrap();
-    let old = master.meta(&p("/edit.txt")).unwrap().unwrap();
+
+    master.start_rescan().unwrap();
+    let batch = master.take_rescan_stats().unwrap();
+    let stated = batch.into_iter().map(RescanStat::inspect).collect();
     tree.file("edit.txt", b"newer bytes here");
     master.note_local(LocalEvent::Changed(p("/edit.txt"))).unwrap();
     let fresh = master.meta(&p("/edit.txt")).unwrap().unwrap();
-    let walk = ready_with(&master, &[("/edit.txt", old)]);
-    master.adopt_survey(walk).unwrap();
+
+    master.apply_rescan_stats(stated).unwrap();
+    master.finish_rescan().unwrap();
     assert_eq!(master.meta(&p("/edit.txt")).unwrap().unwrap().content_hash(), fresh.content_hash());
 }
 
@@ -852,8 +867,7 @@ fn adopt_survey_drops_a_file_that_is_gone() {
     sandbox.tree(&sandbox.central_root()).file("gone.txt", b"gone");
     master.rescan().unwrap();
     std::fs::remove_file(sandbox.central_root().join("gone.txt")).unwrap();
-    let walk = ready_with(&master, &[]);
-    master.adopt_survey(walk).unwrap();
+    assert!(plan_rescan(&mut master).is_empty());
     assert!(master.meta(&p("/gone.txt")).unwrap().is_none());
 }
 
@@ -1144,11 +1158,10 @@ fn commit_hashed_batch_commits_multiple_files_and_fans_out_all() {
     for i in 0..5 {
         sandbox.tree(&root).file(&format!("src/f{i}.txt"), format!("body-{i}").as_bytes());
     }
-    let walk = survey_central(&root, &master.storage_handle()).unwrap();
-    let plan = master.adopt_survey(walk).unwrap();
+    let needs = plan_rescan(&mut master);
     let _ = master.poll(ALICE);
-    assert_eq!(plan.hash.len(), 5);
-    let dones: Vec<_> = plan.hash.into_iter().map(|n| { master.start_hashed(&n.key); n.run() }).collect();
+    assert_eq!(needs.len(), 5);
+    let dones: Vec<_> = needs.into_iter().map(arborsync_core::HashNeed::run).collect();
     let seq0 = master.master_seq().unwrap();
     assert!(master.commit_hashed_batch(dones).unwrap().hash.is_empty());
     assert!(matches!(&master.poll(ALICE)[..], [ProtocolMessage::ChangesAvailable { .. }]));
@@ -1163,12 +1176,19 @@ fn commit_hashed_batch_commits_multiple_files_and_fans_out_all() {
         assert_eq!(master.meta(&p(&format!("/src/f{i}.txt"))).unwrap().unwrap().content_hash(), hash_bytes(format!("body-{i}").as_bytes()));
     }
 
-    // Mixed batch: remove f0.txt and add f5.txt.
-    std::fs::remove_file(root.join("src/f0.txt")).unwrap();
+    // Mixed batch: schedule f0.txt and f5.txt, then remove f0.txt before hashing so it yields Absent.
+    sandbox.tree(&root).file("src/f0.txt", b"body-0-edited");
     sandbox.tree(&root).file("src/f5.txt", b"body-5");
-    let f5_plan = master.plan_local(LocalEvent::Changed(p("/src/f5.txt"))).unwrap();
-    let mut mixed = vec![HashDone { key: HashKey::Central(p("/src/f0.txt")), previous: master.meta(&p("/src/f0.txt")).unwrap(), generation: 0, outcome: HashOutcome::Absent, stat: None }];
-    mixed.extend(f5_plan.hash.into_iter().map(|n| n.run()));
+    let mixed_plan = master
+        .plan_local_batch([
+            LocalEvent::Changed(p("/src/f0.txt")),
+            LocalEvent::Changed(p("/src/f5.txt")),
+        ])
+        .unwrap();
+    assert_eq!(mixed_plan.hash.len(), 2);
+    std::fs::remove_file(root.join("src/f0.txt")).unwrap();
+    let mixed: Vec<_> = mixed_plan.hash.into_iter().map(arborsync_core::HashNeed::run).collect();
+    assert!(mixed.iter().any(|d| matches!(d.outcome, HashOutcome::Absent)));
     assert!(master.commit_hashed_batch(mixed).unwrap().hash.is_empty());
     assert!(master.meta(&p("/src/f0.txt")).unwrap().is_none());
     assert_eq!(master.meta(&p("/src/f5.txt")).unwrap().unwrap().content_hash(), hash_bytes(b"body-5"));
@@ -1188,13 +1208,18 @@ fn commit_hashed_batch_returns_all_followup_hashes_when_file_becomes_dir() {
     master.note_local(LocalEvent::Changed(p("/src/swap"))).unwrap();
     let _ = master.poll(ALICE);
 
+    sandbox.tree(&root).file("src/swap", b"edited-before-dir");
+    let plan = master.plan_local(LocalEvent::Changed(p("/src/swap"))).unwrap();
+    assert_eq!(plan.hash.len(), 1);
+    let stale_done = plan.hash.into_iter().next().unwrap().run();
+
     std::fs::remove_file(root.join("src/swap")).unwrap();
     for (f, b) in [("src/swap/a.txt", b"aaa".as_slice()), ("src/swap/b.txt", b"bbb"), ("src/swap/c.txt", b"ccc")] {
         sandbox.tree(&root).file(f, b);
     }
-    let follow = master.commit_hashed_batch([HashDone { key: HashKey::Central(p("/src/swap")), previous: None, generation: 0, outcome: HashOutcome::File(fake_file(9)), stat: None }]).unwrap();
+    let follow = master.commit_hashed_batch([stale_done]).unwrap();
     assert_eq!(follow.hash.len(), 3);
-    let dones: Vec<_> = follow.hash.into_iter().map(|n| { master.start_hashed(&n.key); n.run() }).collect();
+    let dones: Vec<_> = follow.hash.into_iter().map(arborsync_core::HashNeed::run).collect();
     assert!(master.commit_hashed_batch(dones).unwrap().hash.is_empty());
     for (name, body) in [("/src/swap/a.txt", b"aaa".as_slice()), ("/src/swap/b.txt", b"bbb"), ("/src/swap/c.txt", b"ccc")] {
         assert_eq!(master.meta(&p(name)).unwrap().unwrap().content_hash(), hash_bytes(body));
@@ -1224,9 +1249,8 @@ fn apply_survey_batches_unchanged_modified_added_and_deleted_entries() {
     std::fs::create_dir(root.join("src/added_dir")).unwrap();
     tree.file("src/added.txt", b"brand-new");
 
-    let walk = survey_central(&root, &master.storage_handle()).unwrap();
-    let plan = master.adopt_survey(walk).unwrap();
-    let dones: Vec<_> = plan.hash.into_iter().map(|n| { master.start_hashed(&n.key); n.run() }).collect();
+    let needs = plan_rescan(&mut master);
+    let dones: Vec<_> = needs.into_iter().map(arborsync_core::HashNeed::run).collect();
     assert!(master.commit_hashed_batch(dones).unwrap().hash.is_empty());
 
     assert_eq!(master.meta(&p("/src/unchanged.txt")).unwrap(), Some(unchanged_before));
@@ -1426,18 +1450,25 @@ fn master_hash_outcome_absent_verifies_disk_presence_and_previous_match() {
     let v1_m = master.meta(&p("/src/f.txt")).unwrap().unwrap();
 
     // 1. Concurrent recreate on disk with stale HashOutcome::Absent.
+    std::fs::write(root.join("src/f.txt"), b"v1-edit").unwrap();
+    let need = master.plan_local(LocalEvent::Changed(p("/src/f.txt"))).unwrap().hash.into_iter().next().unwrap();
+    std::fs::remove_file(root.join("src/f.txt")).unwrap();
+    let absent_done = need.clone().run();
+    let extra_absent = need.run();
+    assert!(matches!(absent_done.outcome, HashOutcome::Absent));
+
     std::fs::write(root.join("src/f.txt"), b"recreated").unwrap();
-    let plan = master.commit_hashed(HashDone { key: HashKey::Central(p("/src/f.txt")), previous: Some(v1_m.clone()), generation: 0, outcome: HashOutcome::Absent, stat: None }).unwrap();
+    let plan = master.commit_hashed(absent_done).unwrap();
     assert!(master.meta(&p("/src/f.txt")).unwrap().is_some() && master.poll(BACKUP).is_empty());
     assert_eq!(plan.hash.len(), 1);
-    master.commit_hashed_batch(plan.hash.into_iter().map(|n| n.run())).unwrap();
+    master.commit_hashed_batch(plan.hash.into_iter().map(arborsync_core::HashNeed::run)).unwrap();
     assert_eq!(master.meta(&p("/src/f.txt")).unwrap().unwrap().content_hash(), hash_bytes(b"recreated"));
     let _ = master.poll(BACKUP);
 
-    // 2. Stale HashOutcome::Absent with old previous must not delete newer v2 row.
+    // 2. Stale HashOutcome::Absent after v2 committed must not delete newer v2 row.
     let v2_m = master.meta(&p("/src/f.txt")).unwrap().unwrap();
     assert_ne!(v1_m, v2_m);
-    let _ = master.commit_hashed(HashDone { key: HashKey::Central(p("/src/f.txt")), previous: Some(v1_m), generation: 0, outcome: HashOutcome::Absent, stat: None }).unwrap();
+    let _ = master.commit_hashed(extra_absent).unwrap();
     assert_eq!(master.meta(&p("/src/f.txt")).unwrap(), Some(v2_m));
     assert!(master.poll(BACKUP).is_empty());
 }

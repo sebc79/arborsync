@@ -3,89 +3,11 @@ use std::ops::ControlFlow;
 
 use crate::hash::{DirNode, SubtreeRoot};
 use crate::merkle::{DirChild, dir_node, empty_dir_node, file_node};
-use crate::meta::{EntryKind, FileMetadata, RegularFileMetadata, StatFingerprint, now_wall_ns};
-use crate::path::{CanonicalPath, EntryName, HostPath};
+use crate::meta::{EntryKind, FileMetadata, StatFingerprint, now_wall_ns};
+use crate::path::{CanonicalPath, EntryName};
 use crate::storage::{
     CheckoutId, RedbReadTxn, RedbStorage, RedbStoreError, RedbWriteBatch,
 };
-
-pub(crate) type RenameKey = (u64, u64, u64, i64);
-
-pub(crate) enum RenameHit {
-    Moved { from: CanonicalPath, meta: FileMetadata },
-    Recreated(FileMetadata),
-}
-
-/// Lazy `(dev, ino, size, mtime_ns) -> (path, RegularFileMetadata)` lookup over
-/// a checkout's `META` table for zero-rehash rename detection.
-#[derive(Default)]
-pub(crate) struct RenameLookup {
-    gone: HashMap<RenameKey, (CanonicalPath, RegularFileMetadata)>,
-    all: Option<HashMap<RenameKey, (CanonicalPath, RegularFileMetadata)>>,
-}
-
-impl RenameLookup {
-    pub(crate) fn add_gone(
-        &mut self,
-        store: &RedbStorage,
-        ck: &CheckoutId,
-        prefix: &CanonicalPath,
-    ) -> Result<(), RedbStoreError> {
-        let txn = store.begin_read()?;
-        for (path, row) in txn.range_meta_rows(ck, prefix)? {
-            if let (FileMetadata::File(f), Some(fp)) = (row.meta, row.stat) {
-                self.gone.entry(fp.rename_key()).or_insert((path, f));
-            }
-        }
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn find(
-        &mut self,
-        store: &RedbStorage,
-        ck: &CheckoutId,
-        scope: &CanonicalPath,
-        target: &CanonicalPath,
-        cur_fp: StatFingerprint,
-        mode: u32,
-        skip: &HashSet<CanonicalPath>,
-        resolve: impl Fn(&CanonicalPath) -> Option<HostPath>,
-    ) -> Option<RenameHit> {
-        let key = cur_fp.rename_key();
-        let make = |f: RegularFileMetadata| f.with_mode(mode).with_mtime(cur_fp.mtime_ns).into_file_metadata();
-        if let Some((from, f)) = self.gone.get(&key) {
-            if from != target && !skip.contains(from) {
-                return Some(RenameHit::Moved { from: from.clone(), meta: make(*f) });
-            }
-        }
-        let all = self.all.get_or_insert_with(|| {
-            let mut m = HashMap::new();
-            if let Ok(txn) = store.begin_read() {
-                if let Ok(rows) = txn.range_meta_rows(ck, scope) {
-                    for (path, row) in rows {
-                        if let (FileMetadata::File(f), Some(fp)) = (row.meta, row.stat) {
-                            m.entry(fp.rename_key()).or_insert((path, f));
-                        }
-                    }
-                }
-            }
-            m
-        });
-        let (from, f) = all.get(&key)?;
-        if from == target || skip.contains(from) {
-            return None;
-        }
-        match resolve(from) {
-            None => Some(RenameHit::Moved { from: from.clone(), meta: make(*f) }),
-            Some(host) => match StatFingerprint::from_path(&host) {
-                Ok(None) => Some(RenameHit::Moved { from: from.clone(), meta: make(*f) }),
-                Ok(Some(live)) if live.rename_key() != key => Some(RenameHit::Recreated(make(*f))),
-                _ => None,
-            },
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LastSynced {

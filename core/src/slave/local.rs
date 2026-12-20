@@ -1,10 +1,10 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-use crate::crawl::RescanEntry;
-use crate::hashing::{HashDone, HashKey, HashNeed, HashOutcome, HashPlan};
+use crate::hashing::{HashDone, HashKey, HashNeed, HashPlan};
 use crate::index;
 use crate::merkle::file_node;
-use crate::meta::{self, FileMetadata};
+use crate::meta::{self, FileMetadata, StatFingerprint};
+use crate::observe::ObservationOutcome;
 use crate::path::CanonicalPath;
 use crate::protocol::{CommitOp, ProtocolMessage};
 use crate::storage::CheckoutId;
@@ -21,10 +21,6 @@ impl Slave {
     pub fn drain_hashes(&mut self) -> Result<Vec<ProtocolMessage>, SlaveError> {
         let jobs = self.take_hash_jobs();
         self.drain_hash_jobs(jobs)
-    }
-
-    pub fn start_hashed(&mut self, key: &HashKey) {
-        self.hashing.remove(key);
     }
 
     pub fn plan_local(
@@ -55,98 +51,86 @@ impl Slave {
         &mut self,
         dones: impl IntoIterator<Item = HashDone>,
     ) -> Result<Vec<ProtocolMessage>, SlaveError> {
+        let mut by_ck: BTreeMap<String, Vec<HashDone>> = BTreeMap::new();
+        for done in dones {
+            if let HashKey::Checkout { ref id, .. } = done.key {
+                if self.checkouts.contains_key(id) {
+                    by_ck.entry(id.clone()).or_default().push(done);
+                }
+            }
+        }
         let mut out = Vec::new();
         let mut staged = Vec::new();
-        let mut staged_paths: HashMap<(String, CanonicalPath), FileMetadata> = HashMap::new();
-        let mut touched_checkouts = HashSet::new();
-        for done in dones {
-            if done.generation != 0 {
-                if self.active_hash_gen.get(&done.key) != Some(&done.generation) {
+        let mut touched_checkouts = Vec::new();
+        for (id, ck_dones) in by_ck {
+            let (observations, requeue) = self
+                .checkouts
+                .get_mut(&id)
+                .expect("checked contains_key")
+                .observer
+                .accept_hashes(ck_dones)?;
+            self.pending_hash.extend(requeue);
+            touched_checkouts.push(id.clone());
+            let mut meta_only = Vec::new();
+            for obs in observations {
+                if self.is_path_busy(&id, &obs.path, true) {
+                    self.mark_dirty(&id, obs.path.clone(), DirtyMode::CHANGED);
+                    if let Some(ck) = self.checkouts.get_mut(&id) {
+                        ck.observer.unsee_rescan(&obs.path, None);
+                    }
                     continue;
                 }
-                self.active_hash_gen.remove(&done.key);
-            }
-            self.hashing.remove(&done.key);
-            let HashKey::Checkout { id, path } = done.key else {
-                continue;
-            };
-            if let Some(ck) = self.checkouts.get_mut(&id) {
-                ck.cycle.end_hashing(&path);
-            }
-            if !self.checkouts.contains_key(&id) {
-                continue;
-            }
-            touched_checkouts.insert(id.clone());
-            let key = (id.clone(), path.clone());
-            match &done.outcome {
-                HashOutcome::File(found) => {
-                    if let Some(already) = staged_paths.get(&key) {
-                        if already != found {
-                            self.mark_dirty(&id, path, DirtyMode::CHANGED);
+                match obs.outcome {
+                    ObservationOutcome::Present { meta, .. } if meta.is_dir() => {
+                        self.mark_dirty(&id, obs.path, DirtyMode::CHANGED);
+                    }
+                    ObservationOutcome::Present { meta, stat, .. } => {
+                        if let Some(mut row) = self.stage_announce(&id, obs.path.clone(), meta.clone())? {
+                            row.stat = Some(stat);
+                            staged.push(row);
+                        } else if self.meta(&id, &obs.path)?.as_ref() != Some(&meta) {
+                            meta_only.push((obs.path, meta, stat));
                         }
-                        continue;
                     }
-                }
-                HashOutcome::Absent => {
-                    if staged_paths.contains_key(&key) {
-                        self.finish_rescan_hash(&id, &path, None);
-                        self.mark_dirty(&id, path, DirtyMode::CHANGED);
-                        continue;
+                    ObservationOutcome::Absent => {
+                        out.extend(self.note_removed(&id, &obs.path)?);
                     }
-                }
-                HashOutcome::Skipped | HashOutcome::Io(_) => {}
-            }
-            if self.is_path_busy(&id, &path, true) {
-                self.mark_dirty(&id, path.clone(), DirtyMode::CHANGED);
-                self.finish_rescan_hash(&id, &path, None);
-                continue;
-            }
-            match done.outcome {
-                HashOutcome::File(found) => {
-                    let current = self.meta(&id, &path)?;
-                    if current.as_ref() != Some(&found) && current.as_ref() != done.previous.as_ref()
-                    {
-                        self.finish_rescan_hash(&id, &path, None);
-                        self.mark_dirty(&id, path, DirtyMode::CHANGED);
-                        continue;
-                    }
-                    let staged_row = self.stage_announce(&id, path.clone(), found.clone())?;
-                    let expected = match &staged_row {
-                        Some(row) if row.dirty => Some(found.clone()),
-                        _ => current,
-                    };
-                    self.finish_rescan_hash(&id, &path, Some((found.clone(), expected)));
-                    if let Some(mut row) = staged_row {
-                        row.stat = done.stat;
-                        staged_paths.insert(key, found);
-                        staged.push(row);
-                    }
-                }
-                HashOutcome::Absent => {
-                    self.finish_rescan_hash(&id, &path, None);
-                    let present = self.still_present(&id, &path)?;
-                    let current = self.meta(&id, &path)?;
-                    if !present && current.as_ref() == done.previous.as_ref() {
-                        out.extend(self.note_removed(&id, &path)?);
-                    } else {
-                        self.mark_dirty(&id, path, DirtyMode::CHANGED);
-                    }
-                }
-                HashOutcome::Skipped => self.finish_rescan_hash(&id, &path, None),
-                HashOutcome::Io(kind) => {
-                    self.finish_rescan_hash(&id, &path, None);
-                    log::warn!("hash {}: {kind}", path.as_str());
+                    ObservationOutcome::Unreadable => {}
                 }
             }
+            self.write_meta_only(&id, meta_only)?;
         }
         out.extend(self.commit_staged(staged)?);
         out.extend(self.advance_cycles_to_pending()?);
-        let mut sorted: Vec<String> = touched_checkouts.into_iter().collect();
-        sorted.sort();
-        for ck in sorted {
+        for ck in touched_checkouts {
             self.maybe_emit_root_report(&ck, &mut out)?;
         }
         Ok(out)
+    }
+
+    pub(super) fn write_meta_only(
+        &mut self,
+        checkout_id: &str,
+        rows: Vec<(CanonicalPath, FileMetadata, StatFingerprint)>,
+    ) -> Result<(), SlaveError> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let ck = self.checkout(checkout_id)?.id.clone();
+        for (path, _, _) in &rows {
+            self.index_ancestors(checkout_id, path, index::LastSynced::Keep)?;
+        }
+        let stats: HashMap<&CanonicalPath, StatFingerprint> =
+            rows.iter().map(|(p, _, fp)| (p, *fp)).collect();
+        let changes: Vec<index::LeafChange<'_>> = rows
+            .iter()
+            .map(|(path, meta, _)| index::LeafChange {
+                path,
+                meta: Some(meta),
+                last_synced: index::LastSynced::Keep,
+            })
+            .collect();
+        self.write_indexes_with_stats(&ck, changes, |path| stats.get(path).copied())
     }
 
     pub(super) fn drain_plan(
@@ -164,73 +148,11 @@ impl Slave {
     ) -> Result<Vec<ProtocolMessage>, SlaveError> {
         let mut out = Vec::new();
         while !jobs.is_empty() {
-            let dones: Vec<_> = jobs
-                .into_iter()
-                .map(|need| {
-                    self.start_hashed(&need.key);
-                    need.run()
-                })
-                .collect();
+            let dones: Vec<_> = jobs.into_iter().map(HashNeed::run).collect();
             out.extend(self.commit_hashed_batch(dones)?);
             jobs = self.take_hash_jobs();
         }
         Ok(out)
-    }
-
-    pub(super) fn enqueue_hash(&mut self, mut need: HashNeed) -> HashPlan {
-        if let HashKey::Checkout { ref id, ref path } = need.key {
-            let started = self
-                .checkouts
-                .get_mut(id)
-                .is_some_and(|ck| ck.cycle.begin_hashing(path.clone()));
-            if !started {
-                return HashPlan::default();
-            }
-        } else if self.hashing.contains(&need.key) {
-            return HashPlan::default();
-        }
-        let generation = self.alloc_hash_gen();
-        need.generation = generation;
-        self.hashing.insert(need.key.clone());
-        self.active_hash_gen.insert(need.key.clone(), generation);
-        HashPlan {
-            send: Vec::new(),
-            hash: vec![need],
-        }
-    }
-
-    fn finish_rescan_hash(
-        &mut self,
-        checkout_id: &str,
-        path: &CanonicalPath,
-        entry: Option<(FileMetadata, Option<FileMetadata>)>,
-    ) {
-        let Some(walk) = self.crawl.front_rescan_mut() else {
-            return;
-        };
-        if walk.checkout_id != checkout_id {
-            return;
-        }
-        walk.awaiting_hash.remove(path);
-        if let Some((meta, expected)) = entry {
-            walk.found
-                .insert(path.clone(), RescanEntry { meta, expected });
-        }
-    }
-
-    pub(super) fn announce_new_to_index(
-        &mut self,
-        checkout_id: &str,
-        path: CanonicalPath,
-        found: FileMetadata,
-    ) -> Result<Vec<ProtocolMessage>, SlaveError> {
-        if self.meta(checkout_id, &path)?.as_ref() == Some(&found) {
-            return Ok(Vec::new());
-        }
-        match self.stage_announce(checkout_id, path, found)? {
-            Some(row) => self.commit_staged(vec![row]),
-            None => Ok(Vec::new()),
-        }
     }
 
     pub(super) fn stage_announce(
