@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::ignore::{DEFAULT_IGNORES, IgnoreRules};
 use crate::keys::parse_hex_key;
 use crate::path::{CanonicalPath, PathError, local_paths_overlap, resolve_existing_ancestor};
 use crate::storage::CheckoutId;
@@ -94,6 +95,8 @@ pub struct MasterConfig {
     /// Octal mode for `control_socket`. Omitted means `600`.
     #[serde(default)]
     pub control_socket_mode: Option<String>,
+    #[serde(default = "default_ignores")]
+    pub ignore: Vec<String>,
     #[serde(default)]
     pub slaves: Vec<SlaveAcl>,
     #[serde(default)]
@@ -105,6 +108,8 @@ pub struct CheckoutConfig {
     pub id: String,
     pub central: String,
     pub local: String,
+    #[serde(default)]
+    pub ignore: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -138,52 +143,23 @@ pub struct SlaveConfig {
     pub tune: TuneSpec,
 }
 
-fn default_log_level() -> String {
-    "info".into()
-}
-
-fn default_debounce_ms() -> u64 {
-    200
-}
-
-fn default_rescan_seconds() -> u64 {
-    900
-}
-
-fn default_status_seconds() -> u64 {
-    5
-}
-
-fn default_max_checkouts() -> u32 {
-    100
-}
-
-fn default_max_connections() -> u32 {
-    100
-}
-
-fn default_max_attempts() -> u32 {
-    60
-}
+fn default_log_level() -> String { "info".into() }
+fn default_debounce_ms() -> u64 { 200 }
+fn default_rescan_seconds() -> u64 { 900 }
+fn default_status_seconds() -> u64 { 5 }
+fn default_max_checkouts() -> u32 { 100 }
+fn default_max_connections() -> u32 { 100 }
+fn default_max_attempts() -> u32 { 60 }
+fn default_ignores() -> Vec<String> { DEFAULT_IGNORES.iter().map(|s| (*s).into()).collect() }
 
 impl MasterConfig {
-    pub fn to_toml(&self) -> Result<String, toml::ser::Error> {
-        toml::to_string_pretty(self)
-    }
-
-    pub fn from_toml(s: &str) -> Result<Self, toml::de::Error> {
-        toml::from_str(s)
-    }
+    pub fn to_toml(&self) -> Result<String, toml::ser::Error> { toml::to_string_pretty(self) }
+    pub fn from_toml(s: &str) -> Result<Self, toml::de::Error> { toml::from_str(s) }
 }
 
 impl SlaveConfig {
-    pub fn to_toml(&self) -> Result<String, toml::ser::Error> {
-        toml::to_string_pretty(self)
-    }
-
-    pub fn from_toml(s: &str) -> Result<Self, toml::de::Error> {
-        toml::from_str(s)
-    }
+    pub fn to_toml(&self) -> Result<String, toml::ser::Error> { toml::to_string_pretty(self) }
+    pub fn from_toml(s: &str) -> Result<Self, toml::de::Error> { toml::from_str(s) }
 }
 
 #[derive(Debug, Error)]
@@ -300,6 +276,8 @@ pub struct LoadedMaster {
     max_connection_attempts_per_minute: u32,
     control_socket: PathBuf,
     control_socket_mode: u32,
+    ignore_patterns: Vec<String>,
+    ignores: IgnoreRules,
     tune: Tune,
 }
 
@@ -334,6 +312,8 @@ pub struct LoadedCheckout {
     id: CheckoutId,
     central: CanonicalPath,
     local: PathBuf,
+    ignore_patterns: Vec<String>,
+    ignores: IgnoreRules,
 }
 
 macro_rules! getters {
@@ -435,6 +415,8 @@ impl LoadedMaster {
         pub fn max_connection_attempts_per_minute(&self) -> u32 { self.max_connection_attempts_per_minute }
         pub fn control_socket(&self) -> &Path { &self.control_socket }
         pub fn control_socket_mode(&self) -> u32 { self.control_socket_mode }
+        pub fn ignore_patterns(&self) -> &[String] { &self.ignore_patterns }
+        pub fn ignores(&self) -> &IgnoreRules { &self.ignores }
         pub fn tune(&self) -> &Tune { &self.tune }
     }
 
@@ -546,18 +528,17 @@ impl LoadedSlave {
             ("control_socket_mode", self.control_socket_mode != next.control_socket_mode),
         ])?;
 
+        let same = |a: &LoadedCheckout, b: &LoadedCheckout| a.id == b.id && a.central == b.central && a.local == b.local;
         let diff_ids = |from: &[LoadedCheckout], against: &[LoadedCheckout]| {
-            let mut ids: Vec<String> = from
-                .iter()
-                .filter(|c| !against.contains(c))
-                .map(|c| c.id.as_str().to_string())
-                .collect();
+            let mut ids: Vec<String> = from.iter().filter(|c| !against.iter().any(|o| same(c, o))).map(|c| c.id.as_str().into()).collect();
             ids.sort();
             ids
         };
-        let removed = diff_ids(&self.checkouts, &next.checkouts);
-        let added = diff_ids(&next.checkouts, &self.checkouts);
-        let resubscribe = !added.is_empty() || !removed.is_empty();
+        let (removed, added) = (diff_ids(&self.checkouts, &next.checkouts), diff_ids(&next.checkouts, &self.checkouts));
+        let unignored = self.checkouts.iter().any(|old| {
+            next.checkouts.iter().find(|n| same(old, n)).is_some_and(|n| old.ignore_patterns.iter().any(|p| !n.ignore_patterns.contains(p)))
+        });
+        let resubscribe = !added.is_empty() || !removed.is_empty() || unignored;
         Ok(SlaveReload {
             log_level: next.log_level.clone(),
             watcher_debounce_ms: next.watcher_debounce_ms,
@@ -575,6 +556,8 @@ impl LoadedCheckout {
         pub fn id(&self) -> &CheckoutId { &self.id }
         pub fn central(&self) -> &CanonicalPath { &self.central }
         pub fn local(&self) -> &Path { &self.local }
+        pub fn ignore_patterns(&self) -> &[String] { &self.ignore_patterns }
+        pub fn ignores(&self) -> &IgnoreRules { &self.ignores }
     }
 }
 
@@ -701,6 +684,8 @@ fn project_master(config: MasterConfig) -> Result<LoadedMaster, ConfigError> {
         max_connection_attempts_per_minute: config.max_connection_attempts_per_minute,
         control_socket,
         control_socket_mode,
+        ignores: IgnoreRules::compile(&config.ignore),
+        ignore_patterns: config.ignore,
         tune,
     })
 }
@@ -757,6 +742,8 @@ fn project_slave(config: SlaveConfig) -> Result<LoadedSlave, ConfigError> {
             id: CheckoutId::new(ck.id),
             central,
             local,
+            ignores: IgnoreRules::compile(&ck.ignore),
+            ignore_patterns: ck.ignore,
         });
     }
 

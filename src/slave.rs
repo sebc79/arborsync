@@ -1,13 +1,14 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Context;
 use arborsync_core::LocalEvent;
 use arborsync_core::control::{SlaveControlReq, SlaveControlResp, SyncWaitResult};
 use arborsync_core::hash::ContentHash;
+use arborsync_core::ignore::CombinedIgnores;
 use arborsync_core::path::local_to_canonical;
 use arborsync_core::protocol::ProtocolMessage;
 use arborsync_core::slave::{
@@ -75,12 +76,12 @@ impl CheckoutWatchers {
         let watched = slave.call(|s| s.watched_checkouts()).await;
         let store = slave.call(|s| s.storage()).await;
         for id in ids {
-            let Some((_, local, central)) = watched.iter().find(|(cid, ..)| cid == &id) else {
+            let Some((_, local, central, ignores)) = watched.iter().find(|(cid, ..)| cid == &id) else {
                 continue;
             };
             self.stop_ids(std::iter::once(id.as_str()));
             let (handle, control) = watch_channel();
-            let (local, central) = (local.clone(), central.clone());
+            let (local, central, ignores) = (local.clone(), central.clone(), Arc::clone(ignores));
             let (work_tx, work_tx_check, checkout_id) = (work_tx.clone(), work_tx.clone(), id.clone());
             let cursor = crate::watch::FseventsCursor {
                 store: store.clone(),
@@ -95,7 +96,7 @@ impl CheckoutWatchers {
                 |s| (Duration::from_millis(s.watcher_debounce_ms()), Duration::from_secs(s.rescan_interval_seconds())),
                 move || work_tx_check.is_closed(),
                 move |debounce, rescan_every, rescan_on_arm, ctrl| {
-                    watch_checkout(&checkout_id, &local, &central, debounce, rescan_every, rescan_on_arm, Some(cursor.clone()), &work_tx, ctrl)
+                    watch_checkout(&checkout_id, &local, &central, &ignores, debounce, rescan_every, rescan_on_arm, Some(cursor.clone()), &work_tx, ctrl)
                 },
             );
             self.entries.insert(id, WatcherEntry { handle, thread });
@@ -425,7 +426,7 @@ async fn run_async(config: Option<PathBuf>, safe_mode: bool) -> anyhow::Result<(
     log::info!("slave {slave_id} ready");
 
     let mut watchers = CheckoutWatchers::default();
-    watchers.spawn_many(watched.into_iter().map(|(id, _, _)| id), &slave, &work_tx).await;
+    watchers.spawn_many(watched.into_iter().map(|(id, ..)| id), &slave, &work_tx).await;
     let mut reload = ReloadTrigger::new(config_path.clone())?;
     let mut backoff = ReconnectBackoff::new();
     let mut wake = WakeDetector::new();
@@ -1263,6 +1264,7 @@ fn watch_checkout(
     checkout: &str,
     local: &Path,
     central: &CanonicalPath,
+    ignores: &RwLock<CombinedIgnores>,
     debounce: Duration,
     rescan_every: Duration,
     rescan_on_arm: bool,
@@ -1276,7 +1278,8 @@ fn watch_checkout(
         |host| {
             let path = local_to_canonical(local, central, host).ok()?;
             let rel = arborsync_core::path::strip_central(central, &path).ok()?;
-            (!rel.has_reserved_root_name()).then_some(path)
+            let is_dir = std::fs::symlink_metadata(host).is_ok_and(|m| m.file_type().is_dir());
+            (!rel.has_reserved_root_name() && !ignores.read().expect("ignores").is_ignored(&path, is_dir)).then_some(path)
         },
         |events| tx.send_batch(checkout, events).context("session dropped"),
         || tx.send(Work::Rescan { checkout: checkout.into() }).context("session dropped"),

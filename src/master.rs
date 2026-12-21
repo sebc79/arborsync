@@ -799,14 +799,15 @@ fn watch_central(
     control: &mut WatchControl,
     hash_tx: &UnboundedSender<Vec<HashNeed>>,
 ) -> anyhow::Result<WatchCommand> {
-    let Some(root) = master.call_blocking(|st| st.central_root().to_path_buf()) else {
+    let Some((root, ignores)) = master.call_blocking(|st| (st.central_root().to_path_buf(), st.ignores_handle())) else {
         return Ok(WatchCommand::Stop);
     };
     crate::watch::run_watch_loop(
         &root, debounce, rescan_every, rescan_on_arm, "watch error, rescanning", control,
         |host| {
             let path = host_to_canonical(&root, host).ok()?;
-            (!path.has_reserved_root_name()).then_some(path)
+            let is_dir = std::fs::symlink_metadata(host).is_ok_and(|m| m.file_type().is_dir());
+            (!path.has_reserved_root_name() && !ignores.read().expect("ignores").is_ignored(&path, is_dir)).then_some(path)
         },
         |events| {
             let Some(res) = master.call_blocking(move |st| Ok::<_, MasterError>(st.plan_local_batch(events)?.hash)) else {
@@ -1421,7 +1422,8 @@ mod tests {
                 arborsync_core::protocol::ChangeKind::Present(_) => {
                     Some(entry.path.as_str().to_string())
                 }
-                arborsync_core::protocol::ChangeKind::Deleted => None,
+                arborsync_core::protocol::ChangeKind::Deleted
+                | arborsync_core::protocol::ChangeKind::Untracked => None,
             })
             .collect();
         announced.sort();

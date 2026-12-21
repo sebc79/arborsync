@@ -183,6 +183,7 @@ impl DaemonPair {
             max_connection_attempts_per_minute: 60,
             control_socket: None,
             control_socket_mode: None,
+            ignore: Vec::new(),
             slaves: vec![SlaveAcl {
                 id: "dev-alice".into(),
                 public_keys: vec![slave_pub],
@@ -235,6 +236,7 @@ impl DaemonPair {
                 id: "src".into(),
                 central: "/src".into(),
                 local: local.to_string_lossy().into_owned(),
+                ignore: Vec::new(),
             }],
             tune: TuneSpec::default(),
         };
@@ -504,6 +506,7 @@ fn mixed_quic_and_tcp_slaves_sync_through_one_master() {
         max_connection_attempts_per_minute: 60,
         control_socket: None,
         control_socket_mode: None,
+        ignore: Vec::new(),
         slaves: vec![
             SlaveAcl {
                 id: "dev-alice".into(),
@@ -556,6 +559,7 @@ fn mixed_quic_and_tcp_slaves_sync_through_one_master() {
                 id: "src".into(),
                 central: "/src".into(),
                 local: local.to_string_lossy().into_owned(),
+                ignore: Vec::new(),
             }],
             tune: TuneSpec::default(),
         };
@@ -1048,6 +1052,7 @@ fn sync_wait_returns_2_while_disconnected() {
             id: "src".into(),
             central: "/src".into(),
             local: local.to_string_lossy().into_owned(),
+            ignore: Vec::new(),
         }],
         vec!["hex:".to_string() + &"11".repeat(32)],
     );

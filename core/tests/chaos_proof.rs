@@ -683,7 +683,10 @@ impl ChaosCluster {
 
     fn check_consistency(&self, online_only: bool) -> Result<(), String> {
         let m_ck = CheckoutId::master();
-        let m_disk = walk_live_disk(&self.central_root, &CanonicalPath::root());
+        let m_ig_handle = self.master().ignores_handle();
+        let m_ig = m_ig_handle.read().unwrap();
+        let mut m_disk = walk_live_disk(&self.central_root, &CanonicalPath::root());
+        m_disk.retain(|p, m| !m_ig.is_ignored(p, m.is_dir()));
         let m_meta: BTreeMap<_, _> = self.master_store().range_meta(&m_ck, &CanonicalPath::root()).map_err(|e| e.to_string())?.into_iter().collect();
         compare_disk_and_index("master", &CanonicalPath::root(), &m_disk, &m_meta)?;
         verify_dir_nodes_match(self.master_store(), &m_ck, &CanonicalPath::root(), &m_meta)?;
@@ -692,22 +695,29 @@ impl ChaosCluster {
         }
         for node in self.slaves.values() {
             if online_only && !node.connected { continue; }
+            let watched = node.slave().watched_checkouts();
             for (ck_id, central, local_root) in &node.checkouts {
                 if !self.is_allowed(node.peer, central) { continue; }
                 let ck = CheckoutId::new(ck_id.as_str());
-                let s_disk = walk_live_disk(local_root, central);
+                let s_ig_handle = watched.iter().find(|(id, ..)| id == ck_id).unwrap().3.clone();
+                let s_ig = s_ig_handle.read().unwrap();
+                let mut s_disk = walk_live_disk(local_root, central);
+                s_disk.retain(|p, m| p == central || !s_ig.is_ignored(p, m.is_dir()));
                 let s_meta: BTreeMap<_, _> = node.store().range_meta(&ck, central).map_err(|e| e.to_string())?.into_iter().collect();
                 let label = format!("slave({}:{ck_id})", node.id);
                 compare_disk_and_index(&label, central, &s_disk, &s_meta)?;
                 verify_dir_nodes_match(node.store(), &ck, central, &s_meta)?;
 
-                let s_root = subtree_root_opt(node.store(), &ck, central)?;
-                let m_root = subtree_root_opt(self.master_store(), &m_ck, central)?;
-                if !roots_match_for_checkout(central, central, s_root, m_root) {
-                    return Err(format!("{label} root mismatch at {}", central.as_str()));
-                }
-                let m_sub: BTreeMap<_, _> = m_disk.iter().filter(|(p, _)| central.covers(p) && *p != central).collect();
+                let m_sub_all: BTreeMap<_, _> = m_disk.iter().filter(|(p, _)| central.covers(p) && *p != central).collect();
+                let m_sub: BTreeMap<_, _> = m_sub_all.iter().filter(|(p, m)| !s_ig.is_ignored(p, m.is_dir())).map(|(&p, &m)| (p, m)).collect();
                 let s_sub: BTreeMap<_, _> = s_disk.iter().filter(|(p, _)| central.covers(p) && *p != central).collect();
+                if m_sub.len() == m_sub_all.len() {
+                    let s_root = subtree_root_opt(node.store(), &ck, central)?;
+                    let m_root = subtree_root_opt(self.master_store(), &m_ck, central)?;
+                    if !roots_match_for_checkout(central, central, s_root, m_root) {
+                        return Err(format!("{label} root mismatch at {}", central.as_str()));
+                    }
+                }
                 if m_sub.len() != s_sub.len() {
                     return Err(format!("{label} count mismatch: slave={} master={}", s_sub.len(), m_sub.len()));
                 }
@@ -728,7 +738,7 @@ impl ChaosCluster {
                         return Err(format!("{label} symlink mismatch at {}", path.as_str()));
                     }
                 }
-                if m_meta.keys().filter(|p| central.covers(p) && *p != central).count() != m_sub.len() {
+                if m_meta.keys().filter(|p| central.covers(p) && *p != central).count() != m_sub_all.len() {
                     return Err(format!("master index/disk mismatch under {}", central.as_str()));
                 }
             }
@@ -2507,4 +2517,312 @@ fn review5_probe_fd_peak_storm() {
     }
     stop.store(true, Ordering::Relaxed); h.join().unwrap();
     eprintln!("PROBE5 fd peak:{last}");
+}
+
+fn reload_master_ignores(c: &mut ChaosCluster, patterns: &[&str]) -> Vec<[u8; 32]> {
+    let mut cfg = arborsync_core::config::MasterConfig::from_toml(
+        &fs::read_to_string(c.sandbox.master_config_path()).unwrap(),
+    ).unwrap();
+    cfg.ignore = patterns.iter().map(|s| (*s).into()).collect();
+    fs::write(c.sandbox.master_config_path(), cfg.to_toml().unwrap()).unwrap();
+    let loaded = LoadedMaster::load(c.sandbox.master_config_path()).unwrap();
+    let plan = c.master_mut().reload(loaded).unwrap();
+    c.drain_master_outboxes();
+    plan.drop_peers
+}
+
+fn reload_slave_checkout_ignores(c: &mut ChaosCluster, peer: [u8; 32], ck_id: &str, patterns: &[&str]) -> bool {
+    let id = c.slaves[&peer].id.clone();
+    let cfg_path = c.sandbox.slave_root(&id).join("slave.toml");
+    let mut cfg = arborsync_core::config::SlaveConfig::from_toml(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    cfg.checkouts.iter_mut().find(|ck| ck.id == ck_id).unwrap().ignore = patterns.iter().map(|s| (*s).into()).collect();
+    fs::write(&cfg_path, cfg.to_toml().unwrap()).unwrap();
+    let loaded = LoadedSlave::load(&cfg_path).unwrap();
+    c.slaves.get_mut(&peer).unwrap().slave_mut().reload(loaded).unwrap().resubscribe
+}
+
+#[test]
+fn ignore_rules_prevent_indexing_sync_and_commits_in_both_directions() {
+    let mut c = ChaosCluster::new(
+        vec![
+            SlaveSpec::new("dev-alice", ALICE, &["/src"], &[("src", "/src")]),
+            SlaveSpec::new("dev-bob", BOB, &["/src"], &[("src", "/src")]),
+        ],
+        StoreMode::InMemory,
+    );
+    let _ = reload_master_ignores(&mut c, &[".DS_Store", "._*", "*.swp", "*~", "node_modules/", "/src/dist/"]);
+    c.connect_all();
+    c.quiesce_and_assert_converged(30);
+
+    let alice_src = c.slave_checkout_paths(ALICE, "src").1;
+    let bob_src = c.slave_checkout_paths(BOB, "src").1;
+
+    // Ignored paths created on master NEVER reach slaves; tracked file syncs normally.
+    c.local_write(Target::Master, &p("/src/keep.txt"), WriteKind::File(b"synced"));
+    c.local_write(Target::Master, &p("/src/.DS_Store"), WriteKind::File(b"finder"));
+    c.local_write(Target::Master, &p("/src/._resource"), WriteKind::File(b"appledouble"));
+    c.local_write(Target::Master, &p("/src/node_modules/pkg/index.js"), WriteKind::File(b"m-nm"));
+    c.local_write(Target::Master, &p("/src/dist/app.js"), WriteKind::File(b"m-dist"));
+
+    // Ignored paths created on Alice NEVER reach master or Bob.
+    c.local_write(Target::Slave(ALICE, "src"), &p("/src/from-alice.txt"), WriteKind::File(b"alice-ok"));
+    c.local_write(Target::Slave(ALICE, "src"), &p("/src/notes.swp"), WriteKind::File(b"vim-swap"));
+    c.local_write(Target::Slave(ALICE, "src"), &p("/src/backup~"), WriteKind::File(b"tilde"));
+    c.local_write(Target::Slave(ALICE, "src"), &p("/src/node_modules/leftpad/a.js"), WriteKind::File(b"a-nm"));
+
+    c.quiesce_and_assert_converged(40);
+
+    // Tracked files synced everywhere.
+    assert_eq!(fs::read(alice_src.join("keep.txt")).unwrap(), b"synced");
+    assert_eq!(fs::read(bob_src.join("from-alice.txt")).unwrap(), b"alice-ok");
+
+    // Master-created ignored files remain on master disk, NEVER indexed, NEVER synced to Alice/Bob.
+    assert!(c.central_root.join("src/.DS_Store").is_file());
+    assert!(c.central_root.join("src/node_modules/pkg/index.js").is_file());
+    assert!(c.central_root.join("src/dist/app.js").is_file());
+    assert!(!alice_src.join(".DS_Store").exists());
+    assert!(!alice_src.join("._resource").exists());
+    assert!(!alice_src.join("node_modules/pkg/index.js").exists());
+    assert!(!alice_src.join("dist/app.js").exists());
+    assert!(!bob_src.join("node_modules").exists());
+
+    // Alice-created ignored files remain on Alice disk, NEVER indexed, NEVER synced to master/Bob.
+    assert!(alice_src.join("notes.swp").is_file());
+    assert!(alice_src.join("backup~").is_file());
+    assert!(alice_src.join("node_modules/leftpad/a.js").is_file());
+    assert!(!c.central_root.join("src/notes.swp").exists());
+    assert!(!c.central_root.join("src/backup~").exists());
+    assert!(!c.central_root.join("src/node_modules/leftpad").exists());
+    assert!(!bob_src.join("notes.swp").exists());
+
+    // Forged direct Commit targeting an ignored path is rejected with TransferFailure::Ignored.
+    let forged = commit_create("src", "/src/forged.swp", file_meta(b"nope"));
+    match c.master_mut().handle(ALICE, forged).unwrap() {
+        MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+            outcome: TransferOutcome::Failed(TransferFailure::Ignored),
+            ..
+        })) => {}
+        other => panic!("expected TransferFailure::Ignored, got {other:?}"),
+    }
+    assert!(!c.central_root.join("src/forged.swp").exists());
+    assert!(c.master().meta(&p("/src/forged.swp")).unwrap().is_none());
+}
+
+#[test]
+fn master_reload_adding_and_removing_ignore_untracks_without_deleting_and_resumes_sync() {
+    let mut c = ChaosCluster::new(
+        vec![
+            SlaveSpec::new("dev-alice", ALICE, &["/src"], &[("src", "/src")]),
+            SlaveSpec::new("dev-bob", BOB, &["/src"], &[("src", "/src")]),
+        ],
+        StoreMode::InMemory,
+    );
+    c.connect_all();
+
+    // 1. Sync node_modules/ while it is NOT ignored.
+    c.local_write(Target::Master, &p("/src/keep.txt"), WriteKind::File(b"v1"));
+    c.local_write(Target::Master, &p("/src/node_modules/pkg/a.js"), WriteKind::File(b"pkg-v1"));
+    c.quiesce_and_assert_converged(40);
+
+    let alice_src = c.slave_checkout_paths(ALICE, "src").1;
+    let bob_src = c.slave_checkout_paths(BOB, "src").1;
+    assert_eq!(fs::read(alice_src.join("node_modules/pkg/a.js")).unwrap(), b"pkg-v1");
+    assert_eq!(fs::read(bob_src.join("node_modules/pkg/a.js")).unwrap(), b"pkg-v1");
+
+    // Take Bob offline BEFORE reload so we also verify truncated-snapshot recovery after GC!
+    c.disconnect_slave(BOB);
+    let seq_before = c.master().master_seq().unwrap();
+
+    // 2. Add node_modules/ to master ignore list via reload.
+    let dropped = reload_master_ignores(&mut c, &[".DS_Store", "node_modules/"]);
+    assert!(dropped.contains(&ALICE));
+
+    // Master MUST emit ChangeKind::Untracked (NOT Deleted) and keep files on disk untouched!
+    let page = c.master_store()
+        .read_changes_since(&p("/src"), seq_before, None, arborsync_core::protocol::CHANGES_PAGE_MAX_BYTES)
+        .unwrap();
+    assert!(
+        page.entries.iter().any(|e| e.path == p("/src/node_modules/pkg/a.js")
+            && e.kind == arborsync_core::protocol::ChangeKind::Untracked),
+        "expected ChangeKind::Untracked for /src/node_modules/pkg/a.js, got {:?}",
+        page.entries
+    );
+    assert!(c.central_root.join("src/node_modules/pkg/a.js").is_file());
+    assert!(c.master().meta(&p("/src/node_modules")).unwrap().is_none());
+    assert!(c.master().meta(&p("/src/node_modules/pkg/a.js")).unwrap().is_none());
+
+    // Deliver ChangeKind::Untracked directly to already-connected Alice BEFORE reconnect!
+    c.drain_queue_fifo(200);
+    assert_eq!(fs::read(alice_src.join("node_modules/pkg/a.js")).unwrap(), b"pkg-v1");
+    assert!(c.slaves[&ALICE].slave().meta("src", &p("/src/node_modules/pkg/a.js")).unwrap().is_none());
+    assert!(c.slaves[&ALICE].slave().last_synced("src", &p("/src/node_modules/pkg/a.js")).unwrap().is_none());
+
+    // Reconnect Alice (simulating daemon closing dropped sessions on ignore reload so SubscribeAck updates ignores).
+    for peer in dropped {
+        c.disconnect_slave(peer);
+        c.connect_slave(peer);
+    }
+    c.quiesce_online(40);
+
+    // Alice keeps node_modules/ on disk untouched, drops META and LAST_SYNCED, and stops syncing it!
+    assert_eq!(fs::read(alice_src.join("node_modules/pkg/a.js")).unwrap(), b"pkg-v1");
+    assert!(c.slaves[&ALICE].slave().meta("src", &p("/src/node_modules/pkg/a.js")).unwrap().is_none());
+    assert!(c.slaves[&ALICE].slave().last_synced("src", &p("/src/node_modules/pkg/a.js")).unwrap().is_none());
+
+    // Further edits inside node_modules/ on Alice and Master do NOT cross over.
+    c.local_write(Target::Slave(ALICE, "src"), &p("/src/node_modules/pkg/a.js"), WriteKind::File(b"alice-local-edit"));
+    c.local_write(Target::Master, &p("/src/node_modules/pkg/master-only.js"), WriteKind::File(b"master-only"));
+    c.local_write(Target::Master, &p("/src/keep.txt"), WriteKind::File(b"v2"));
+    c.quiesce_online(40);
+    assert_eq!(fs::read(alice_src.join("keep.txt")).unwrap(), b"v2");
+    assert_eq!(fs::read(c.central_root.join("src/node_modules/pkg/a.js")).unwrap(), b"pkg-v1");
+    assert!(!alice_src.join("node_modules/pkg/master-only.js").exists());
+
+    // Rule 5 store lifecycle: GC reclaims all Untracked markers (TOMBSTONES & TOMBSTONES_BY_SEQ -> 0).
+    let mseq_now = c.master().master_seq().unwrap();
+    let gc_removed = c.master_store().gc_tombstones(mseq_now, 0, u64::MAX).unwrap();
+    assert!(gc_removed >= 3, "expected >=3 untracked markers reclaimed, got {gc_removed}");
+    assert_eq!(c.master_store().tombstone_seq(&p("/src/node_modules/pkg/a.js")).unwrap(), None);
+
+    // Offline Bob reconnects AFTER GC (truncated -> full snapshot): MUST NOT delete Bob's node_modules/!
+    c.connect_slave(BOB);
+    c.quiesce_and_assert_converged(50);
+    assert_eq!(fs::read(bob_src.join("keep.txt")).unwrap(), b"v2");
+    assert_eq!(fs::read(bob_src.join("node_modules/pkg/a.js")).unwrap(), b"pkg-v1");
+    assert!(c.slaves[&BOB].slave().meta("src", &p("/src/node_modules/pkg/a.js")).unwrap().is_none());
+    assert!(c.slaves[&BOB].slave().last_synced("src", &p("/src/node_modules/pkg/a.js")).unwrap().is_none());
+
+    // 3. Remove node_modules/ from master's ignore list -> resumes syncing everywhere!
+    let dropped2 = reload_master_ignores(&mut c, &[".DS_Store"]);
+    for peer in dropped2 {
+        c.disconnect_slave(peer);
+        c.connect_slave(peer);
+    }
+    c.quiesce_and_assert_converged(60);
+    assert_eq!(fs::read(alice_src.join("node_modules/pkg/master-only.js")).unwrap(), b"master-only");
+    assert_eq!(fs::read(bob_src.join("node_modules/pkg/master-only.js")).unwrap(), b"master-only");
+    c.local_write(Target::Slave(ALICE, "src"), &p("/src/node_modules/pkg/resumed.js"), WriteKind::File(b"resumed"));
+    c.quiesce_and_assert_converged(40);
+    assert_eq!(fs::read(c.central_root.join("src/node_modules/pkg/resumed.js")).unwrap(), b"resumed");
+    assert_eq!(fs::read(bob_src.join("node_modules/pkg/resumed.js")).unwrap(), b"resumed");
+}
+
+#[test]
+fn slave_local_ignore_preserves_existing_local_copy_and_skips_missing_central_files() {
+    let mut c = ChaosCluster::new(
+        vec![
+            SlaveSpec::new("dev-alice", ALICE, &["/src"], &[("src", "/src")]),
+            SlaveSpec::new("dev-bob", BOB, &["/src"], &[("src", "/src")]),
+        ],
+        StoreMode::InMemory,
+    );
+    // Configure Alice with local ignore for `local-skip/` and anchored `/root-only.bin` BEFORE connecting.
+    let _ = reload_slave_checkout_ignores(&mut c, ALICE, "src", &["local-skip/", "/root-only.bin"]);
+
+    // Central has BOTH a file missing on Alice (`local-skip/missing.txt` & `root-only.bin`)
+    // AND a file that already exists on Alice's disk (`local-skip/existing.txt`).
+    let alice_src = c.slave_checkout_paths(ALICE, "src").1;
+    let bob_src = c.slave_checkout_paths(BOB, "src").1;
+    fs::create_dir_all(alice_src.join("local-skip")).unwrap();
+    fs::write(alice_src.join("local-skip/existing.txt"), b"alice-private").unwrap();
+
+    c.local_write(Target::Master, &p("/src/shared.txt"), WriteKind::File(b"shared-v1"));
+    c.local_write(Target::Master, &p("/src/local-skip/missing.txt"), WriteKind::File(b"central-missing"));
+    c.local_write(Target::Master, &p("/src/local-skip/existing.txt"), WriteKind::File(b"central-existing"));
+    c.local_write(Target::Master, &p("/src/root-only.bin"), WriteKind::File(b"central-root-only"));
+    c.local_write(Target::Master, &p("/src/nested/root-only.bin"), WriteKind::File(b"nested-not-ignored"));
+
+    c.connect_all();
+    c.quiesce_and_assert_converged(50);
+
+    // Bob (no local ignores) gets everything!
+    assert_eq!(fs::read(bob_src.join("shared.txt")).unwrap(), b"shared-v1");
+    assert_eq!(fs::read(bob_src.join("local-skip/missing.txt")).unwrap(), b"central-missing");
+    assert_eq!(fs::read(bob_src.join("local-skip/existing.txt")).unwrap(), b"central-existing");
+    assert_eq!(fs::read(bob_src.join("root-only.bin")).unwrap(), b"central-root-only");
+    assert_eq!(fs::read(bob_src.join("nested/root-only.bin")).unwrap(), b"nested-not-ignored");
+
+    // Alice gets shared + nested/root-only.bin, NEVER creates missing ignored files, and keeps existing local copy!
+    assert_eq!(fs::read(alice_src.join("shared.txt")).unwrap(), b"shared-v1");
+    assert_eq!(fs::read(alice_src.join("nested/root-only.bin")).unwrap(), b"nested-not-ignored");
+    assert!(!alice_src.join("local-skip/missing.txt").exists());
+    assert!(!alice_src.join("root-only.bin").exists());
+    assert_eq!(fs::read(alice_src.join("local-skip/existing.txt")).unwrap(), b"alice-private");
+    assert!(c.slaves[&ALICE].slave().meta("src", &p("/src/local-skip/existing.txt")).unwrap().is_none());
+    assert!(c.slaves[&ALICE].slave().last_synced("src", &p("/src/local-skip/existing.txt")).unwrap().is_none());
+
+    // Master deleting `/src/local-skip/existing.txt` MUST NOT delete Alice's local copy!
+    c.local_delete(Target::Master, &p("/src/local-skip/existing.txt"));
+    c.quiesce_and_assert_converged(40);
+    assert!(!bob_src.join("local-skip/existing.txt").exists());
+    assert_eq!(fs::read(alice_src.join("local-skip/existing.txt")).unwrap(), b"alice-private");
+
+    // Also verify adding a local ignore on Alice AFTER a file has already synced (via Slave::reload).
+    c.local_write(Target::Master, &p("/src/became-local/doc.txt"), WriteKind::File(b"synced-before-ignore"));
+    c.quiesce_and_assert_converged(40);
+    assert_eq!(fs::read(alice_src.join("became-local/doc.txt")).unwrap(), b"synced-before-ignore");
+    let resub_add = reload_slave_checkout_ignores(&mut c, ALICE, "src", &["local-skip/", "/root-only.bin", "became-local/"]);
+    assert!(!resub_add);
+    assert_eq!(fs::read(alice_src.join("became-local/doc.txt")).unwrap(), b"synced-before-ignore");
+    assert!(c.slaves[&ALICE].slave().meta("src", &p("/src/became-local/doc.txt")).unwrap().is_none());
+    assert!(c.slaves[&ALICE].slave().last_synced("src", &p("/src/became-local/doc.txt")).unwrap().is_none());
+    c.local_delete(Target::Master, &p("/src/became-local/doc.txt"));
+    c.quiesce_and_assert_converged(40);
+    assert!(!bob_src.join("became-local/doc.txt").exists());
+    assert_eq!(fs::read(alice_src.join("became-local/doc.txt")).unwrap(), b"synced-before-ignore");
+
+    // Removing Alice's local ignore on reload resubscribes and pulls previously skipped central files!
+    let resub = reload_slave_checkout_ignores(&mut c, ALICE, "src", &[]);
+    assert!(resub);
+    c.disconnect_slave(ALICE);
+    c.connect_slave(ALICE);
+    c.quiesce_and_assert_converged(60);
+    assert_eq!(fs::read(alice_src.join("local-skip/missing.txt")).unwrap(), b"central-missing");
+    assert_eq!(fs::read(alice_src.join("root-only.bin")).unwrap(), b"central-root-only");
+    assert_eq!(fs::read(c.central_root.join("src/local-skip/existing.txt")).unwrap(), b"alice-private");
+    assert_eq!(fs::read(c.central_root.join("src/became-local/doc.txt")).unwrap(), b"synced-before-ignore");
+}
+
+#[test]
+fn safe_mode_plan_omits_ignored_and_untracked_paths() {
+    let sandbox = SyncSandbox::new();
+    let local = sandbox.add_checkout("dev-alice", "src");
+    fs::create_dir_all(sandbox.central_root().join("src/node_modules/pkg")).unwrap();
+    fs::write(sandbox.central_root().join("src/keep.txt"), b"central-keep").unwrap();
+    fs::write(sandbox.central_root().join("src/local-skip.tmp"), b"central-skip").unwrap();
+    fs::write(sandbox.central_root().join("src/node_modules/pkg/a.js"), b"nm").unwrap();
+    fs::write(local.join(".DS_Store"), b"finder").unwrap();
+    fs::write(local.join("local-only.swp"), b"swap").unwrap();
+
+    let m_cfg_path = sandbox.write_master_config(vec![slave_acl("dev-alice", ALICE, &["/src"])]);
+    let mut m_cfg = arborsync_core::config::MasterConfig::from_toml(&fs::read_to_string(&m_cfg_path).unwrap()).unwrap();
+    m_cfg.ignore = vec![".DS_Store".into(), "*.swp".into(), "node_modules/".into()];
+    fs::write(&m_cfg_path, m_cfg.to_toml().unwrap()).unwrap();
+    let mut master = Master::open(LoadedMaster::load(&m_cfg_path).unwrap(), RedbStorage::in_memory().unwrap()).unwrap();
+
+    let s_cfg_path = sandbox.write_slave_config(
+        "dev-alice",
+        vec![arborsync_core::config::CheckoutConfig {
+            id: "src".into(),
+            central: "/src".into(),
+            local: local.to_string_lossy().into_owned(),
+            ignore: vec!["*.tmp".into()],
+        }],
+        vec![arborsync_core::keys::format_hex_key(&arborsync_core::test_support::MASTER_PIN)],
+    );
+    let mut slave = Slave::open_with_mode(LoadedSlave::load(&s_cfg_path).unwrap(), RedbStorage::in_memory().unwrap(), true).unwrap();
+
+    let sub = slave.subscribe();
+    let MasterReply::Send(ack) = master.handle(ALICE, sub).unwrap() else { panic!("expected ack"); };
+    let SlaveReply::Send(mut to_master) = slave.handle(ack).unwrap() else { panic!("expected GetChanges"); };
+    while let Some(msg) = to_master.pop() {
+        let MasterReply::Send(resp) = master.handle(ALICE, msg).unwrap() else { continue };
+        let SlaveReply::Send(next) = slave.handle(resp).unwrap() else { break };
+        to_master.extend(next);
+    }
+    assert!(slave.safe_plans_ready());
+    let plans = slave.plans(Some("src"));
+    assert_eq!(plans.len(), 1);
+    let planned_paths: Vec<&str> = plans[0].entries.iter().map(|e| e.path.as_str()).collect();
+    assert_eq!(planned_paths, vec!["/src/keep.txt"]);
 }

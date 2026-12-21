@@ -95,6 +95,7 @@ impl Master {
             checkouts: acks,
             master_seq,
             master_epoch,
+            ignore: self.cfg.ignore_patterns().to_vec(),
         }))
     }
 

@@ -259,11 +259,13 @@ fn zero_transfer_dedup_across_two_checkouts_on_slave() {
                 id: "ck_a".into(),
                 central: "/a".into(),
                 local: local_a.to_string_lossy().into_owned(),
+                ignore: Vec::new(),
             },
             CheckoutConfig {
                 id: "ck_b".into(),
                 central: "/b".into(),
                 local: local_b.to_string_lossy().into_owned(),
+                ignore: Vec::new(),
             },
         ],
         vec![format_hex_key(&MASTER_PIN)],
@@ -398,6 +400,7 @@ fn startup_wipes_stale_tmp_files_on_master_and_slave() {
             id: "src".into(),
             central: "/src".into(),
             local: local.to_string_lossy().into_owned(),
+            ignore: Vec::new(),
         }],
         vec![format_hex_key(&MASTER_PIN)],
     );

@@ -58,11 +58,13 @@ fn sandbox_writes_round_trippable_toml() {
                 id: "src".into(),
                 central: "/src".into(),
                 local: src.to_string_lossy().into_owned(),
+                ignore: Vec::new(),
             },
             CheckoutConfig {
                 id: "bak".into(),
                 central: "/".into(),
                 local: bak.to_string_lossy().into_owned(),
+                ignore: Vec::new(),
             },
         ],
         vec!["hex:".to_string() + &"bb".repeat(32)],

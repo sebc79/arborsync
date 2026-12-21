@@ -1,4 +1,4 @@
-# ArborSync Protocol & Data Specification (v12)
+# ArborSync Protocol & Data Specification (v15)
 
 This document is the normative specification for ArborSync's architecture, data model, wire protocol, merge semantics, content-addressed transfer layer, apply safety, and preview mode.
 
@@ -66,6 +66,22 @@ All paths on the wire and in storage are `CanonicalPath` strings:
 - Both master and slave run filesystem watchers with configurable debounce (`watcher_debounce_ms`, default `200`, range `200..=500`) plus periodic rescan (`rescan_interval_seconds`, default `900`, minimum `1`).
 - On macOS, the FSEvents watcher persists its last processed event ID (`sinceWhen`) in the `FSEVENTS_CURSORS` redb table so daemon restarts catch up on missed filesystem events without a full blind walk.
 
+### 2.5 Ignore Rules
+- **Invariant**: An ignored path is **never** indexed, hashed, committed, applied, or deleted by sync on any machine where it is ignored. Watchers drop ignored paths before debouncing, rescans never descend into ignored directories (`is_dir = true`), and `--safe` preview plans omit ignored and untracked paths.
+- **Configuration & defaults**:
+  - `master.toml` accepts a top-level `ignore = [...]` list anchored at `central_root`. When omitted, it defaults to `DEFAULT_IGNORES = [".DS_Store", "._*", "*.swp", "*.swx", "*~", ".~lock.*"]`. Specifying `ignore` explicitly (including `ignore = []`) replaces the defaults.
+  - Master is authoritative for cluster-wide ignores and sends its `ignore` pattern list to every slave in `SubscribeAck`.
+  - Each checkout entry in `slave.toml` accepts an optional `ignore = [...]` list (default `[]`) anchored at that checkout's local root; effective checkout ignores are the union of master's ignores (evaluated against central paths) and the checkout's local ignores (evaluated against checkout-relative paths).
+- **Pattern syntax**:
+  - Blank patterns are ignored; segments are NFC-normalized.
+  - Trailing `/` marks a directory-only rule (matches a directory entry itself when `is_dir == true` and always matches all descendants underneath a matching directory segment).
+  - Leading `/` anchors matching at root segment `0` (`central_root` for master patterns, checkout root for slave-local patterns); unanchored patterns match at any segment depth (single-segment patterns match any component; multi-segment patterns match any contiguous subpath).
+  - Within a segment, `*` matches 0+ characters and `?` matches 1 Unicode scalar; a `**` segment matches 0+ whole path segments. Negation (`!`) is not supported (`!` is literal).
+- **Transitions & live reload**:
+  - **Becoming ignored**: On startup (`Master::open`, `Slave::open`), live reload (`Master::reload`, `Slave::reload`), or `SubscribeAck`, previously tracked paths matching the new ignore rules are untracked without deleting any files on disk. Master removes them from `META`/`CHILDREN`/`DIR_NODES`/`CONTENT_INDEX`/`ENTRY_SEQ` and writes `ChangeKind::Untracked` markers in `TOMBSTONES` / `TOMBSTONES_BY_SEQ` / `CHANGE_LOG` (reusing the same O(removed) tombstone GC lifecycle); master also drops connected sessions when `ignore` changes so slaves immediately reconnect and receive the updated `SubscribeAck.ignore`. Slaves drop `META`/`LAST_SYNCED`/pending state on `ChangeKind::Untracked` (or local untrack, or snapshot merge-join for ignored paths) and leave files on disk untouched.
+  - **Becoming un-ignored**: Removing a pattern from master's `ignore` triggers a rescan so files on disk are indexed and synced as normal creates. Removing a pattern from a slave checkout's local `ignore` resets that checkout's `synced_seq` to `0` (preserving `LAST_SYNCED`) and re-subscribes so un-ignored paths sync cleanly in both directions.
+- **`.git` guidance**: `.git/` is not ignored by default. Concurrent writes to `.git/` from multiple machines can corrupt repository metadata; either use a `.git` repository on only one machine at a time or add `".git/"` to `ignore`. For developer trees, adding `"node_modules/"`, `"target/"`, and `".venv/"` is recommended.
+
 ---
 
 ## 3. Data Model & Merkle Tree
@@ -105,7 +121,7 @@ All hashes are 32-byte BLAKE3 digests, strongly typed in memory (`ContentHash`, 
   - Empty directory hash is `BLAKE3("")`.
 
 ### 3.3 `StatFingerprint` & Racy-Clean Rule
-Each `META` row (`MetaRow`, schema v8) stores `FileMetadata`, an optional POSIX `StatFingerprint { dev, ino, size, mtime_ns, ctime_ns }`, and `observed_at_ns: i64`.
+Each `META` row (`MetaRow`, schema v9) stores `FileMetadata`, an optional POSIX `StatFingerprint { dev, ino, size, mtime_ns, ctime_ns }`, and `observed_at_ns: i64`.
 
 During rescans and event inspection, ArborSync skips re-hashing a regular file only when:
 1. All five `StatFingerprint` fields match the cached row, **and**
@@ -113,13 +129,13 @@ During rescans and event inspection, ArborSync skips re-hashing a regular file o
 
 Symlinks are always re-read (`readlink`) because target strings are tiny and fast.
 
-### 3.4 Storage & Schema v8
+### 3.4 Storage & Schema v9
 State is stored in an embedded **redb** database (`index.redb` on master, `cache.redb` on slave), partitioned by `CheckoutId` (`""` on master, checkout id on slave):
 
 - **Index tables**: `META`, `DIR_NODES`, `CHILDREN`, `CONTENT_INDEX` (maps `(checkout_id, content_hash, path)` directly to live installed files on disk).
-- **Sync-state tables**: `LAST_SYNCED`, `FSEVENTS_CURSORS`, `SYNCED_SEQ` (16-byte `master_epoch (u64le) || synced_seq (u64le)` per checkout), `SAVED_PLAN` (slave); `MASTER_SEQ` (stores `seq`, `master_epoch`, and `oldest_retained_seq`), `ENTRY_SEQ`, `TOMBSTONES`, `TOMBSTONES_BY_SEQ`, `CHANGE_LOG`, `SLAVE_SYNCED_SEQ` (master).
+- **Sync-state tables**: `LAST_SYNCED`, `FSEVENTS_CURSORS`, `SYNCED_SEQ` (16-byte `master_epoch (u64le) || synced_seq (u64le)` per checkout), `SAVED_PLAN` (slave); `MASTER_SEQ` (stores `seq`, `master_epoch`, and `oldest_retained_seq`), `ENTRY_SEQ`, `TOMBSTONES` (9-byte `seq (u64le) || kind (u8)`: `0 = Deleted`, `1 = Untracked`), `TOMBSTONES_BY_SEQ`, `CHANGE_LOG`, `SLAVE_SYNCED_SEQ` (master).
 
-If `RedbStorage::open` detects a `META_SCHEMA_VERSION = 8` mismatch (or a non-16-byte `SYNCED_SEQ` row), it drops and recreates all database tables cleanly, generates a fresh non-zero `master_epoch`, and rebuilds the index from disk without migrations.
+If `RedbStorage::open` detects a `META_SCHEMA_VERSION = 9` mismatch (or a non-16-byte `SYNCED_SEQ` row, or a non-9-byte `TOMBSTONES` row), it drops and recreates all database tables cleanly, generates a fresh non-zero `master_epoch`, and rebuilds the index from disk without migrations.
 
 ---
 
@@ -131,7 +147,7 @@ Every database creation or schema-mismatch reset writes a fresh CSPRNG non-zero 
 Every committed mutation on master (from a slave `Commit`, local watcher, or rescan) advances the monotonic 64-bit `MASTER_SEQ` counter in the same redb write transaction as the index update:
 
 - **Live entries**: `ENTRY_SEQ` maps `path -> seq` for every present entry.
-- **Tombstones**: Deleting (or renaming away) a path writes `TOMBSTONES[path] = seq` (for O(log N) lookup by path) and `TOMBSTONES_BY_SEQ[seq (u64be)] = (deleted_at_secs (u64le) || path)` (for seq-ordered GC). Recreating a path deletes its rows from both tables.
+- **Tombstones & untracked markers**: Deleting (or renaming away) a path writes `TOMBSTONES[path] = (seq (u64le) || 0u8)` and `TOMBSTONES_BY_SEQ[seq (u64be)] = (deleted_at_secs (u64le) || path)`; untracking a newly ignored path writes `TOMBSTONES[path] = (seq (u64le) || 1u8)` with the same `TOMBSTONES_BY_SEQ` entry so untracked markers share the exact O(removed) tombstone GC lifecycle and 1:1 `CHANGE_LOG` compaction. Recreating a path deletes its rows from both tables.
 - **1:1 compacted change log**: `CHANGE_LOG` maps `seq (u64be) -> path` with strict 1:1 compaction — writing or deleting a path removes any prior `CHANGE_LOG` row for that path before inserting the new `seq`, so each path has at most one row in `CHANGE_LOG` (its current live `ENTRY_SEQ` or active tombstone seq).
 - **Cached `SLAVE_SYNCED_SEQ` & off-path tombstone GC**:
   - Master maintains per-`(peer, checkout_id)` confirmed progress monotonically in memory (updated on converged `RootReport` and sequential `GetChanges` pulls — **zero** durable writes on `GetChanges` or `RootReport`) and flushes dirty/removed entries to `SLAVE_SYNCED_SEQ` on peer disconnect, on a 60 s timer, and at shutdown.
@@ -143,7 +159,7 @@ Every committed mutation on master (from a slave `Commit`, local watcher, or res
 Master never pushes unbounded per-file queues to slaves. Instead:
 
 1. When master commits a mutation under a subscribed slave's prefix (from another slave or master-local disk), master marks that slave dirty and emits a single coalesced **`ChangesAvailable { master_seq }`** wake-up.
-2. On `SubscribeAck { checkouts, master_seq, master_epoch }` or `ChangesAvailable { master_seq }`, if `master_seq > checkout.synced_seq` and no `GetChanges` is currently in flight for that checkout, the slave pulls changes via:
+2. On `SubscribeAck { checkouts, master_seq, master_epoch, ignore }` or `ChangesAvailable { master_seq }`, if `master_seq > checkout.synced_seq` and no `GetChanges` is currently in flight for that checkout, the slave pulls changes via:
    ```
    GetChanges { checkout_id, since_seq, after_path, max_bytes }
    ```
@@ -152,7 +168,7 @@ Master never pushes unbounded per-file queues to slaves. Instead:
    ```
    ChangesResponse { checkout_id, entries: Vec<ChangeEntry>, next_seq, next_after_path, master_seq, truncated }
    ```
-   where each `ChangeEntry` is `{ path, seq, kind: Present(FileMetadata) | Deleted }`:
+   where each `ChangeEntry` is `{ path, seq, kind: Present(FileMetadata) | Deleted | Untracked }`:
    - **Incremental (`since_seq > 0`, `after_path: None`)**: Master scans `CHANGE_LOG` for `since_seq < seq <= master_seq` filtered to `checkout.central`, returning `next_after_path: None` and `truncated: since_seq < oldest_retained_seq`.
    - **Path-ordered prefix snapshot (`since_seq == 0`)**: Master ranges live `META` strictly under `checkout.central` (never scanning `CHANGE_LOG` or paths outside `checkout.central`) starting strictly after `after_path` (if `Some`), looking up each path's `ENTRY_SEQ` in the same read transaction. If capped by `max_bytes`, master returns `next_seq: 0, next_after_path: Some(last_path)`; once the prefix is exhausted, master returns `next_seq: master_seq, next_after_path: None`.
    - Master confirms `SLAVE_SYNCED_SEQ[(peer, checkout_id)]` monotonically in memory (`next_seq` when `entries` is empty, `!truncated`, and `after_path.is_none()`; otherwise `since_seq.min(master_seq)`) with zero durable writes on `GetChanges`.
@@ -164,7 +180,8 @@ The pull-based change feed (`GetChanges` / `ChangesResponse`) is the **sole** re
 
 - **`ChangeKind::Present(meta)` with `entry.seq > 0` and master unchanged** (`last_synced.base_seq == Some(entry.seq)`, or across a `master_epoch` reset where `last_synced.base_seq == None && last_synced.node == file_node(&meta)` — in which case `apply_change_batch` adopts `base_seq = Some(entry.seq)` in one transaction per page): apply nothing; inspect local state and mark dirty to push if local was edited or deleted offline (or refresh `META` if already equal to `last_synced`).
 - **`ChangeKind::Present(meta)` with master changed or never synced**: run the standard inbound merge rules (§5.1).
-- **`ChangeKind::Deleted`** (both real incremental tombstones and snapshot-missing deletes synthesized by the merge-join): apply the unified delete-wins rule (§5.2).
+- **`ChangeKind::Deleted`** (both real incremental tombstones and snapshot-missing deletes synthesized by the merge-join): if ignored locally or by master, drop stale index/`LAST_SYNCED` rows without touching disk; otherwise apply the unified delete-wins rule (§5.2).
+- **`ChangeKind::Untracked`** (emitted when master starts ignoring a tracked path, or synthesized by snapshot merge-join for an ignored `LAST_SYNCED` path): drop `META`, `DIR_NODES`, `CHILDREN`, `CONTENT_INDEX`, `LAST_SYNCED`, and pending/dirty state without touching disk.
 
 A slave initiates a **Path-Ordered Re-Snapshot (`since_seq = 0`)** in five cases:
 1. **Initial sync** (`synced_seq == 0`).
@@ -192,7 +209,7 @@ CommitOp { path, base_seq: Option<u64>, base: Option<FileMetadata>, new: Option<
 - `ops` must be non-empty and contain no duplicate paths; otherwise master fails the commit with `TransferFailure::InvalidCommit`.
 - There is no separate rename message or special-case rename op: a rename of `a` to `b` is expressed as a generic multi-op `Commit` carrying `Put(b)` and `Delete(a)` in one transaction.
 
-Each `LAST_SYNCED` row on slave records `(node: FileNode, content_hash, meta: Option<FileMetadata>, base_seq: Option<u64>)`. Master validates every op in `ops` (ACL, reserved names, case collisions ignoring paths deleted in the same commit, and seq-only CAS against `ENTRY_SEQ`) before mutating disk or redb:
+Each `LAST_SYNCED` row on slave records `(node: FileNode, content_hash, meta: Option<FileMetadata>, base_seq: Option<u64>)`. Master validates every op in `ops` (ACL, reserved names, ignore rules failing with `TransferFailure::Ignored`, case collisions ignoring paths deleted in the same commit, and seq-only CAS against `ENTRY_SEQ`) before mutating disk or redb:
 - **Put**:
   - Idempotent no-op if `current == Some(&new)` (`Accepted` at `live_seq`).
   - Fast path if creating (`current == None && base_seq == None && base == None`) or updating at exact version (`current.is_some() && base_seq == ENTRY_SEQ[path]`).
@@ -247,11 +264,11 @@ Changes do not follow moves. A folder or file move is treated as a delete at the
 
 ---
 
-## 6. Content-Addressed FastCDC Transfers (Protocol v14)
+## 6. Content-Addressed FastCDC Transfers (Protocol v15)
 
 ### 6.1 Wire Framing & Limits
-- `PROTOCOL_VERSION = 14`, `PROTOCOL_PREAMBLE = b"arborsync-v14"`.
-- Control stream: `u32be length || bincode(Envelope { version: 14, msg: ProtocolMessage })` (where `SubscribeAck { checkouts, master_seq, master_epoch }` carries the master database's non-zero 64-bit epoch). Maximum frame size: **`MAX_CONTROL_FRAME = 2 MiB`** (`CHANGES_PAGE_MAX_BYTES = 1 MiB`). Oversized frames, mismatched versions, or trailing bytes terminate the connection.
+- `PROTOCOL_VERSION = 15`, `PROTOCOL_PREAMBLE = b"arborsync-v15"`.
+- Control stream: `u32be length || bincode(Envelope { version: 15, msg: ProtocolMessage })` (where `SubscribeAck { checkouts, master_seq, master_epoch, ignore }` carries the master database's non-zero 64-bit epoch and authoritative ignore pattern list). Maximum frame size: **`MAX_CONTROL_FRAME = 2 MiB`** (`CHANGES_PAGE_MAX_BYTES = 1 MiB`). Oversized frames, mismatched versions, or trailing bytes terminate the connection.
 - Bulk stream: `u32be header_len || bincode(BulkHeader { content_hash, chunk_count, size }) || framed_chunks...`.
   - Transport chunks are `u32be len || bytes` (`len <= MAX_BULK_CHUNK = 16 MiB`) whose concatenation has exact length `header.size` and contains chunk records `ChunkHash[32] || u32be chunk_len || chunk_bytes[chunk_len]` (`CHUNK_RECORD_HEADER_LEN = 36`).
 

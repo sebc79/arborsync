@@ -161,8 +161,8 @@ impl Slave {
         path: CanonicalPath,
         found: FileMetadata,
     ) -> Result<Option<StagedAnnounce>, SlaveError> {
-        let central = self.checkout(checkout_id)?.central.clone();
-        if is_reserved(&central, &path) {
+        let ck = self.checkout(checkout_id)?;
+        if is_reserved(&ck.central, &path) || ck.is_ignored(&path, found.is_dir()) {
             return Ok(None);
         }
         let last_synced = self.last_synced_row(checkout_id, &path)?;
@@ -271,8 +271,9 @@ impl Slave {
         checkout_id: &str,
         path: &CanonicalPath,
     ) -> Result<Vec<ProtocolMessage>, SlaveError> {
-        let central = self.checkout(checkout_id)?.central.clone();
-        if is_reserved(&central, path) {
+        let was_dir = self.meta(checkout_id, path)?.is_some_and(|m| m.is_dir());
+        let ck = self.checkout(checkout_id)?;
+        if is_reserved(&ck.central, path) || ck.is_ignored(path, was_dir) {
             return Ok(Vec::new());
         }
         if self.still_present(checkout_id, path)? {

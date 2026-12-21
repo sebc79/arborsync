@@ -259,6 +259,7 @@ ArborSync uses strict TOML configuration (no includes, no templating). See [`doc
 | `max_connections` | Master | `100` | Maximum concurrent slave sessions. |
 | `max_connection_attempts_per_minute` | Master | `60` | Per-IP rate limit for failed auth attempts. |
 | `control_socket` / `control_socket_mode` | Both | `<db_dir>/control.sock` / `"600"` | Local Unix socket for `arborsync recover` and `arborsync path`. |
+| `ignore` | Master / Checkout | Master: `[".DS_Store", "._*", "*.swp", "*.swx", "*~", ".~lock.*"]`; Checkout: `[]` | Master list is authoritative via `SubscribeAck`; checkout `ignore` adds local-only rules. Recommended for dev trees: `"node_modules/"`, `"target/"`, `".venv/"`. Use `.git` on one machine at a time or ignore `".git/"`. |
 | `[tune.hashing].workers` | Both | `"nproc"` | `"nproc"` or `1..=256`. |
 | `[tune.fulfill_parked].inflight` | Slave | `4` | `1..=64`. Concurrent small bulk fulfills. |
 
@@ -266,7 +267,7 @@ ArborSync uses strict TOML configuration (no includes, no templating). See [`doc
 
 Both daemons watch their config file's parent directory and handle `SIGHUP`:
 
-- **Applied live:** `log_level`, `[[slaves]]` (add/remove slaves, edit `allowed_prefixes`, add/remove rotation pins), `master_public_keys`, `checkouts` (add/remove/re-map), `max_connections` (new accepts), `max_checkouts_per_slave` (next `Subscribe`), `max_connection_attempts_per_minute`, `watcher_debounce_ms`, `rescan_interval_seconds`, `status_interval_seconds`, `[tune.hashing].workers`, and slave `[tune.fulfill_parked].inflight`.
+- **Applied live:** `log_level`, `ignore` (master and per-checkout), `[[slaves]]` (add/remove slaves, edit `allowed_prefixes`, add/remove rotation pins), `master_public_keys`, `checkouts` (add/remove/re-map), `max_connections` (new accepts), `max_checkouts_per_slave` (next `Subscribe`), `max_connection_attempts_per_minute`, `watcher_debounce_ms`, `rescan_interval_seconds`, `status_interval_seconds`, `[tune.hashing].workers`, and slave `[tune.fulfill_parked].inflight`.
 - **Requires restart:** `listen_addr`, `transport`, `db_path`, `central_root`, `master_addr`, `*_key_path`, `slave_id`, and `control_socket*`.
 
 ### Zero-downtime key rotation

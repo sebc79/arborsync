@@ -3,8 +3,10 @@ use std::fs;
 use std::io;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 
 use crate::hashing::{HashDone, HashKey, HashNeed, HashOutcome};
+use crate::ignore::{CombinedIgnores, IgnoreRules};
 use crate::meta::{self, Collected, FileMetadata, InspectedStat, RegularFileMetadata, StatFingerprint};
 use crate::path::{
     CanonicalPath, HostPath, PathError, is_reserved_root_entry, join_central, prefixes_overlap,
@@ -201,23 +203,38 @@ pub struct Observer {
     ck: CheckoutId,
     central: CanonicalPath,
     checkout_id: Option<String>,
+    ignores: Arc<RwLock<CombinedIgnores>>,
     hashing: BTreeMap<CanonicalPath, StatFingerprint>,
     next_walk_id: u64,
     rescan: Option<RescanState>,
 }
 
 impl Observer {
-    fn new(root: PathBuf, ck: CheckoutId, central: CanonicalPath, checkout_id: Option<String>) -> Self {
-        Self { root, ck, central, checkout_id, hashing: BTreeMap::new(), next_walk_id: 0, rescan: None }
+    fn new(root: PathBuf, ck: CheckoutId, central: CanonicalPath, checkout_id: Option<String>, ignores: Arc<RwLock<CombinedIgnores>>) -> Self {
+        Self { root, ck, central, checkout_id, ignores, hashing: BTreeMap::new(), next_walk_id: 0, rescan: None }
     }
-
-    pub fn central(central_root: PathBuf) -> Self {
-        Self::new(central_root, CheckoutId::master(), CanonicalPath::root(), None)
+    pub fn central(central_root: PathBuf, ignores: Arc<RwLock<CombinedIgnores>>) -> Self {
+        Self::new(central_root, CheckoutId::master(), CanonicalPath::root(), None, ignores)
     }
-
-    pub fn checkout(local: PathBuf, ck: CheckoutId, central: CanonicalPath) -> Self {
+    pub fn checkout(local: PathBuf, ck: CheckoutId, central: CanonicalPath, ignores: Arc<RwLock<CombinedIgnores>>) -> Self {
         let id = Some(ck.as_str().to_string());
-        Self::new(local, ck, central, id)
+        Self::new(local, ck, central, id, ignores)
+    }
+    pub(crate) fn ignores_handle(&self) -> Arc<RwLock<CombinedIgnores>> { Arc::clone(&self.ignores) }
+    pub(crate) fn is_ignored(&self, path: &CanonicalPath, is_dir: bool) -> bool {
+        path != &self.central && self.ignores.read().expect("ignores").is_ignored(path, is_dir)
+    }
+    pub(crate) fn set_central_ignores(&mut self, central: IgnoreRules) {
+        self.ignores.write().expect("ignores").set_central(central);
+        self.drop_ignored_inflight();
+    }
+    pub(crate) fn set_local_ignores(&mut self, local: IgnoreRules) {
+        self.ignores.write().expect("ignores").set_local(local);
+        self.drop_ignored_inflight();
+    }
+    fn drop_ignored_inflight(&mut self) {
+        let (ig, central) = (self.ignores.read().expect("ignores").clone(), self.central.clone());
+        self.drop_matching(|p| p != &central && ig.is_ignored(p, false), false);
     }
 
     fn hash_key(&self, path: CanonicalPath) -> HashKey {
@@ -333,21 +350,15 @@ impl Observer {
         lookup: &mut RenameLookup,
         skip: &HashSet<CanonicalPath>,
     ) -> Result<Probe, ObserveError> {
-        if self.is_reserved(path) {
-            return Ok(Probe::Unreadable);
-        }
-        let Some(host) = self.resolve(path) else {
-            return Ok(Probe::Absent);
-        };
+        if self.is_reserved(path) || self.is_ignored(path, false) { return Ok(Probe::Unreadable); }
+        let Some(host) = self.resolve(path) else { return Ok(Probe::Absent); };
         let prev_row = store.get_meta_row(&self.ck, path)?;
         let inspected = meta::inspect_stat(
-            &host,
-            prev_row.as_ref().map(|r| &r.meta),
-            prev_row.as_ref().and_then(MetaRow::stat_pair),
-        )
-        .map_err(|err| io_err(&host, err))?;
+            &host, prev_row.as_ref().map(|r| &r.meta), prev_row.as_ref().and_then(MetaRow::stat_pair),
+        ).map_err(|err| io_err(&host, err))?;
         let previous = prev_row.map(|r| r.meta);
         Ok(match inspected {
+            InspectedStat::Ready(meta, _) if meta.is_dir() && self.is_ignored(path, true) => Probe::Unreadable,
             InspectedStat::Ready(meta, stat) => Probe::Present { meta, stat, renamed_from: None, previous },
             InspectedStat::NeedHash { host, stat, mode } => {
                 match lookup.resolve_miss(store, &self.ck, &self.central, path, stat, mode, skip, |p| self.resolve(p)) {
@@ -355,6 +366,7 @@ impl Observer {
                     None => Probe::NeedHash { host, pre_stat: stat },
                 }
             }
+            InspectedStat::Absent if previous.as_ref().is_some_and(FileMetadata::is_dir) && self.is_ignored(path, true) => Probe::Unreadable,
             InspectedStat::Absent => Probe::Absent,
             InspectedStat::Skipped => Probe::Unreadable,
         })
@@ -371,7 +383,7 @@ impl Observer {
                 LocalEvent::Changed(p) | LocalEvent::Removed(p) => (p, true),
                 LocalEvent::Metadata(p) => (p, false),
             };
-            if self.is_reserved(&path) {
+            if self.is_reserved(&path) || self.is_ignored(&path, false) {
                 continue;
             }
             if self.still_present(&path)? {
@@ -421,7 +433,8 @@ impl Observer {
             }
         }
         for path in removed {
-            if path != self.central && !self.is_reserved(&path) && visited.insert(path.clone()) {
+            let was_dir = store.get_meta(&self.ck, &path)?.is_some_and(|m| m.is_dir());
+            if path != self.central && !self.is_reserved(&path) && !self.is_ignored(&path, was_dir) && visited.insert(path.clone()) {
                 observations.push(Observation::absent(path));
             }
         }
@@ -439,6 +452,7 @@ impl Observer {
         for done in dones {
             let Some(path) = self.own_key_path(done.key) else { continue };
             let Some(&expected_pre_stat) = self.hashing.get(&path) else { continue };
+            if self.is_ignored(&path, false) { self.finish_hashing(&path, false); continue; }
             let Some(host) = self.resolve(&path) else {
                 self.finish_hashing(&path, false);
                 observations.push(Observation::absent(path));
@@ -465,8 +479,9 @@ impl Observer {
             if !md.file_type().is_file() {
                 match meta::inspect_stat(&host, None, None) {
                     Ok(InspectedStat::Ready(meta, stat)) => {
-                        self.finish_hashing(&path, true);
-                        observations.push(Observation::present(path, meta, stat, None));
+                        let keep = !self.is_ignored(&path, meta.is_dir());
+                        self.finish_hashing(&path, keep);
+                        if keep { observations.push(Observation::present(path, meta, stat, None)); }
                     }
                     Ok(InspectedStat::Absent) => {
                         self.finish_hashing(&path, false);
@@ -594,6 +609,7 @@ impl Observer {
             return Ok(Vec::new());
         }
         let read_txn = store.begin_read()?;
+        let ignores = self.ignores.read().expect("ignores");
         let ck_label = self.checkout_id.clone().unwrap_or_default();
         let mut needs = Vec::new();
         while needs.len() < budget {
@@ -601,6 +617,7 @@ impl Observer {
                 if let Some((name, host_child)) = open.remaining.pop() {
                     let rel_child = join_central(&open.rel, &name)?;
                     let child = join_central(&self.central, rel_child.as_str().trim_start_matches('/'))?;
+                    if ignores.is_ignored(&child, false) { continue; }
                     let prior = read_txn.get_meta_row(&self.ck, &child)?;
                     needs.push(RescanStat { walk_id: walk.id, checkout_id: ck_label.clone(), child, rel_child, host: host_child, prior });
                     continue;
@@ -639,10 +656,9 @@ impl Observer {
 
             match inspected {
                 InspectedStat::Ready(meta, fp) => {
+                    if self.is_ignored(&stat.child, meta.is_dir()) { continue; }
                     if let Some(walk) = &mut self.rescan {
-                        if meta.is_dir() {
-                            walk.pending.push((stat.rel_child, stat.host));
-                        }
+                        if meta.is_dir() { walk.pending.push((stat.rel_child, stat.host)); }
                         walk.seen.insert(stat.child.clone());
                     }
                     let current = read_txn.get_meta(&self.ck, &stat.child)?;
@@ -651,6 +667,7 @@ impl Observer {
                     }
                 }
                 InspectedStat::NeedHash { host, stat: pre_stat, mode } => {
+                    if self.is_ignored(&stat.child, false) { continue; }
                     let current = read_txn.get_meta(&self.ck, &stat.child)?;
                     if current != prior_meta {
                         if let Some(walk) = &mut self.rescan {
@@ -720,6 +737,7 @@ impl Observer {
         for (path, previous) in &indexed {
             if walk.seen.contains(path)
                 || walk.awaiting_hash.contains(path)
+                || self.is_ignored(path, previous.is_dir())
                 || (!removed_dirs.is_empty() && path.ancestors().any(|a| removed_dirs.contains(&a)))
             {
                 continue;
@@ -738,26 +756,30 @@ impl Observer {
     pub(crate) fn direct_children(&self, dir: &CanonicalPath) -> Result<Vec<CanonicalPath>, ObserveError> {
         let Some(host) = self.resolve(dir) else { return Ok(Vec::new()) };
         let Some(entries) = read_dir_opt(&host, dir == &self.central, true)? else { return Ok(Vec::new()) };
-        entries.into_iter().map(|(name, _)| Ok(join_central(dir, &name)?)).collect()
+        let ignores = self.ignores.read().expect("ignores");
+        let mut out = Vec::with_capacity(entries.len());
+        for (name, _) in entries {
+            let child = join_central(dir, &name)?;
+            if !ignores.is_ignored(&child, false) { out.push(child); }
+        }
+        Ok(out)
     }
 
     pub(crate) fn walk_live_tree(&self) -> Result<BTreeMap<CanonicalPath, FileMetadata>, ObserveError> {
         let mut live = BTreeMap::new();
         let Some(start_host) = self.resolve(&self.central) else { return Ok(live) };
+        let ignores = self.ignores.read().expect("ignores");
         let mut pending = vec![(self.central.clone(), start_host)];
         while let Some((dir, host)) = pending.pop() {
             let Some(entries) = read_dir_opt(&host, dir == self.central, false)? else { continue };
             for (name, host_child) in entries {
                 let child = join_central(&dir, &name)?;
-                if self.is_reserved(&child) {
-                    continue;
-                }
+                if self.is_reserved(&child) || ignores.is_ignored(&child, false) { continue; }
                 if let Some(found) = meta::collect_from_path(&host_child).map_err(|err| io_err(&host_child, err))? {
                     let is_dir = found.is_dir();
+                    if ignores.is_ignored(&child, is_dir) { continue; }
                     live.insert(child.clone(), found);
-                    if is_dir {
-                        pending.push((child, host_child));
-                    }
+                    if is_dir { pending.push((child, host_child)); }
                 }
             }
         }
@@ -801,7 +823,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().to_path_buf();
         let store = mem_store();
-        let mut observer = Observer::central(root.clone());
+        let mut observer = Observer::central(root.clone(), Arc::new(RwLock::new(CombinedIgnores::for_central(IgnoreRules::default()))));
 
         let file_path = p("/f.txt");
         let host_file = root.join("f.txt");
@@ -845,7 +867,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().to_path_buf();
         let store = mem_store();
-        let mut observer = Observer::central(root.clone());
+        let mut observer = Observer::central(root.clone(), Arc::new(RwLock::new(CombinedIgnores::for_central(IgnoreRules::default()))));
 
         let file_path = p("/f.txt");
         let host_file = root.join("f.txt");

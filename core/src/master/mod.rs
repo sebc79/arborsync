@@ -10,7 +10,7 @@ mod roster;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use tokio::sync::Notify;
 
@@ -18,6 +18,7 @@ use crate::apply;
 use crate::cdc::{PartBuilder, StagedPart};
 use crate::config::{LoadedMaster, MasterReload, ReloadError};
 use crate::hash::ContentHash;
+use crate::ignore::CombinedIgnores;
 use crate::index;
 use crate::merkle::file_node;
 use crate::meta::{self, FileMetadata};
@@ -143,11 +144,12 @@ impl Master {
     pub fn open(cfg: LoadedMaster, store: RedbStorage) -> Result<Self, MasterError> {
         let central_root = apply::prepare_root(cfg.central_root())?;
         let synced_seqs = store.load_slave_synced_seqs().map_err(MasterError::index)?;
+        let ignores = Arc::new(RwLock::new(CombinedIgnores::for_central(cfg.ignores().clone())));
 
         let mut master = Self {
             cfg,
             store,
-            observer: Observer::central(central_root.clone()),
+            observer: Observer::central(central_root.clone(), ignores),
             central_root,
             roster: Roster::default(),
             in_flight_parts: HashMap::new(),
@@ -162,11 +164,27 @@ impl Master {
         };
         master.prune_unknown_peers();
         master.flush_synced_seqs()?;
+        master.untrack_ignored_paths()?;
         // A clean directory hash still names files the disk has lost. Surveying
         // on open drops those rows so the next reconcile can copy them back.
         master.rescan()?;
         master.run_tombstone_gc()?;
         Ok(master)
+    }
+
+    pub fn ignores_handle(&self) -> Arc<RwLock<CombinedIgnores>> { self.observer.ignores_handle() }
+
+    fn untrack_ignored_paths(&mut self) -> Result<(), MasterError> {
+        let (ck, root) = (CheckoutId::master(), CanonicalPath::root());
+        let rows = self.store.range_meta(&ck, &root).map_err(MasterError::index)?;
+        let roots = self.observer.ignores_handle().read().expect("ignores")
+            .ignored_roots(&root, rows.into_iter().map(|(p, m)| (p, m.is_dir())));
+        if roots.is_empty() { return Ok(()); }
+        let changes: Vec<_> = roots.iter().map(|(path, _)| index::LeafChange { path, meta: None, last_synced: index::LastSynced::Untrack }).collect();
+        self.write_indexes_with_stats(changes, |_| None)?;
+        let seq = self.master_seq()?;
+        for (path, is_dir) in roots { self.notify_change(&Origin::Local, &path, is_dir, seq); }
+        Ok(())
     }
 
     pub fn handle(&mut self, peer: [u8; 32], msg: ProtocolMessage) -> Result<Reply, MasterError> {
@@ -426,48 +444,18 @@ impl Master {
         self.prune_synced_seqs(|peer, _| valid.contains(peer));
     }
 
-    pub fn central_root(&self) -> &std::path::Path {
-        &self.central_root
-    }
+    pub fn central_root(&self) -> &std::path::Path { &self.central_root }
+    pub fn transport(&self) -> crate::config::MasterTransport { self.cfg.transport() }
+    pub fn control_socket(&self) -> &std::path::Path { self.cfg.control_socket() }
+    pub fn control_socket_mode(&self) -> u32 { self.cfg.control_socket_mode() }
+    pub fn storage_handle(&self) -> RedbStorage { self.store.clone() }
+    pub fn authorize_peer(&self, peer: &[u8; 32]) -> Option<&str> { self.cfg.acl_for_public_key(peer).map(|acl| acl.id()) }
+    pub fn watcher_debounce_ms(&self) -> u64 { self.cfg.watcher_debounce_ms() }
+    pub fn rescan_interval_seconds(&self) -> u64 { self.cfg.rescan_interval_seconds() }
+    pub fn status_interval_seconds(&self) -> u64 { self.cfg.status_interval_seconds() }
 
-    pub fn transport(&self) -> crate::config::MasterTransport {
-        self.cfg.transport()
-    }
-
-    pub fn control_socket(&self) -> &std::path::Path {
-        self.cfg.control_socket()
-    }
-
-    pub fn path_snapshot(
-        &self,
-        path: &CanonicalPath,
-    ) -> Result<crate::control::PathIndexSnapshot, MasterError> {
-        crate::control::PathIndexSnapshot::read(&self.store, &CheckoutId::master(), path)
-            .map_err(MasterError::index)
-    }
-
-    pub fn control_socket_mode(&self) -> u32 {
-        self.cfg.control_socket_mode()
-    }
-
-    pub fn storage_handle(&self) -> RedbStorage {
-        self.store.clone()
-    }
-
-    pub fn authorize_peer(&self, peer: &[u8; 32]) -> Option<&str> {
-        self.cfg.acl_for_public_key(peer).map(|acl| acl.id())
-    }
-
-    pub fn watcher_debounce_ms(&self) -> u64 {
-        self.cfg.watcher_debounce_ms()
-    }
-
-    pub fn rescan_interval_seconds(&self) -> u64 {
-        self.cfg.rescan_interval_seconds()
-    }
-
-    pub fn status_interval_seconds(&self) -> u64 {
-        self.cfg.status_interval_seconds()
+    pub fn path_snapshot(&self, path: &CanonicalPath) -> Result<crate::control::PathIndexSnapshot, MasterError> {
+        crate::control::PathIndexSnapshot::read(&self.store, &CheckoutId::master(), path).map_err(MasterError::index)
     }
 
     pub fn status_snapshot(&self) -> MasterStatus {
@@ -542,29 +530,22 @@ impl Master {
         }
     }
 
-    pub fn log_level(&self) -> &str {
-        self.cfg.log_level()
-    }
+    pub fn log_level(&self) -> &str { self.cfg.log_level() }
 
     pub fn reload(&mut self, next: LoadedMaster) -> Result<MasterReload, ReloadError> {
         let mut plan = self.cfg.plan_reload(&next)?;
+        let old_ignores = self.cfg.ignore_patterns().to_vec();
+        let ignores_changed = old_ignores != next.ignore_patterns();
+        let ignores_removed = old_ignores.iter().any(|p| !next.ignore_patterns().contains(p));
         self.cfg = next;
-        let live: Vec<_> = self
-            .roster
-            .by_slave
-            .iter()
-            .map(|(id, session)| {
-                (
-                    id.clone(),
-                    session.peer,
-                    session
-                        .checkouts
-                        .iter()
-                        .map(|(checkout, central)| (checkout.clone(), central.clone()))
-                        .collect::<Vec<_>>(),
-                )
-            })
-            .collect();
+        if ignores_changed {
+            self.observer.set_central_ignores(self.cfg.ignores().clone());
+            if let Err(err) = self.untrack_ignored_paths() { log::warn!("untrack ignored paths on reload failed: {err}"); }
+            if ignores_removed { if let Err(err) = self.rescan() { log::warn!("rescan after ignore reload failed: {err}"); } }
+        }
+        let live: Vec<_> = self.roster.by_slave.iter().map(|(id, s)| {
+            (id.clone(), s.peer, s.checkouts.iter().map(|(c, p)| (c.clone(), p.clone())).collect::<Vec<_>>())
+        }).collect();
         let mut drop_peers = Vec::new();
         for (slave, peer, checkouts) in live {
             if self.authorize_peer(&peer).is_none() {
@@ -574,12 +555,12 @@ impl Master {
                 self.roster.forget(&slave);
                 continue;
             }
+            if ignores_changed {
+                drop_peers.push(peer);
+                plan.drop_slave_ids.push(slave.as_str().to_string());
+            }
             for (checkout, central) in checkouts {
-                if !self
-                    .cfg
-                    .acl_for_id(slave.as_str())
-                    .is_some_and(|acl| acl.allows_central(&central))
-                {
+                if !self.cfg.acl_for_id(slave.as_str()).is_some_and(|acl| acl.allows_central(&central)) {
                     self.roster.drop_checkout(&slave, &checkout);
                 }
             }
@@ -591,40 +572,18 @@ impl Master {
         Ok(plan)
     }
 
-    pub fn arm_session_notifies(&mut self, session_id: u64, outbox: Arc<Notify>) {
-        self.pending_notifies.insert(session_id, outbox);
-    }
-
-    pub fn pending_notify_count(&self) -> usize {
-        self.pending_notifies.len()
-    }
-
-    pub fn session_generation(&self, peer: &[u8; 32]) -> Option<u64> {
-        self.roster.generation(peer)
-    }
-
-    pub fn max_connections(&self) -> u32 {
-        self.cfg.max_connections()
-    }
-
+    pub fn arm_session_notifies(&mut self, session_id: u64, outbox: Arc<Notify>) { self.pending_notifies.insert(session_id, outbox); }
+    pub fn pending_notify_count(&self) -> usize { self.pending_notifies.len() }
+    pub fn session_generation(&self, peer: &[u8; 32]) -> Option<u64> { self.roster.generation(peer) }
+    pub fn max_connections(&self) -> u32 { self.cfg.max_connections() }
     pub fn meta(&self, path: &CanonicalPath) -> Result<Option<FileMetadata>, MasterError> {
-        self.store
-            .get_meta(&CheckoutId::master(), path)
-            .map_err(MasterError::index)
+        self.store.get_meta(&CheckoutId::master(), path).map_err(MasterError::index)
     }
-
-    pub fn meta_row(
-        &self,
-        path: &CanonicalPath,
-    ) -> Result<Option<crate::storage::MetaRow>, MasterError> {
-        self.store
-            .get_meta_row(&CheckoutId::master(), path)
-            .map_err(MasterError::index)
+    pub fn meta_row(&self, path: &CanonicalPath) -> Result<Option<crate::storage::MetaRow>, MasterError> {
+        self.store.get_meta_row(&CheckoutId::master(), path).map_err(MasterError::index)
     }
-
     fn dir_has_children(&self, path: &CanonicalPath) -> Result<bool, MasterError> {
-        index::dir_has_children(&self.store, &CheckoutId::master(), path)
-            .map_err(MasterError::index)
+        index::dir_has_children(&self.store, &CheckoutId::master(), path).map_err(MasterError::index)
     }
 
     pub(super) fn find_case_collision(
@@ -763,6 +722,11 @@ impl Master {
             }
             if path_is_reserved(&session.central, &op.path) {
                 return fail(op.path.clone(), TransferFailure::ReservedName);
+            }
+            let is_dir = op.new.as_ref().or(op.base.as_ref()).is_some_and(FileMetadata::is_dir)
+                || self.meta(&op.path)?.is_some_and(|m| m.is_dir());
+            if self.cfg.ignores().is_ignored(&op.path, is_dir) {
+                return fail(op.path.clone(), TransferFailure::Ignored);
             }
             if op.path.as_str() == "/" && op.new.as_ref().is_none_or(|m| !m.is_dir()) {
                 return fail(op.path.clone(), TransferFailure::InvalidRoot);

@@ -5,9 +5,9 @@ use crate::hash::{ContentHash, FileNode, SubtreeRoot};
 use crate::meta::FileMetadata;
 use crate::path::CanonicalPath;
 
-pub const PROTOCOL_VERSION: u16 = 14;
+pub const PROTOCOL_VERSION: u16 = 15;
 /// Protocol identifier label (transport sessions negotiate per-transport TLS ALPN).
-pub const PROTOCOL_PREAMBLE: &[u8] = b"arborsync-v14";
+pub const PROTOCOL_PREAMBLE: &[u8] = b"arborsync-v15";
 /// Maximum control frame (header + bincode body). Larger → disconnect.
 pub const MAX_CONTROL_FRAME: usize = 2 * 1024 * 1024;
 /// Target encoded-byte budget for one `ChangesResponse` page (~1 MiB, comfortably
@@ -85,6 +85,7 @@ pub enum TransferFailure {
     InvalidRoot,
     OutsideCentral,
     ReservedName,
+    Ignored,
     NoSession,
     UnknownCheckout,
     CaseCollision { existing: String },
@@ -104,6 +105,7 @@ impl TransferFailure {
             Self::InvalidRoot => "invalid_root",
             Self::OutsideCentral => "outside_central",
             Self::ReservedName => "reserved_name",
+            Self::Ignored => "ignored",
             Self::NoSession | Self::UnknownCheckout => "not_subscribed",
             Self::CaseCollision { .. } => "case_collision",
             Self::Other { code, .. } => code.as_str(),
@@ -124,6 +126,7 @@ impl TransferFailure {
             Self::InvalidRoot => "cannot delete or replace root /".into(),
             Self::OutsideCentral => "path is not under the subscribed central".into(),
             Self::ReservedName => "reserved_name".into(),
+            Self::Ignored => "path is ignored".into(),
             Self::NoSession => "no live session for this key".into(),
             Self::UnknownCheckout => "checkout is not in the live set".into(),
             Self::CaseCollision { existing } => {
@@ -157,6 +160,7 @@ pub struct TransferResult {
 pub enum ChangeKind {
     Present(FileMetadata),
     Deleted,
+    Untracked,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -192,6 +196,7 @@ pub enum ProtocolMessage {
         #[serde(default)]
         master_seq: u64,
         master_epoch: u64,
+        ignore: Vec<String>,
     },
     SubscribeReject {
         reason: String,

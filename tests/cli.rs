@@ -197,6 +197,7 @@ fn slave_reports_the_missing_key_path_it_could_not_read() {
             id: "src".into(),
             central: "/src".into(),
             local: local.to_string_lossy().into_owned(),
+            ignore: Vec::new(),
         }],
         vec!["hex:".to_string() + &"11".repeat(32)],
     );
@@ -225,6 +226,7 @@ fn slave_keeps_running_while_the_master_is_down() {
             id: "src".into(),
             central: "/src".into(),
             local: local.to_string_lossy().into_owned(),
+            ignore: Vec::new(),
         }],
         vec!["hex:".to_string() + &"11".repeat(32)],
     );
@@ -296,6 +298,7 @@ fn slave_logs_the_public_key_keygen_printed() {
             id: "src".into(),
             central: "/src".into(),
             local: local.to_string_lossy().into_owned(),
+            ignore: Vec::new(),
         }],
         vec!["hex:".to_string() + &"11".repeat(32)],
     );
@@ -430,6 +433,7 @@ impl ConnectedPair {
             max_connection_attempts_per_minute: 60,
             control_socket: None,
             control_socket_mode: None,
+            ignore: Vec::new(),
             slaves: vec![SlaveAcl {
                 id: "dev-alice".into(),
                 public_keys: vec![slave_pub],
@@ -476,6 +480,7 @@ impl ConnectedPair {
                 id: "src".into(),
                 central: "/src".into(),
                 local: local.to_string_lossy().into_owned(),
+                ignore: Vec::new(),
             }],
             tune: TuneSpec::default(),
         };
@@ -561,6 +566,7 @@ fn config_watch_resubscribes_after_a_checkout_is_added() {
         id: "docs".into(),
         central: "/docs".into(),
         local: docs.to_string_lossy().into_owned(),
+        ignore: Vec::new(),
     });
     write_toml(
         &pair.slave_cfg_path,
@@ -665,6 +671,7 @@ fn path_dump_shows_a_slave_checkout_file() {
             id: "src".into(),
             central: "/src".into(),
             local: local.to_string_lossy().into_owned(),
+            ignore: Vec::new(),
         }],
         vec!["hex:".to_string() + &"11".repeat(32)],
     );

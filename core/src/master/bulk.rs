@@ -139,7 +139,7 @@ impl Master {
             if self
                 .cfg
                 .acl_for_public_key(&peer)
-                .is_some_and(|acl| acl.allows_central(hint))
+                .is_some_and(|acl| acl.allows_central(hint) && !self.cfg.ignores().is_ignored(hint, false))
             {
                 if let Some(host) = self.central_host(hint) {
                     part.fill_from_basis(&[host])

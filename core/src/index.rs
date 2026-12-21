@@ -13,6 +13,7 @@ use crate::storage::{
 pub enum LastSynced {
     AdoptLeaf,
     Keep,
+    Untrack,
 }
 
 #[derive(Clone, Copy)]
@@ -131,7 +132,7 @@ fn apply_leaf(
             if !meta.is_dir() && batch.entry_kind(ck, change.path)? == Some(EntryKind::Dir) {
                 let kept = match change.last_synced {
                     LastSynced::Keep => batch.get_last_synced_row(ck, change.path)?,
-                    LastSynced::AdoptLeaf => None,
+                    LastSynced::AdoptLeaf | LastSynced::Untrack => None,
                 };
                 batch.purge_prefix(ck, change.path)?;
                 if let Some(row) = kept {
@@ -147,6 +148,7 @@ fn apply_leaf(
             batch.del_meta_prefix(ck, change.path)?;
             batch.del_dir_prefix(ck, change.path)?;
         }
+        None if change.last_synced == LastSynced::Untrack => batch.untrack_prefix(ck, change.path)?,
         None => batch.purge_prefix(ck, change.path)?,
     }
     Ok(())

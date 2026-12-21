@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::hash::ContentHash;
 use crate::hashing::{HashKey, HashNeed, HashPlan};
+use crate::ignore::IgnoreRules;
 use crate::index;
 use crate::merkle::file_node;
 use crate::meta::{self, FileMetadata, InspectedStat, Observation, StatFingerprint};
@@ -157,13 +158,15 @@ impl Slave {
         }
     }
 
-    pub(super) fn on_subscribe_ack(&mut self, master_seq: u64, master_epoch: u64) -> Result<Vec<ProtocolMessage>, SlaveError> {
+    pub(super) fn on_subscribe_ack(&mut self, master_seq: u64, master_epoch: u64, ignore: Vec<String>) -> Result<Vec<ProtocolMessage>, SlaveError> {
         self.subscribed = true;
         self.clear_all_inflight();
         self.rescan_queue.clear();
         self.pending_hash.clear();
-        for ck in self.checkouts.values_mut() { ck.observer.reset(); }
+        let central_ignores = IgnoreRules::compile(&ignore);
+        for ck in self.checkouts.values_mut() { ck.observer.reset(); ck.observer.set_central_ignores(central_ignores.clone()); }
         let ids = self.sorted_checkout_ids();
+        if !self.safe_mode { for id in &ids { self.untrack_ignored_local(id)?; } }
         let (mut out, mut live_ids) = (Vec::new(), Vec::new());
 
         for id in &ids {
@@ -383,24 +386,30 @@ impl Slave {
         mut entries: Vec<(ChangeEntry, Option<LastSyncedRow>)>,
     ) -> Result<Vec<ProtocolMessage>, SlaveError> {
         let (ck_id, central) = self.checkout_id_central(checkout_id)?;
+        let ignores = self.checkout(checkout_id)?.observer.ignores_handle();
         let (mut adopt, mut renames) = (Vec::new(), LocalRenameCtx::default());
-        for (e, ls) in &mut entries {
-            match &e.kind {
-                ChangeKind::Present(m) if !is_reserved(&central, &e.path) && e.seq > 0 => {
-                    if let Some(r) = ls.as_mut().filter(|r| r.base_seq.is_none() && r.node == file_node(m)) {
-                        (r.base_seq, r.content_hash, r.meta) = (Some(e.seq), Some(m.content_hash()), Some(m.clone()));
-                        adopt.push((&e.path, r.clone()));
+        {
+            let ig = ignores.read().expect("ignores");
+            for (e, ls) in &mut entries {
+                match &e.kind {
+                    ChangeKind::Present(m)
+                        if !is_reserved(&central, &e.path) && !ig.is_ignored(&e.path, m.is_dir()) && e.seq > 0 =>
+                    {
+                        if let Some(r) = ls.as_mut().filter(|r| r.base_seq.is_none() && r.node == file_node(m)) {
+                            (r.base_seq, r.content_hash, r.meta) = (Some(e.seq), Some(m.content_hash()), Some(m.clone()));
+                            adopt.push((&e.path, r.clone()));
+                        }
                     }
-                }
-                ChangeKind::Deleted => {
-                    if let Some(h) = ls.as_ref().and_then(|r| {
-                        r.meta.as_ref().is_none_or(FileMetadata::is_file)
-                            .then(|| r.content_hash.filter(|h| *h != ContentHash::ZERO)).flatten()
-                    }) {
-                        renames.pending_deletes.entry(h).or_default().push(e.path.clone());
+                    ChangeKind::Deleted if !ig.is_ignored(&e.path, false) => {
+                        if let Some(h) = ls.as_ref().and_then(|r| {
+                            r.meta.as_ref().is_none_or(FileMetadata::is_file)
+                                .then(|| r.content_hash.filter(|h| *h != ContentHash::ZERO)).flatten()
+                        }) {
+                            renames.pending_deletes.entry(h).or_default().push(e.path.clone());
+                        }
                     }
+                    _ => {}
                 }
-                _ => {}
             }
         }
         if !adopt.is_empty() {
@@ -412,7 +421,7 @@ impl Slave {
         entries.sort_by_key(|(e, _)| match &e.kind {
             ChangeKind::Present(m) if m.is_dir() => (0u8, e.path.depth(), e.seq),
             ChangeKind::Present(_) => (1u8, e.path.depth(), e.seq),
-            ChangeKind::Deleted => (2u8, usize::MAX - e.path.depth(), e.seq),
+            ChangeKind::Deleted | ChangeKind::Untracked => (2u8, usize::MAX - e.path.depth(), e.seq),
         });
         let mut out = Vec::new();
         for (entry, last_synced) in entries {
@@ -434,7 +443,15 @@ impl Slave {
             return Ok(());
         }
         match entry.kind {
+            ChangeKind::Untracked => {
+                self.untrack_path_local(checkout_id, &entry.path)?;
+                out.extend(self.advance_cycles_to_pending()?);
+            }
             ChangeKind::Present(meta) => {
+                if self.checkout(checkout_id)?.is_ignored(&entry.path, meta.is_dir()) {
+                    if last_synced.is_some() || self.meta(checkout_id, &entry.path)?.is_some() { self.untrack_path_local(checkout_id, &entry.path)?; }
+                    return Ok(());
+                }
                 if entry.seq > 0
                     && last_synced.as_ref().and_then(|r| r.base_seq) == Some(entry.seq)
                 {
@@ -468,6 +485,12 @@ impl Slave {
                 )?);
             }
             ChangeKind::Deleted => {
+                let was_dir = last_synced.as_ref().and_then(|r| r.meta.as_ref()).is_some_and(FileMetadata::is_dir)
+                    || self.meta(checkout_id, &entry.path)?.is_some_and(|m| m.is_dir());
+                if self.checkout(checkout_id)?.is_ignored(&entry.path, was_dir) {
+                    if last_synced.is_some() || self.meta(checkout_id, &entry.path)?.is_some() { self.untrack_path_local(checkout_id, &entry.path)?; }
+                    return Ok(());
+                }
                 if renames.consumed_deletes.contains(&entry.path) {
                     self.clear_pending_under(checkout_id, &entry.path);
                     self.clear_dirty_for_path(checkout_id, &entry.path, false);
@@ -582,10 +605,9 @@ impl Slave {
                 }
                 Ordering::Greater => {
                     let (path, row) = l_iter.next().unwrap();
-                    batch.push((
-                        ChangeEntry { path, seq: 0, kind: ChangeKind::Deleted },
-                        Some(row),
-                    ));
+                    let was_dir = row.meta.as_ref().is_some_and(FileMetadata::is_dir);
+                    let kind = if self.checkout(checkout_id)?.is_ignored(&path, was_dir) { ChangeKind::Untracked } else { ChangeKind::Deleted };
+                    batch.push((ChangeEntry { path, seq: 0, kind }, Some(row)));
                 }
             }
         }
@@ -606,16 +628,19 @@ impl Slave {
 
             // Any remaining local META entry with no LAST_SYNCED row is genuinely new.
             let mut new_local = Vec::new();
+            let ignores = self.checkout(checkout_id)?.observer.ignores_handle();
+            let ig = ignores.read().expect("ignores");
             self.store
                 .begin_read()
                 .map_err(SlaveError::index)?
                 .visit_unsynced_meta(&ck_id, &central, |path, meta| {
-                    if path != central && !is_reserved(&central, &path) {
+                    if path != central && !is_reserved(&central, &path) && !ig.is_ignored(&path, meta.is_dir()) {
                         new_local.push((path, meta.is_dir()));
                     }
                     Ok(())
                 })
                 .map_err(SlaveError::index)?;
+            drop(ig);
             for (path, is_dir) in new_local {
                 if !self.has_structural_cover(checkout_id, &path)
                     && !self.is_path_busy(checkout_id, &path, false)

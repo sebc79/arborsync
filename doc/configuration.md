@@ -43,6 +43,7 @@ max_connections = 100
 max_connection_attempts_per_minute = 60
 # control_socket = "/var/lib/arborsync/control.sock"
 # control_socket_mode = "600"         # octal. Omitted means 600 (owner-only).
+# ignore = [".DS_Store", "._*", "*.swp", "*.swx", "*~", ".~lock.*", "node_modules/", "target/", ".venv/"]
 
 # [tune.hashing]
 # workers = "nproc"                 # or 1–256. Omit the table for this default.
@@ -85,7 +86,7 @@ status_interval_seconds = 5           # 0 disables, max 3600
 # inflight = 4                        # 1–64. Slave only.
 
 checkouts = [
-    { id = "src",  central = "/src",  local = "/opt/projects/src" },
+    { id = "src",  central = "/src",  local = "/opt/projects/src", ignore = ["local-cache/"] },
     { id = "docs", central = "/docs", local = "/opt/projects/docs" },
 ]
 ```
@@ -101,6 +102,15 @@ Required: `slave_id`, `master_addr`, `slave_key_path`, `master_public_keys`, `db
 Reconnect backoff is hardcoded at 1 s, doubling, cap 15 s. `reconnect_initial_ms`, `reconnect_max_ms`, and the `quic_*` keys from older drafts are not parsed.
 
 `max_checkouts_per_slave` must be the same idea on both sides. A slave config longer than the master’s limit is `SubscribeReject`ed; validate locally against the slave’s own copy of the setting as a first check.
+
+## Ignore rules
+
+- **Master (`ignore`)**: Optional top-level array of glob patterns anchored at `central_root`. Omitted, it defaults to `[".DS_Store", "._*", "*.swp", "*.swx", "*~", ".~lock.*"]`. Setting `ignore` explicitly (including `ignore = []`) replaces the defaults. Master sends its authoritative `ignore` list to slaves in `SubscribeAck`.
+- **Slave checkout (`checkouts[].ignore`)**: Optional array (default `[]`) of additional local-only patterns anchored at that checkout's `local` root. Paths ignored only on a slave checkout are never indexed, pushed, pulled, or deleted locally, while remaining synced on master and other slaves.
+- **Pattern syntax**: Trailing `/` matches directories (and everything inside them); leading `/` anchors at root; `*` matches 0+ chars in one segment, `?` matches 1 char, `**` matches 0+ segments; `!` is literal (no negation).
+- **Recommended patterns**: For code trees, add `"node_modules/"`, `"target/"`, and `".venv/"`.
+- **`.git` warning**: `.git/` is **not** ignored by default. Only use a `.git` repository on one machine at a time, or add `".git/"` to `ignore` to avoid concurrent metadata corruption across machines.
+- **Becoming ignored / un-ignored**: Adding a pattern never deletes existing files on disk anywhere; previously tracked rows are untracked (`ChangeKind::Untracked`). Removing a pattern triggers a rescan so files sync again as normal creates.
 
 ## Tune
 
@@ -124,7 +134,7 @@ Both knobs apply on SIGHUP. Hash admission and leftover `kick` read `Loaded*` af
 
 ## Reload (SIGHUP)
 
-**Applied live:** `log_level`, `max_connection_attempts_per_minute`, `max_connections` (affects new accepts), `max_checkouts_per_slave` (enforced on the next `Subscribe`), `[[slaves]]` (add/remove rows, change `allowed_prefixes`, add/remove rotation keys — updates the live TLS `PeerAllowlist`), slave `master_public_keys`, slave `checkouts` (add/remove per `spec.md` §3), debounce, rescan, and status intervals (the next window uses the new value), `[tune.hashing].workers`, and slave `[tune.fulfill_parked].inflight`. Watcher restart is only for debounce or rescan. A status interval change is read on the next tick. A worker or inflight change is read on the next hash admission or leftover `kick`.
+**Applied live:** `log_level`, `ignore` (master untracks newly ignored paths, rescans if patterns were removed, and drops connected sessions so slaves pick up the updated `SubscribeAck.ignore`; slave checkout `ignore` untracks newly ignored rows locally and re-subscribes if patterns were removed), `max_connection_attempts_per_minute`, `max_connections` (affects new accepts), `max_checkouts_per_slave` (enforced on the next `Subscribe`), `[[slaves]]` (add/remove rows, change `allowed_prefixes`, add/remove rotation keys — updates the live TLS `PeerAllowlist`), slave `master_public_keys`, slave `checkouts` (add/remove per `spec.md` §3), debounce, rescan, and status intervals (the next window uses the new value), `[tune.hashing].workers`, and slave `[tune.fulfill_parked].inflight`. Watcher restart is only for debounce or rescan. A status interval change is read on the next tick. A worker or inflight change is read on the next hash admission or leftover `kick`.
 
 **Requires restart:** `listen_addr`, `transport`, `db_path`, `central_root`, `master_addr`, `*_key_path`, `control_socket`, `control_socket_mode`, and slave `slave_id`.
 

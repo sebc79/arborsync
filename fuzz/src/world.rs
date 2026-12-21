@@ -383,6 +383,7 @@ impl World {
             max_connection_attempts_per_minute: 60,
             control_socket: None,
             control_socket_mode: None,
+            ignore: Vec::new(),
             slaves: acls,
             tune: TuneSpec::default(),
         };
@@ -836,6 +837,7 @@ impl World {
                 id: "src".into(),
                 central: draft.central.clone(),
                 local: draft.checkout.to_string_lossy().into_owned(),
+                ignore: Vec::new(),
             }],
             tune: TuneSpec::default(),
         };

@@ -7,12 +7,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 use std::time::SystemTime;
 
 use crate::apply;
-use crate::config::{ConfigError, LoadedSlave, ReloadError, SlaveReload};
+use crate::config::{ConfigError, LoadedCheckout, LoadedSlave, ReloadError, SlaveReload};
 use crate::hash::{ContentHash, FileNode};
 use crate::hashing::{HashKey, HashNeed};
+use crate::ignore::{CombinedIgnores, IgnoreRules};
 use crate::index;
 use crate::merkle::file_node;
 use crate::meta::{self, EntryKind, FileMetadata, Observation};
@@ -242,30 +244,18 @@ pub(super) struct Checkout {
 }
 
 impl Checkout {
-    fn new(id: CheckoutId, central: CanonicalPath, local: PathBuf, master_epoch: u64, synced_seq: u64) -> Self {
-        let case_insensitive = is_case_insensitive_path(&local);
-        let (conflict_count, recent_conflicts) = scan_conflicts_dir(&local);
-        let observer = Observer::checkout(local.clone(), id.clone(), central.clone());
+    fn new(loaded: &LoadedCheckout, local: PathBuf, master_epoch: u64, synced_seq: u64) -> Self {
+        let (id, central) = (loaded.id().clone(), loaded.central().clone());
+        let (case_insensitive, (conflict_count, recent_conflicts)) = (is_case_insensitive_path(&local), scan_conflicts_dir(&local));
+        let ignores = Arc::new(RwLock::new(CombinedIgnores::new(IgnoreRules::defaults(), loaded.ignores().clone(), central.clone())));
+        let observer = Observer::checkout(local.clone(), id.clone(), central.clone(), ignores);
         Self {
-            id,
-            central,
-            local,
-            case_insensitive,
-            master_epoch,
-            synced_seq,
-            known_master_seq: 0,
-            catchup: Catchup::Idle,
-            verify: Verify::Idle,
-            plan_gate: PlanGate::Live,
-            cycle: CheckoutCycle::default(),
-            observer,
-            catchup_trash: HashMap::new(),
-            conflict_count,
-            recent_conflicts,
-            last_catchup_at: None,
-            catchup_completions: 0,
+            id, central, local, case_insensitive, master_epoch, synced_seq, known_master_seq: 0,
+            catchup: Catchup::Idle, verify: Verify::Idle, plan_gate: PlanGate::Live, cycle: CheckoutCycle::default(),
+            observer, catchup_trash: HashMap::new(), conflict_count, recent_conflicts, last_catchup_at: None, catchup_completions: 0,
         }
     }
+    pub(super) fn is_ignored(&self, path: &CanonicalPath, is_dir: bool) -> bool { self.observer.is_ignored(path, is_dir) }
 
     pub(super) fn is_active(&self) -> bool {
         self.cycle.is_active() || self.observer.has_in_flight_hashes()
@@ -375,7 +365,7 @@ impl Slave {
             let (master_epoch, synced_seq) = store.synced_state(loaded.id()).map_err(SlaveError::index)?;
             checkouts.insert(
                 loaded.id().as_str().to_string(),
-                Checkout::new(loaded.id().clone(), loaded.central().clone(), local, master_epoch, synced_seq),
+                Checkout::new(loaded, local, master_epoch, synced_seq),
             );
         }
         reject_resolved_overlap(&checkouts)?;
@@ -397,6 +387,7 @@ impl Slave {
         };
         if !safe_mode {
             for id in slave.sorted_checkout_ids() {
+                slave.untrack_ignored_local(&id)?;
                 let ck = slave.checkout(&id)?.id.clone();
                 let has_saved = slave
                     .store
@@ -525,12 +516,23 @@ impl Slave {
             }
         }
 
+        let ck_ref = self.checkout(checkout_id)?;
+        let is_untracked = |path: &CanonicalPath| {
+            let remote = changes_by_path.get(path).copied();
+            remote.is_some_and(|e| e.kind == ChangeKind::Untracked) || ck_ref.is_ignored(path, {
+                remote.and_then(|e| match &e.kind { ChangeKind::Present(m) => Some(m.is_dir()), _ => None })
+                    .or_else(|| live_map.get(path).map(FileMetadata::is_dir))
+                    .or_else(|| last_synced_rows.get(path).and_then(|r| r.meta.as_ref()).map(FileMetadata::is_dir))
+                    .unwrap_or(false)
+            })
+        };
+
         let deleted_dirs: Vec<CanonicalPath> = last_synced_rows
             .keys()
             .chain(std::iter::once(&central))
             .filter(|path| {
-                let remote = changes_by_path.get(*path).copied();
-                let deleted = match remote {
+                if is_untracked(path) { return false; }
+                let deleted = match changes_by_path.get(*path).copied() {
                     Some(e) => e.kind == ChangeKind::Deleted,
                     None => is_snapshot && last_synced_rows.contains_key(*path),
                 };
@@ -550,7 +552,7 @@ impl Slave {
         let mut entries = Vec::new();
         let mut fingerprints = BTreeMap::new();
         for path in all_paths {
-            if is_reserved(&central, &path) {
+            if is_reserved(&central, &path) || is_untracked(&path) {
                 continue;
             }
             let live = live_map.get(&path);
@@ -731,74 +733,29 @@ impl Slave {
         }
     }
 
-    pub fn slave_id(&self) -> &str {
-        self.cfg.slave_id()
-    }
-
-    pub fn tune(&self) -> &Tune {
-        self.cfg.tune()
-    }
-
-    pub fn has_checkout(&self, id: &str) -> bool {
-        self.checkouts.contains_key(id)
-    }
-
-    pub fn checkout_local(&self, id: &str) -> Option<&std::path::Path> {
-        self.checkouts.get(id).map(|c| c.local.as_path())
-    }
-
-    pub fn storage(&self) -> RedbStorage {
-        self.store.clone()
-    }
-
-    pub fn checkout_case_insensitive(&self, id: &str) -> Option<bool> {
-        self.checkouts.get(id).map(|c| c.case_insensitive)
-    }
+    pub fn slave_id(&self) -> &str { self.cfg.slave_id() }
+    pub fn tune(&self) -> &Tune { self.cfg.tune() }
+    pub fn has_checkout(&self, id: &str) -> bool { self.checkouts.contains_key(id) }
+    pub fn checkout_local(&self, id: &str) -> Option<&std::path::Path> { self.checkouts.get(id).map(|c| c.local.as_path()) }
+    pub fn storage(&self) -> RedbStorage { self.store.clone() }
+    pub fn checkout_case_insensitive(&self, id: &str) -> Option<bool> { self.checkouts.get(id).map(|c| c.case_insensitive) }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn set_checkout_case_insensitive(
-        &mut self,
-        id: &str,
-        case_insensitive: bool,
-    ) -> Result<(), SlaveError> {
-        let checkout = self
-            .checkouts
-            .get_mut(id)
-            .ok_or_else(|| SlaveError::UnknownCheckout(id.into()))?;
+    pub fn set_checkout_case_insensitive(&mut self, id: &str, case_insensitive: bool) -> Result<(), SlaveError> {
+        let checkout = self.checkouts.get_mut(id).ok_or_else(|| SlaveError::UnknownCheckout(id.into()))?;
         checkout.case_insensitive = case_insensitive;
         Ok(())
     }
 
-    pub fn master_addr(&self) -> &str {
-        self.cfg.master_addr()
+    pub fn master_addr(&self) -> &str { self.cfg.master_addr() }
+    pub fn transport(&self) -> crate::config::TransportKind { self.cfg.transport() }
+    pub fn pins_master(&self) -> &[[u8; 32]] { self.cfg.pins_master() }
+    pub fn watched_checkouts(&self) -> Vec<(String, PathBuf, CanonicalPath, Arc<RwLock<CombinedIgnores>>)> {
+        self.checkouts.iter().map(|(id, ck)| (id.clone(), ck.local.clone(), ck.central.clone(), ck.observer.ignores_handle())).collect()
     }
-
-    pub fn transport(&self) -> crate::config::TransportKind {
-        self.cfg.transport()
-    }
-
-    pub fn pins_master(&self) -> &[[u8; 32]] {
-        self.cfg.pins_master()
-    }
-
-    pub fn watched_checkouts(&self) -> Vec<(String, PathBuf, CanonicalPath)> {
-        self.checkouts
-            .iter()
-            .map(|(id, checkout)| (id.clone(), checkout.local.clone(), checkout.central.clone()))
-            .collect()
-    }
-
-    pub fn watcher_debounce_ms(&self) -> u64 {
-        self.cfg.watcher_debounce_ms()
-    }
-
-    pub fn rescan_interval_seconds(&self) -> u64 {
-        self.cfg.rescan_interval_seconds()
-    }
-
-    pub fn status_interval_seconds(&self) -> u64 {
-        self.cfg.status_interval_seconds()
-    }
+    pub fn watcher_debounce_ms(&self) -> u64 { self.cfg.watcher_debounce_ms() }
+    pub fn rescan_interval_seconds(&self) -> u64 { self.cfg.rescan_interval_seconds() }
+    pub fn status_interval_seconds(&self) -> u64 { self.cfg.status_interval_seconds() }
 
     pub fn status_snapshot(&self, link: LinkState) -> SlaveStatus {
         let pending_dl: usize = self.pending_downloads.values().map(|d| d.waiters.len()).sum();
@@ -833,21 +790,11 @@ impl Slave {
         status
     }
 
-    pub fn control_socket(&self) -> &std::path::Path {
-        self.cfg.control_socket()
-    }
-
-    pub fn path_snapshot(
-        &self,
-        checkout_id: &str,
-        path: &CanonicalPath,
-    ) -> Result<crate::control::PathIndexSnapshot, SlaveError> {
+    pub fn control_socket(&self) -> &std::path::Path { self.cfg.control_socket() }
+    pub fn control_socket_mode(&self) -> u32 { self.cfg.control_socket_mode() }
+    pub fn path_snapshot(&self, checkout_id: &str, path: &CanonicalPath) -> Result<crate::control::PathIndexSnapshot, SlaveError> {
         let ck = self.checkout(checkout_id)?.id.clone();
         crate::control::PathIndexSnapshot::read(&self.store, &ck, path).map_err(SlaveError::index)
-    }
-
-    pub fn control_socket_mode(&self) -> u32 {
-        self.cfg.control_socket_mode()
     }
 
     fn write_index(
@@ -943,7 +890,7 @@ impl Slave {
             let local = fs::canonicalize(&configured).map_err(SlaveError::io(&configured))?;
             next_locals.insert(id.clone(), local.clone());
             let (master_epoch, synced_seq) = self.store.synced_state(loaded.id()).map_err(SlaveError::index)?;
-            added.push((id.clone(), Checkout::new(loaded.id().clone(), loaded.central().clone(), local, master_epoch, synced_seq)));
+            added.push((id.clone(), Checkout::new(loaded, local, master_epoch, synced_seq)));
         }
         reject_resolved_locals(&next_locals)?;
         for (_, checkout) in &added {
@@ -964,8 +911,24 @@ impl Slave {
             self.checkouts.insert(id, checkout);
         }
 
+        let changed_ignores: Vec<_> = next.checkouts().iter().filter_map(|next_ck| {
+            let id = next_ck.id().as_str();
+            let old_ck = self.cfg.checkout(id)?;
+            (old_ck.ignore_patterns() != next_ck.ignore_patterns() && !plan.added.iter().any(|a| a == id))
+                .then(|| (id.to_owned(), next_ck.ignores().clone(), old_ck.ignore_patterns().iter().any(|p| !next_ck.ignore_patterns().contains(p))))
+        }).collect();
         let pins_changed = self.cfg.pins_master() != next.pins_master();
         self.cfg = next;
+        for (id, local_ig, removed) in changed_ignores {
+            if let Some(ck) = self.checkouts.get_mut(&id) {
+                ck.observer.set_local_ignores(local_ig);
+                if removed {
+                    ck.synced_seq = 0;
+                    self.store.set_synced_state(&ck.id, ck.master_epoch, 0).map_err(SlaveError::index)?;
+                }
+            }
+            if !self.safe_mode { self.untrack_ignored_local(&id)?; }
+        }
         if plan.resubscribe || pins_changed {
             self.denied_centrals.clear();
             self.reset_session_state();
@@ -1005,8 +968,8 @@ impl Slave {
 
     fn step_message_inner(&mut self, msg: ProtocolMessage) -> Result<SlaveStep, SlaveError> {
         match msg {
-            ProtocolMessage::SubscribeAck { master_seq, master_epoch, .. } => {
-                Ok(SlaveStep::Reply(Reply::Send(self.on_subscribe_ack(master_seq, master_epoch)?)))
+            ProtocolMessage::SubscribeAck { master_seq, master_epoch, ignore, .. } => {
+                Ok(SlaveStep::Reply(Reply::Send(self.on_subscribe_ack(master_seq, master_epoch, ignore)?)))
             }
             ProtocolMessage::ChangesAvailable { master_seq } => {
                 Ok(SlaveStep::Reply(Reply::Send(self.on_changes_available(master_seq)?)))
@@ -1786,6 +1749,29 @@ impl Slave {
         self.purge_deleted_index(checkout_id, path, had_old || indexed.is_some())
     }
 
+    pub(super) fn untrack_path_local(&mut self, checkout_id: &str, path: &CanonicalPath) -> Result<(), SlaveError> {
+        let (ck, central) = self.checkout_id_central(checkout_id)?;
+        if path == &central { return Ok(()); }
+        self.clear_pending_under(checkout_id, path);
+        self.clear_dirty_for_path(checkout_id, path, false);
+        self.write_index(&ck, path, None, index::LastSynced::Untrack)
+    }
+
+    pub(super) fn untrack_ignored_local(&mut self, checkout_id: &str) -> Result<(), SlaveError> {
+        let (ck_id, central) = self.checkout_id_central(checkout_id)?;
+        let txn = self.store.begin_read().map_err(SlaveError::index)?;
+        let items: Vec<_> = txn.range_meta(&ck_id, &central).map_err(SlaveError::index)?.into_iter().map(|(p, m)| (p, m.is_dir()))
+            .chain(txn.range_last_synced(&ck_id, &central).map_err(SlaveError::index)?.into_iter()
+                .map(|(p, r)| (p, r.meta.as_ref().is_some_and(FileMetadata::is_dir))))
+            .collect();
+        drop(txn);
+        let roots = self.checkout(checkout_id)?.observer.ignores_handle().read().expect("ignores").ignored_roots(&central, items);
+        if roots.is_empty() { return Ok(()); }
+        for (p, _) in &roots { self.clear_pending_under(checkout_id, p); self.clear_dirty_for_path(checkout_id, p, false); }
+        let changes: Vec<_> = roots.iter().map(|(path, _)| index::LeafChange { path, meta: None, last_synced: index::LastSynced::Untrack }).collect();
+        self.write_indexes_with_stats(&ck_id, changes, |_| None)
+    }
+
     pub(super) fn purge_deleted_index(
         &mut self,
         checkout_id: &str,
@@ -2034,43 +2020,20 @@ impl Slave {
         ids.sort();
         ids
     }
-
-    fn checkout_target(
-        &self,
-        checkout_id: &str,
-        path: &CanonicalPath,
-    ) -> Result<(PathBuf, CanonicalPath), SlaveError> {
-        let checkout = self.checkout(checkout_id)?;
-        Ok((
-            checkout.local.clone(),
-            strip_central(&checkout.central, path)?,
-        ))
+    fn checkout_target(&self, checkout_id: &str, path: &CanonicalPath) -> Result<(PathBuf, CanonicalPath), SlaveError> {
+        let ck = self.checkout(checkout_id)?;
+        Ok((ck.local.clone(), strip_central(&ck.central, path)?))
     }
-
-    fn checkout_id_central(
-        &self,
-        checkout_id: &str,
-    ) -> Result<(CheckoutId, CanonicalPath), SlaveError> {
-        let checkout = self.checkout(checkout_id)?;
-        Ok((checkout.id.clone(), checkout.central.clone()))
+    fn checkout_id_central(&self, checkout_id: &str) -> Result<(CheckoutId, CanonicalPath), SlaveError> {
+        let ck = self.checkout(checkout_id)?;
+        Ok((ck.id.clone(), ck.central.clone()))
     }
-
-    fn checkout_info(
-        &self,
-        checkout_id: &str,
-    ) -> Result<(CheckoutId, PathBuf, CanonicalPath), SlaveError> {
-        let checkout = self.checkout(checkout_id)?;
-        Ok((
-            checkout.id.clone(),
-            checkout.local.clone(),
-            checkout.central.clone(),
-        ))
+    fn checkout_info(&self, checkout_id: &str) -> Result<(CheckoutId, PathBuf, CanonicalPath), SlaveError> {
+        let ck = self.checkout(checkout_id)?;
+        Ok((ck.id.clone(), ck.local.clone(), ck.central.clone()))
     }
-
     fn checkout(&self, id: &str) -> Result<&Checkout, SlaveError> {
-        self.checkouts
-            .get(id)
-            .ok_or_else(|| SlaveError::UnknownCheckout(id.into()))
+        self.checkouts.get(id).ok_or_else(|| SlaveError::UnknownCheckout(id.into()))
     }
 }
 

@@ -10,6 +10,7 @@ pub mod config;
 pub mod control;
 pub mod hash;
 pub mod hashing;
+pub mod ignore;
 pub mod keys;
 pub mod master;
 pub mod merkle;
@@ -36,6 +37,7 @@ pub use config::{
 };
 pub use hash::{ContentHash, DirNode, FileNode, SubtreeRoot};
 pub use hashing::{HashDone, HashKey, HashNeed, HashOutcome, HashPlan};
+pub use ignore::{CombinedIgnores, DEFAULT_IGNORES, IgnoreRules};
 pub use keys::{
     KeyError, format_hex_key, parse_hex_key, public_from_secret, read_static_key, write_static_key,
 };

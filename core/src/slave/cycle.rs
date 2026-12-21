@@ -231,6 +231,9 @@ impl Slave {
                 LocalEvent::Changed(p) | LocalEvent::Removed(p) => (p, DirtyMode::CHANGED),
                 LocalEvent::Metadata(p) => (p, DirtyMode::METADATA),
             };
+            if self.checkout(checkout_id)?.is_ignored(&path, false) {
+                continue;
+            }
             self.mark_dirty(checkout_id, path, mode);
             count += 1;
         }

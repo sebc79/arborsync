@@ -211,6 +211,7 @@ async fn subscribe_over_tls_acks_pinned_slave(kind: TransportKind) {
             id: "src".into(),
             central: "/src".into(),
             local: local.to_string_lossy().into_owned(),
+            ignore: Vec::new(),
         }],
         vec![format_hex_key(&master_pub)],
     );
@@ -251,6 +252,7 @@ async fn subscribe_over_tls_acks_pinned_slave(kind: TransportKind) {
             checkouts,
             master_seq,
             master_epoch,
+            ignore,
         }) => {
             assert_eq!(checkouts.len(), 1);
             assert_eq!(checkouts[0].id, "src");
@@ -261,6 +263,7 @@ async fn subscribe_over_tls_acks_pinned_slave(kind: TransportKind) {
                     checkouts,
                     master_seq,
                     master_epoch,
+                    ignore,
                 },
             )
             .await

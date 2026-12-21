@@ -497,6 +497,7 @@ pub fn alice_slave(sandbox: &SyncSandbox, bodies: MemoryContent) -> TestSlave {
             id: "src".into(),
             central: "/src".into(),
             local: local.to_string_lossy().into_owned(),
+            ignore: Vec::new(),
         }],
         vec![format_hex_key(&MASTER_PIN)],
     );
@@ -515,11 +516,13 @@ pub fn backup_slave(sandbox: &SyncSandbox, bodies: MemoryContent) -> TestSlave {
                 id: "src".into(),
                 central: "/src".into(),
                 local: overlap.src.to_string_lossy().into_owned(),
+                ignore: Vec::new(),
             },
             CheckoutConfig {
                 id: "bak".into(),
                 central: "/".into(),
                 local: overlap.bak.to_string_lossy().into_owned(),
+                ignore: Vec::new(),
             },
         ],
         vec![format_hex_key(&MASTER_PIN)],
@@ -732,6 +735,7 @@ impl SyncSandbox {
             max_connection_attempts_per_minute: 60,
             control_socket: None,
             control_socket_mode: None,
+            ignore: crate::ignore::DEFAULT_IGNORES.iter().map(|s| (*s).into()).collect(),
             slaves,
             tune: TuneSpec::default(),
         };
@@ -777,6 +781,7 @@ impl SyncSandbox {
                 id: (*id).into(),
                 central: (*central).into(),
                 local: local.to_string_lossy().into_owned(),
+                ignore: Vec::new(),
             })
             .collect();
         self.write_slave_config(slave_id, cfgs, vec![format_hex_key(&MASTER_PIN)])
@@ -1035,6 +1040,7 @@ pub fn subscribe_ack(checkouts: &[(&str, &str, SubtreeRoot)]) -> ProtocolMessage
             .collect(),
         master_seq: 0,
         master_epoch: 1,
+        ignore: crate::ignore::DEFAULT_IGNORES.iter().map(|s| (*s).into()).collect(),
     }
 }
 

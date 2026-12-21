@@ -17,7 +17,7 @@ use crate::protocol::{ChangeEntry, ChangeKind};
 
 /// Layout of stored index rows. Bumped when any row encoding or table invariant changes.
 /// On mismatch, `RedbStorage::open` drops and recreates all tables cleanly.
-pub const META_SCHEMA_VERSION: u16 = 8;
+pub const META_SCHEMA_VERSION: u16 = 9;
 
 /// Maximum time (7 days) a tombstone is retained for offline/lagging slaves before
 /// age-cap GC reclaims it and advances `oldest_retained_seq`.
@@ -222,6 +222,7 @@ impl RedbStorage {
             let expected = META_SCHEMA_VERSION.to_le_bytes();
             txn.open_table(META)?.first()?.is_some_and(|(_, v)| v.value().get(..2) != Some(expected.as_slice()))
                 || txn.open_table(SYNCED_SEQ)?.first()?.is_some_and(|(_, v)| v.value().len() != 16)
+                || txn.open_table(TOMBSTONES)?.first()?.is_some_and(|(_, v)| v.value().len() != 9)
         };
         if needs_rebuild {
             log::warn!(
@@ -239,25 +240,10 @@ impl RedbStorage {
         Ok(())
     }
 
-    pub fn begin_read(&self) -> Result<RedbReadTxn, RedbStoreError> {
-        Ok(RedbReadTxn::new(self.db.begin_read()?))
-    }
-
-    pub fn get_fsevents_cursor(&self, ck: &CheckoutId) -> Result<Option<u64>, RedbStoreError> {
-        self.read_opt_u64_table(FSEVENTS_CURSORS, ck.as_str().as_bytes())
-    }
-
-    pub fn set_fsevents_cursor(
-        &self,
-        ck: &CheckoutId,
-        event_id: u64,
-    ) -> Result<(), RedbStoreError> {
-        self.write_raw(FSEVENTS_CURSORS, ck.as_str().as_bytes(), Some(&event_id.to_le_bytes()))
-    }
-
-    pub fn clear_fsevents_cursor(&self, ck: &CheckoutId) -> Result<(), RedbStoreError> {
-        self.write_raw(FSEVENTS_CURSORS, ck.as_str().as_bytes(), None)
-    }
+    pub fn begin_read(&self) -> Result<RedbReadTxn, RedbStoreError> { Ok(RedbReadTxn::new(self.db.begin_read()?)) }
+    pub fn get_fsevents_cursor(&self, ck: &CheckoutId) -> Result<Option<u64>, RedbStoreError> { self.read_opt_u64_table(FSEVENTS_CURSORS, ck.as_str().as_bytes()) }
+    pub fn set_fsevents_cursor(&self, ck: &CheckoutId, event_id: u64) -> Result<(), RedbStoreError> { self.write_raw(FSEVENTS_CURSORS, ck.as_str().as_bytes(), Some(&event_id.to_le_bytes())) }
+    pub fn clear_fsevents_cursor(&self, ck: &CheckoutId) -> Result<(), RedbStoreError> { self.write_raw(FSEVENTS_CURSORS, ck.as_str().as_bytes(), None) }
 
     fn read_opt_u64_table(
         &self,
@@ -293,81 +279,15 @@ impl RedbStorage {
         Ok(())
     }
 
-    pub fn get_meta(
-        &self,
-        ck: &CheckoutId,
-        path: &CanonicalPath,
-    ) -> Result<Option<FileMetadata>, RedbStoreError> {
-        self.begin_read()?.get_meta(ck, path)
-    }
-
-    pub fn get_meta_row(
-        &self,
-        ck: &CheckoutId,
-        path: &CanonicalPath,
-    ) -> Result<Option<MetaRow>, RedbStoreError> {
-        self.begin_read()?.get_meta_row(ck, path)
-    }
-
-    pub fn get_dir_node(
-        &self,
-        ck: &CheckoutId,
-        path: &CanonicalPath,
-    ) -> Result<Option<DirNode>, RedbStoreError> {
-        self.begin_read()?.get_dir_node(ck, path)
-    }
-
-    pub fn get_last_synced(
-        &self,
-        ck: &CheckoutId,
-        path: &CanonicalPath,
-    ) -> Result<Option<FileNode>, RedbStoreError> {
-        Ok(self
-            .begin_read()?
-            .get_last_synced_row(ck, path)?
-            .map(|row| row.node))
-    }
-
-    pub fn get_last_synced_content(
-        &self,
-        ck: &CheckoutId,
-        path: &CanonicalPath,
-    ) -> Result<Option<ContentHash>, RedbStoreError> {
-        Ok(self
-            .begin_read()?
-            .get_last_synced_row(ck, path)?
-            .and_then(|row| row.content_hash))
-    }
-
-    pub fn range_meta(
-        &self,
-        ck: &CheckoutId,
-        prefix: &CanonicalPath,
-    ) -> Result<Vec<(CanonicalPath, FileMetadata)>, RedbStoreError> {
-        self.begin_read()?.range_meta(ck, prefix)
-    }
-
-    pub fn range_dir_nodes(
-        &self,
-        ck: &CheckoutId,
-        prefix: &CanonicalPath,
-    ) -> Result<Vec<(CanonicalPath, DirNode)>, RedbStoreError> {
-        self.begin_read()?.range_dir_nodes(ck, prefix)
-    }
-
-    pub fn range_last_synced(
-        &self,
-        ck: &CheckoutId,
-        prefix: &CanonicalPath,
-    ) -> Result<Vec<(CanonicalPath, LastSyncedRow)>, RedbStoreError> {
-        self.begin_read()?.range_last_synced(ck, prefix)
-    }
-
-    pub fn begin_write(&self) -> Result<RedbWriteTxn, RedbStoreError> {
-        Ok(RedbWriteTxn {
-            txn: self.db.begin_write()?,
-        })
-    }
+    pub fn get_meta(&self, ck: &CheckoutId, path: &CanonicalPath) -> Result<Option<FileMetadata>, RedbStoreError> { self.begin_read()?.get_meta(ck, path) }
+    pub fn get_meta_row(&self, ck: &CheckoutId, path: &CanonicalPath) -> Result<Option<MetaRow>, RedbStoreError> { self.begin_read()?.get_meta_row(ck, path) }
+    pub fn get_dir_node(&self, ck: &CheckoutId, path: &CanonicalPath) -> Result<Option<DirNode>, RedbStoreError> { self.begin_read()?.get_dir_node(ck, path) }
+    pub fn get_last_synced(&self, ck: &CheckoutId, path: &CanonicalPath) -> Result<Option<FileNode>, RedbStoreError> { Ok(self.begin_read()?.get_last_synced_row(ck, path)?.map(|r| r.node)) }
+    pub fn get_last_synced_content(&self, ck: &CheckoutId, path: &CanonicalPath) -> Result<Option<ContentHash>, RedbStoreError> { Ok(self.begin_read()?.get_last_synced_row(ck, path)?.and_then(|r| r.content_hash)) }
+    pub fn range_meta(&self, ck: &CheckoutId, prefix: &CanonicalPath) -> Result<Vec<(CanonicalPath, FileMetadata)>, RedbStoreError> { self.begin_read()?.range_meta(ck, prefix) }
+    pub fn range_dir_nodes(&self, ck: &CheckoutId, prefix: &CanonicalPath) -> Result<Vec<(CanonicalPath, DirNode)>, RedbStoreError> { self.begin_read()?.range_dir_nodes(ck, prefix) }
+    pub fn range_last_synced(&self, ck: &CheckoutId, prefix: &CanonicalPath) -> Result<Vec<(CanonicalPath, LastSyncedRow)>, RedbStoreError> { self.begin_read()?.range_last_synced(ck, prefix) }
+    pub fn begin_write(&self) -> Result<RedbWriteTxn, RedbStoreError> { Ok(RedbWriteTxn { txn: self.db.begin_write()? }) }
 
     /// Execute a write batch inside a single write transaction, reusing open table handles
     /// across all writes and closing them before committing.
@@ -399,20 +319,14 @@ impl RedbStorage {
         Ok(())
     }
 
-    pub fn master_seq(&self) -> Result<u64, RedbStoreError> {
-        Ok(self.read_opt_u64_table(MASTER_SEQ, MASTER_SEQ_KEY)?.unwrap_or(0))
-    }
-
-    pub fn master_epoch(&self) -> Result<u64, RedbStoreError> {
-        Ok(self.read_opt_u64_table(MASTER_SEQ, MASTER_EPOCH_KEY)?.unwrap_or(0))
-    }
-
-    pub fn entry_seq(&self, path: &CanonicalPath) -> Result<Option<u64>, RedbStoreError> {
-        self.read_opt_u64_table(ENTRY_SEQ, path.as_str().as_bytes())
-    }
+    pub fn master_seq(&self) -> Result<u64, RedbStoreError> { Ok(self.read_opt_u64_table(MASTER_SEQ, MASTER_SEQ_KEY)?.unwrap_or(0)) }
+    pub fn master_epoch(&self) -> Result<u64, RedbStoreError> { Ok(self.read_opt_u64_table(MASTER_SEQ, MASTER_EPOCH_KEY)?.unwrap_or(0)) }
+    pub fn entry_seq(&self, path: &CanonicalPath) -> Result<Option<u64>, RedbStoreError> { self.read_opt_u64_table(ENTRY_SEQ, path.as_str().as_bytes()) }
 
     pub fn tombstone_seq(&self, path: &CanonicalPath) -> Result<Option<u64>, RedbStoreError> {
-        self.read_opt_u64_table(TOMBSTONES, path.as_str().as_bytes())
+        let txn = self.db.begin_read()?;
+        let Some(table) = open_opt_table(&txn, TOMBSTONES)? else { return Ok(None); };
+        table.get(path.as_str().as_bytes())?.map(|g| Ok(decode_tombstone(g.value())?.0)).transpose()
     }
 
     /// Read a consistent MVCC byte-capped page of changes under `prefix`.
@@ -496,8 +410,8 @@ impl RedbStorage {
                     get_row_from_table(&meta_table, &master_ck, &path, decode_meta)?
                 {
                     ChangeKind::Present(meta)
-                } else if tombstones_table.get(path.as_str().as_bytes())?.is_some() {
-                    ChangeKind::Deleted
+                } else if let Some(guard) = tombstones_table.get(path.as_str().as_bytes())? {
+                    if decode_tombstone(guard.value())?.1 { ChangeKind::Untracked } else { ChangeKind::Deleted }
                 } else {
                     scanned_seq = seq;
                     continue;
@@ -1014,7 +928,8 @@ impl<'txn> RedbWriteBatch<'txn> {
         open_write_table(self.txn, &mut self.content_index, CONTENT_INDEX)
     }
 
-    fn record_master_change(&mut self, path: &CanonicalPath, live: bool) -> Result<u64, RedbStoreError> {
+    /// `tombstone = None` for live writes, `Some(false)` for delete, `Some(true)` for untracked.
+    fn record_master_change(&mut self, path: &CanonicalPath, tombstone: Option<bool>) -> Result<u64, RedbStoreError> {
         let seq = {
             let table = self.master_seq_table()?;
             let next = read_u64_key(table, MASTER_SEQ_KEY)?.saturating_add(1);
@@ -1022,28 +937,28 @@ impl<'txn> RedbWriteBatch<'txn> {
             next
         };
         let p = path.as_str().as_bytes();
-        let prev_live = if live {
+        let prev_live = if tombstone.is_none() {
             self.entry_seq_table()?.insert(p, seq.to_le_bytes().as_slice())?
         } else {
             self.entry_seq_table()?.remove(p)?
         }
         .map(|g| decode_u64_le(g.value()))
         .transpose()?;
-        let prev_tomb = if live {
-            self.tombstones_table()?.remove(p)?
-        } else {
-            self.tombstones_table()?.insert(p, seq.to_le_bytes().as_slice())?
+        let prev_tomb = match tombstone {
+            None => self.tombstones_table()?.remove(p)?,
+            Some(untracked) => {
+                let raw = encode_tombstone(seq, untracked);
+                self.tombstones_table()?.insert(p, raw.as_slice())?
+            }
         }
-        .map(|g| decode_u64_le(g.value()))
+        .map(|g| Ok::<_, RedbStoreError>(decode_tombstone(g.value())?.0))
         .transpose()?;
         if let Some(old_tomb) = prev_tomb {
-            self.tombstones_by_seq_table()?
-                .remove(old_tomb.to_be_bytes().as_slice())?;
+            self.tombstones_by_seq_table()?.remove(old_tomb.to_be_bytes().as_slice())?;
         }
-        if !live {
+        if tombstone.is_some() {
             let val = encode_tombstone_by_seq(now_wall_secs(), p);
-            self.tombstones_by_seq_table()?
-                .insert(seq.to_be_bytes().as_slice(), val.as_slice())?;
+            self.tombstones_by_seq_table()?.insert(seq.to_be_bytes().as_slice(), val.as_slice())?;
         }
         let change_log = self.change_log_table()?;
         for old_seq in prev_live.into_iter().chain(prev_tomb) {
@@ -1168,7 +1083,7 @@ impl<'txn> RedbWriteBatch<'txn> {
                 .insert(ckey.as_slice(), val.as_slice())?;
         }
         if ck.as_str().is_empty() {
-            self.record_master_change(path, true)?;
+            self.record_master_change(path, None)?;
         }
         Ok(())
     }
@@ -1185,16 +1100,16 @@ impl<'txn> RedbWriteBatch<'txn> {
             self.children_table()?.remove(ckey.as_slice())?;
         }
         if ck.as_str().is_empty() && existed {
-            self.record_master_change(path, false)?;
+            self.record_master_change(path, Some(false))?;
         }
         Ok(())
     }
 
-    pub fn del_meta_prefix(
-        &mut self,
-        ck: &CheckoutId,
-        prefix: &CanonicalPath,
-    ) -> Result<(), RedbStoreError> {
+    pub fn del_meta_prefix(&mut self, ck: &CheckoutId, prefix: &CanonicalPath) -> Result<(), RedbStoreError> {
+        self.remove_meta_prefix(ck, prefix, false)
+    }
+
+    fn remove_meta_prefix(&mut self, ck: &CheckoutId, prefix: &CanonicalPath, untracked: bool) -> Result<(), RedbStoreError> {
         let deleted_rows = collect_prefix(self.meta_table()?, ck, prefix, decode_meta)?;
         delete_interest_prefix(self.meta_table()?, ck, prefix)?;
         delete_children_prefix(self.children_table()?, ck, prefix)?;
@@ -1206,7 +1121,7 @@ impl<'txn> RedbWriteBatch<'txn> {
         }
         if ck.as_str().is_empty() {
             for (path, _) in deleted_rows {
-                self.record_master_change(&path, false)?;
+                self.record_master_change(&path, Some(untracked))?;
             }
         }
         Ok(())
@@ -1326,12 +1241,15 @@ impl<'txn> RedbWriteBatch<'txn> {
     }
 
     /// Drop everything at or below `prefix` from all three tables.
-    pub fn purge_prefix(
-        &mut self,
-        ck: &CheckoutId,
-        prefix: &CanonicalPath,
-    ) -> Result<(), RedbStoreError> {
-        self.del_meta_prefix(ck, prefix)?;
+    pub fn purge_prefix(&mut self, ck: &CheckoutId, prefix: &CanonicalPath) -> Result<(), RedbStoreError> {
+        self.remove_meta_prefix(ck, prefix, false)?;
+        self.del_dir_prefix(ck, prefix)?;
+        self.del_last_synced_prefix(ck, prefix)
+    }
+
+    /// Drop everything at or below `prefix` as `Untracked` (emits `Untracked` markers on master).
+    pub fn untrack_prefix(&mut self, ck: &CheckoutId, prefix: &CanonicalPath) -> Result<(), RedbStoreError> {
+        self.remove_meta_prefix(ck, prefix, true)?;
         self.del_dir_prefix(ck, prefix)?;
         self.del_last_synced_prefix(ck, prefix)
     }
@@ -1380,6 +1298,18 @@ pub(crate) fn now_wall_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+fn encode_tombstone(seq: u64, untracked: bool) -> [u8; 9] {
+    let mut out = [0u8; 9];
+    out[..8].copy_from_slice(&seq.to_le_bytes());
+    out[8] = u8::from(untracked);
+    out
+}
+
+fn decode_tombstone(bytes: &[u8]) -> Result<(u64, bool), RedbStoreError> {
+    let arr: [u8; 9] = bytes.try_into().map_err(|_| RedbStoreError::Bincode("tombstone row is not 9 bytes".into()))?;
+    Ok((u64::from_le_bytes(arr[..8].try_into().unwrap()), arr[8] == 1))
 }
 
 fn encode_tombstone_by_seq(deleted_at_secs: u64, path: &[u8]) -> Vec<u8> {

@@ -300,6 +300,7 @@ fn tombstone_gc_truncation_falls_back_to_merkle_without_resurrecting_delete() {
             id: "src".into(),
             central: "/src".into(),
             local: local_alice.to_string_lossy().into_owned(),
+            ignore: Vec::new(),
         }],
         vec![format_hex_key(&MASTER_PIN)],
     );
@@ -538,6 +539,7 @@ fn safe_mode_previews_without_mutating_executes_when_unchanged_and_holds_on_drif
             id: "src".into(),
             central: "/src".into(),
             local: local_alice.to_string_lossy().into_owned(),
+            ignore: Vec::new(),
         }],
         vec![format_hex_key(&MASTER_PIN)],
     );
@@ -757,6 +759,7 @@ fn safe_mode_catches_same_size_same_mtime_local_rewrite() {
             id: "src".into(),
             central: "/src".into(),
             local: local_alice.to_string_lossy().into_owned(),
+            ignore: Vec::new(),
         }],
         vec![format_hex_key(&MASTER_PIN)],
     );
@@ -910,6 +913,7 @@ fn tombstone_and_change_log_lifecycle_empties_after_slaves_catch_up() {
             id: "src".into(),
             central: "/src".into(),
             local: local_alice.to_string_lossy().into_owned(),
+            ignore: Vec::new(),
         }],
         vec![format_hex_key(&MASTER_PIN)],
     );
@@ -929,6 +933,7 @@ fn tombstone_and_change_log_lifecycle_empties_after_slaves_catch_up() {
             id: "bak".into(),
             central: "/".into(),
             local: local_backup.to_string_lossy().into_owned(),
+            ignore: Vec::new(),
         }],
         vec![format_hex_key(&MASTER_PIN)],
     );
@@ -1286,6 +1291,7 @@ fn root_report_lagging_seq_pulls_incrementally_and_same_seq_drift_resnapshots_fr
             id: "src".into(),
             central: "/src".into(),
             local: local_alice.to_string_lossy().into_owned(),
+            ignore: Vec::new(),
         }],
         vec![format_hex_key(&MASTER_PIN)],
     );
@@ -1409,6 +1415,7 @@ fn safe_mode_previews_truncated_tombstone_gc_via_feed_snapshot() {
             id: "src".into(),
             central: "/src".into(),
             local: local_alice.to_string_lossy().into_owned(),
+            ignore: Vec::new(),
         }],
         vec![format_hex_key(&MASTER_PIN)],
     );
@@ -1508,6 +1515,7 @@ fn serial_get_changes_prefetches_next_page_before_apply_and_converges_root() {
             id: "src".into(),
             central: "/src".into(),
             local: local_alice.to_string_lossy().into_owned(),
+            ignore: Vec::new(),
         }],
         vec![format_hex_key(&MASTER_PIN)],
     );
@@ -1801,6 +1809,7 @@ fn safe_mode_ignores_outside_checkout_writes_and_holds_on_planned_seq_or_in_chec
             id: "src".into(),
             central: "/src".into(),
             local: local_alice.to_string_lossy().into_owned(),
+            ignore: Vec::new(),
         }],
         vec![format_hex_key(&MASTER_PIN)],
     );
@@ -2160,6 +2169,7 @@ fn safe_mode_and_saved_plan_hold_across_master_index_reset() {
             id: "src".into(),
             central: "/src".into(),
             local: local_alice.to_string_lossy().into_owned(),
+            ignore: Vec::new(),
         }],
         vec![format_hex_key(&MASTER_PIN)],
     );

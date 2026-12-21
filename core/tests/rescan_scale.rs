@@ -34,6 +34,7 @@ fn open_slave(sandbox: &SyncSandbox) -> Slave {
             id: "src".into(),
             central: "/src".into(),
             local: local.to_string_lossy().into_owned(),
+            ignore: Vec::new(),
         }],
         vec![format_hex_key(&MASTER_PIN)],
     );

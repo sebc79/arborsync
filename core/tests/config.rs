@@ -978,3 +978,38 @@ fn master_and_slave_reload_rejects_transport_change() {
         other => panic!("expected RestartRequired on slave transport change, got {other:?}"),
     }
 }
+
+#[test]
+fn ignore_config_defaults_replacement_and_reload() {
+    let default_m = LoadedMaster::parse(&valid_master()).unwrap();
+    let expected_defaults: Vec<String> = arborsync_core::DEFAULT_IGNORES.iter().map(|s| (*s).into()).collect();
+    assert_eq!(default_m.ignore_patterns(), expected_defaults.as_slice());
+    assert!(default_m.ignores().is_ignored(&p("/src/.DS_Store"), false));
+
+    let empty_m = LoadedMaster::parse(&valid_master().replace("log_level = \"info\"", "log_level = \"info\"\nignore = []")).unwrap();
+    assert!(empty_m.ignore_patterns().is_empty());
+    assert!(!empty_m.ignores().is_ignored(&p("/src/.DS_Store"), false));
+
+    let custom_m = LoadedMaster::parse(
+        &valid_master().replace("log_level = \"info\"", "log_level = \"info\"\nignore = [\"node_modules/\", \"/dist/\"]"),
+    ).unwrap();
+    assert_eq!(custom_m.ignore_patterns(), &["node_modules/", "/dist/"]);
+    assert!(custom_m.ignores().is_ignored(&p("/src/node_modules"), true));
+    assert!(!custom_m.ignores().is_ignored(&p("/src/.DS_Store"), false));
+
+    let base_s = slave_toml("checkouts = [{ id = \"src\", central = \"/src\", local = \"/tmp/arbor-ig-src\" }]");
+    let loaded_s = LoadedSlave::parse(&base_s).unwrap();
+    assert!(loaded_s.checkout("src").unwrap().ignore_patterns().is_empty());
+
+    let added_ig_s = slave_toml("checkouts = [{ id = \"src\", central = \"/src\", local = \"/tmp/arbor-ig-src\", ignore = [\"local-only/\"] }]");
+    let loaded_ig = LoadedSlave::parse(&added_ig_s).unwrap();
+    assert_eq!(loaded_ig.checkout("src").unwrap().ignore_patterns(), &["local-only/"]);
+    assert!(loaded_ig.checkout("src").unwrap().ignores().is_ignored(&p("/local-only/a"), false));
+
+    // Adding a local ignore pattern keeps checkout mapping intact without resubscribe.
+    let plan_add = plan_slave(&base_s, &added_ig_s).unwrap();
+    assert!(plan_add.added.is_empty() && plan_add.removed.is_empty() && !plan_add.resubscribe);
+    // Removing a local ignore pattern keeps checkout mapping intact and requests resubscribe.
+    let plan_rem = plan_slave(&added_ig_s, &base_s).unwrap();
+    assert!(plan_rem.added.is_empty() && plan_rem.removed.is_empty() && plan_rem.resubscribe);
+}
