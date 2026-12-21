@@ -310,14 +310,14 @@ impl Slave {
     pub(super) fn advance_cycles(&mut self) -> Result<HashPlan, SlaveError> {
         let mut plan = HashPlan::default();
         for id in self.sorted_checkout_ids() {
-            if self.checkouts.get(&id).is_some_and(|ck| ck.cycle.has_pending_work() && !ck.is_catching_up()) {
-                self.run_checkout_cycle(&id, &mut plan)?;
+            if self.checkouts.get(&id).is_some_and(|ck| ck.cycle.has_pending_work() && !ck.is_catching_up() && ck.central_disk_full.is_none()) {
+                self.run_checkout_cycle_limit(&id, &mut plan, None)?;
             }
         }
         Ok(plan)
     }
 
-    fn run_checkout_cycle(&mut self, checkout_id: &str, plan: &mut HashPlan) -> Result<(), SlaveError> {
+    pub(super) fn run_checkout_cycle_limit(&mut self, checkout_id: &str, plan: &mut HashPlan, limit: Option<usize>) -> Result<(), SlaveError> {
         let mut deferred = Vec::new();
         let mut staged: Vec<StagedAnnounce> = Vec::new();
         let mut staged_exact: HashSet<CanonicalPath> = HashSet::new();
@@ -329,11 +329,12 @@ impl Slave {
 
         let (ck_id, central) = self.checkout_id_central(checkout_id)?;
         let res = (|| -> Result<(), SlaveError> {
-            while let Some((path, mode)) = self
-                .checkouts
-                .get_mut(checkout_id)
-                .and_then(|ck| ck.cycle.pop_dirty())
-            {
+            while limit.is_none_or(|n| staged.len() + absent_paths.len() + plan.hash.len() < n) {
+                let Some((path, mode)) = self
+                    .checkouts
+                    .get_mut(checkout_id)
+                    .and_then(|ck| ck.cycle.pop_dirty())
+                else { break };
                 let blocked_by_staged = staged_exact.contains(&path)
                     || (!staged_non_dirs.is_empty() && path.ancestors().any(|anc| staged_non_dirs.contains(&anc)));
                 if blocked_by_staged || self.is_path_busy(checkout_id, &path, false) {

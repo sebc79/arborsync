@@ -427,6 +427,7 @@ impl PartBuilder {
     }
 
     pub fn content_hash(&self) -> ContentHash { self.content_hash }
+    pub fn size(&self) -> u64 { self.size }
     pub fn is_complete(&self) -> bool { self.pending.is_empty() }
 
     /// Deduplicated missing chunk hashes in manifest order.
@@ -470,8 +471,16 @@ impl PartBuilder {
         if *expected_len as usize != bytes.len() || ChunkHash::from_bytes(*blake3::hash(bytes).as_bytes()) != chunk_hash {
             return Ok(false);
         }
+        #[cfg(any(test, feature = "test-support"))]
+        if let Err(err) = crate::test_support::io_faults::check_part_write(&self.path, bytes.len() as u64) {
+            let _ = fs::remove_file(std::mem::take(&mut self.path));
+            return Err(err);
+        }
         for off in self.pending.remove(&chunk_hash).expect("checked").1 {
-            file.write_all_at(bytes, off)?;
+            if let Err(err) = file.write_all_at(bytes, off) {
+                if crate::disk::is_out_of_space(&err) { let _ = fs::remove_file(std::mem::take(&mut self.path)); }
+                return Err(err);
+            }
         }
         Ok(true)
     }
@@ -522,6 +531,8 @@ impl PartBuilder {
         {
             return Ok(None);
         }
+        #[cfg(any(test, feature = "test-support"))]
+        crate::test_support::io_faults::check_part_finalize(&self.path)?;
         file.sync_all()?;
         drop(file);
         Ok(Some(StagedPart::from_verified(

@@ -1,4 +1,4 @@
-# ArborSync Protocol & Data Specification (v15)
+# ArborSync Protocol & Data Specification (v16)
 
 This document is the normative specification for ArborSync's architecture, data model, wire protocol, merge semantics, content-addressed transfer layer, apply safety, and preview mode.
 
@@ -31,15 +31,16 @@ Master and slave communicate over **QUIC** or **TCP with yamux stream multiplexi
 - Every subsequent request (`Commit`, `RootReport`, `GetChanges`, and blob hint/source lookups in `BlobOffer`, `NeedBlob`, `NeedChunks`) is verified against the subscribed checkout's `central` prefix and peer `allowed_prefixes`.
 - Both master and slave expose a local Unix domain **control socket** (`control_socket`, defaulting to `control.sock` beside `db_path`; `control_socket_mode`, defaulting to `0600`) for out-of-band `arborsync path`, `arborsync status`, `arborsync sync --wait`, and slave `GetPlan` queries. Periodic daemon status summaries are logged every `status_interval_seconds` (default `5`, `0` disables) from the exact same `MasterStatus` / `SlaveStatus` struct returned over the control socket (control-socket `Status` queries take a read-only snapshot without resetting periodic flow counters):
   - **`arborsync status [--config PATH] [--json]`**: Auto-detects master vs. slave config and prints either the human-readable status lines (`MasterStatus::lines` / `SlaveStatus::lines`) or pretty-printed JSON (`--json`).
-    - `MasterStatus` reports `health`, `connected`, `master_epoch`, `master_seq`, `flow`, `queues`, `last_error`, and per-slave `slaves` (`slave_id`, `connected`, `health`, `flow`, `queues`, `last_error`, and per-checkout `checkouts: [{ id, synced_seq, lag, conflicts }]`).
-    - `SlaveStatus` reports `health`, `link` (`"connected" | "reconnecting" | "disconnected"`), `flow`, `queues`, `last_error` (retaining the disconnect/version-mismatch reason while disconnected), aggregate `conflicts` / `recent_conflicts`, and per-checkout `checkouts: [{ id, catchup ("idle"|"pulling"|"snapshot"), known_master_seq, synced_seq, lag, dirty, in_flight_commits, pending_downloads, tmp_bytes, conflicts, recent_conflicts, last_catchup_at, held }]`.
-  - **`arborsync sync --wait [--timeout SECS] [--config PATH] [PATH]`** (slave): End-to-end sync barrier for the checkout containing `PATH` (or `cwd`, falling back to all checkouts). Immediately returns if disconnected or held; otherwise observes `PATH` directly (or runs a fresh stat-only rescan of the target checkout(s)), waits for all local hashes/uploads/commits to settle on master, probes master via `GetChanges` to discover the current `master_seq`, and waits until `synced_seq >= master_seq`, `Catchup::Idle`, and all downloads/installs settle. Exit codes:
+    - `MasterStatus` reports `health`, `connected`, `master_epoch`, `master_seq`, `flow`, `queues`, `last_error`, `disk_full` (`Option<{ dir, free_bytes, since }>`), `storage_failed` (`Option<String>`), and per-slave `slaves` (`slave_id`, `connected`, `health`, `flow`, `queues`, `last_error`, and per-checkout `checkouts: [{ id, synced_seq, lag, conflicts }]`).
+    - `SlaveStatus` reports `health`, `link` (`"connected" | "reconnecting" | "disconnected"`), `flow`, `queues`, `last_error` (retaining the disconnect/version-mismatch reason while disconnected), `storage_failed` (`Option<String>`), aggregate `conflicts` / `recent_conflicts`, and per-checkout `checkouts: [{ id, catchup ("idle"|"pulling"|"snapshot"), known_master_seq, synced_seq, lag, dirty, in_flight_commits, pending_downloads, tmp_bytes, conflicts, recent_conflicts, last_catchup_at, held, disk_full (Option<{ dir, free_bytes, needed_bytes, since }>), central_disk_full (Option<{ since }>) }]`.
+  - **`arborsync sync --wait [--timeout SECS] [--config PATH] [PATH]`** (slave): End-to-end sync barrier for the checkout containing `PATH` (or `cwd`, falling back to all checkouts). Immediately returns if disconnected, held, or disk-full; otherwise observes `PATH` directly (or runs a fresh stat-only rescan of the target checkout(s)), waits for all local hashes/uploads/commits to settle on master, probes master via `GetChanges` to discover the current `master_seq`, and waits until `synced_seq >= master_seq`, `Catchup::Idle`, and all downloads/installs settle. Exit codes:
     - `0`: synced (local writes reached central and central's latest state reached local).
     - `1`: timed out (`--timeout SECS`, default `300`, including if master becomes unreachable or stalls mid-wait).
     - `2`: not connected (slave daemon offline or not subscribed to master).
     - `3`: held (target checkout held by `--safe` or a drifted `SAVED_PLAN`).
     - `4`: synced with conflicts (one or more conflict sidecars were created during the wait, reported after the barrier completes).
-  - **Agent / automation workflow**: Run `arborsync sync --wait --timeout 120` at the end of a task, before a VM or laptop may sleep, and before reading files expected from another machine.
+    - `5`: disk full (target checkout has `disk_full` or `central_disk_full`, or daemon storage failed; sync resumes automatically once space is freed).
+  - **Agent / automation workflow**: Run `arborsync sync --wait --timeout 120` at the end of a task, before a VM or laptop may sleep, and before reading files expected from another machine (treat exit code `5` as an operator-actionable out-of-space pause).
 
 ---
 
@@ -136,6 +137,12 @@ State is stored in an embedded **redb** database (`index.redb` on master, `cache
 - **Sync-state tables**: `LAST_SYNCED`, `FSEVENTS_CURSORS`, `SYNCED_SEQ` (16-byte `master_epoch (u64le) || synced_seq (u64le)` per checkout), `SAVED_PLAN` (slave); `MASTER_SEQ` (stores `seq`, `master_epoch`, and `oldest_retained_seq`), `ENTRY_SEQ`, `TOMBSTONES` (9-byte `seq (u64le) || kind (u8)`: `0 = Deleted`, `1 = Untracked`), `TOMBSTONES_BY_SEQ`, `CHANGE_LOG`, `SLAVE_SYNCED_SEQ` (master).
 
 If `RedbStorage::open` detects a `META_SCHEMA_VERSION = 9` mismatch (or a non-16-byte `SYNCED_SEQ` row, or a non-9-byte `TOMBSTONES` row), it drops and recreates all database tables cleanly, generates a fresh non-zero `master_epoch`, and rebuilds the index from disk without migrations.
+
+**Disk-full reserve & `StorageFailed` recovery**:
+- Both daemons enforce a non-configurable **`DISK_RESERVE = 64 MiB`** headroom via `statvfs` before allocating `.part` staging files (`BlobManifest`, `BlobOffer`) or writing conflict sidecars (`write_sidecar`, `write_incoming_sidecar`), and classify `ENOSPC`, `EDQUOT`, `ErrorKind::StorageFull`, and `ErrorKind::QuotaExceeded` as out-of-space.
+- **Slave local disk full**: drops in-flight/pending downloads for that checkout (unlinking `.part` files), stops sending `NeedBlob`/`NeedChunks`, pauses feed apply without advancing `synced_seq` past unapplied entries or writing `LAST_SYNCED`, keeps sessions open and uploads/other checkouts running, and polls every 5 s until `free >= needed + DISK_RESERVE` to resume catch-up from `synced_seq`.
+- **Central disk full**: drops staged `.part` files, rolls back any partial mid-commit disk writes without advancing `master_seq` or writing index rows, enters `disk_full`, answers `BlobOffer`s with `TransferFailure::NoSpace` while still accepting commits needing no new content (deletes, renames, mode changes, empty files, dirs), and clears once `free >= 2 * DISK_RESERVE` (polled every 5 s). Slaves receiving `TransferFailure::NoSpace` re-mark all commit ops dirty, pause uploads for that checkout (`central_disk_full`), and retry one commit with exponential backoff (`5s -> 10s -> 20s -> 40s -> 60s`), clearing `central_disk_full` on the first accepted commit.
+- **Database write failure (`StorageFailed`)**: if any `redb` write returns `StorageError::Io` or `PreviousIo`, the daemon drops its core state and active sessions without exiting, keeps its control socket serving `Status` (`storage_failed: Some(reason)`) and `SyncWait` (`DiskFull`, exit `5`), and polls `available_bytes(db_dir)` every 5 s until `free >= DISK_RESERVE` and `RedbStorage::open` succeeds to restart cleanly.
 
 ---
 
@@ -264,11 +271,11 @@ Changes do not follow moves. A folder or file move is treated as a delete at the
 
 ---
 
-## 6. Content-Addressed FastCDC Transfers (Protocol v15)
+## 6. Content-Addressed FastCDC Transfers (Protocol v16)
 
 ### 6.1 Wire Framing & Limits
-- `PROTOCOL_VERSION = 15`, `PROTOCOL_PREAMBLE = b"arborsync-v15"`.
-- Control stream: `u32be length || bincode(Envelope { version: 15, msg: ProtocolMessage })` (where `SubscribeAck { checkouts, master_seq, master_epoch, ignore }` carries the master database's non-zero 64-bit epoch and authoritative ignore pattern list). Maximum frame size: **`MAX_CONTROL_FRAME = 2 MiB`** (`CHANGES_PAGE_MAX_BYTES = 1 MiB`). Oversized frames, mismatched versions, or trailing bytes terminate the connection.
+- `PROTOCOL_VERSION = 16`, `PROTOCOL_PREAMBLE = b"arborsync-v16"` (adds `TransferFailure::NoSpace`).
+- Control stream: `u32be length || bincode(Envelope { version: 16, msg: ProtocolMessage })` (where `SubscribeAck { checkouts, master_seq, master_epoch, ignore }` carries the master database's non-zero 64-bit epoch and authoritative ignore pattern list). Maximum frame size: **`MAX_CONTROL_FRAME = 2 MiB`** (`CHANGES_PAGE_MAX_BYTES = 1 MiB`). Oversized frames, mismatched versions, or trailing bytes terminate the connection.
 - Bulk stream: `u32be header_len || bincode(BulkHeader { content_hash, chunk_count, size }) || framed_chunks...`.
   - Transport chunks are `u32be len || bytes` (`len <= MAX_BULK_CHUNK = 16 MiB`) whose concatenation has exact length `header.size` and contains chunk records `ChunkHash[32] || u32be chunk_len || chunk_bytes[chunk_len]` (`CHUNK_RECORD_HEADER_LEN = 36`).
 

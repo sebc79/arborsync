@@ -1,7 +1,8 @@
 use std::fmt::Display;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use arborsync_core::control::serve_control;
@@ -27,6 +28,53 @@ use crate::watch::{WatchCommand, WatchControl};
 
 pub const MAX_INBOUND_BULK: usize = 16;
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+pub const DISK_POLL_INTERVAL: Duration = Duration::from_secs(5);
+
+pub enum CoreState<S> {
+    Running(Actor<S>),
+    StorageFailed(String),
+    Stopped,
+}
+
+impl<S> Clone for CoreState<S> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Running(a) => Self::Running(a.clone()),
+            Self::StorageFailed(r) => Self::StorageFailed(r.clone()),
+            Self::Stopped => Self::Stopped,
+        }
+    }
+}
+
+pub type CoreSlot<S> = Arc<Mutex<CoreState<S>>>;
+
+pub async fn wait_storage_recovery<T>(
+    label: &str,
+    db_path: &Path,
+    shutdown: &mut crate::Shutdown,
+    mut try_reopen: impl FnMut() -> anyhow::Result<T>,
+) -> Option<T> {
+    let entered = Instant::now();
+    let db_dir = db_path.parent().unwrap_or_else(|| Path::new("."));
+    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + DISK_POLL_INTERVAL, DISK_POLL_INTERVAL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = shutdown.recv() => return None,
+            _ = tick.tick() => {
+                if arborsync_core::disk::available_bytes(db_dir).is_ok_and(|free| free >= arborsync_core::disk::DISK_RESERVE) {
+                    match try_reopen() {
+                        Ok(state) => {
+                            log::info!("{label} database recovered after {}s; restarting", entered.elapsed().as_secs());
+                            return Some(state);
+                        }
+                        Err(err) => log::warn!("{label} database reopen failed: {err:#}"),
+                    }
+                }
+            }
+        }
+    }
+}
 
 /// RAII guard that aborts the Unix control-socket task and unlinks the socket on drop.
 pub struct ControlSocketGuard {

@@ -163,6 +163,8 @@ fn stage_bytes_to_part(
     if hash_bytes(bytes) != want {
         return Err(ApplyError::ContentMismatch);
     }
+    #[cfg(any(test, feature = "test-support"))]
+    crate::test_support::io_faults::check_staging(root).map_err(at(root))?;
     let tmp = TempFile(unique_part_path(root).map_err(at(root))?);
     let mut f = open_new_nofollow(tmp.path())?;
     f.write_all(bytes).map_err(at(tmp.path()))?;
@@ -216,6 +218,8 @@ pub(crate) fn stage_verified_from_path(
         return Ok((hash_bytes(&bytes) == want).then_some(LiveSource::OwnedBytes(bytes, want)));
     }
     // Try best-effort CoW clone first (zero-copy on APFS/Btrfs/XFS), then hash once + fsync once.
+    #[cfg(any(test, feature = "test-support"))]
+    crate::test_support::io_faults::check_staging(stage_root).map_err(at(stage_root))?;
     let cow_dst = unique_part_path(stage_root).map_err(at(stage_root))?;
     if try_cow_clone_path(src_path, &cow_dst) {
         let tmp = TempFile(cow_dst);
@@ -1084,6 +1088,10 @@ pub(crate) fn mutate(
     path: &CanonicalPath,
     mutation: Mutation<'_>,
 ) -> Result<MutationResult, ApplyError> {
+    #[cfg(any(test, feature = "test-support"))]
+    if matches!(mutation, Mutation::Create(_) | Mutation::Replace { .. } | Mutation::ForceInstall(_)) {
+        crate::test_support::io_faults::check_apply_mutate(root).map_err(at(root))?;
+    }
     let target = HostPath::resolve(root, path)?;
     let target_path = target.as_path();
     match mutation {
@@ -1398,6 +1406,8 @@ pub(crate) fn rename_file(
     replace: bool,
     to_new: &FileMetadata,
 ) -> Result<Result<(), (CanonicalPath, ObservedEntry)>, ApplyError> {
+    #[cfg(any(test, feature = "test-support"))]
+    crate::test_support::io_faults::check_apply_mutate(root).map_err(at(root))?;
     let from_host = HostPath::resolve(root, from)?;
     let to_host = HostPath::resolve(root, to)?;
     let (from_path, to_path) = (from_host.as_path(), to_host.as_path());
@@ -1829,6 +1839,12 @@ pub(crate) fn write_incoming_sidecar(
     new: &FileMetadata,
     source: LiveSource<'_>,
 ) -> Result<(), ApplyError> {
+    if !new.is_dir() {
+        let dir = sidecar.parent().unwrap_or(sidecar);
+        crate::disk::check_space(dir, new.size()).map_err(at(dir))?;
+        #[cfg(any(test, feature = "test-support"))]
+        crate::test_support::io_faults::check_staging(dir).map_err(at(dir))?;
+    }
     if let Some(parent) = sidecar.parent() {
         fs::create_dir_all(parent).map_err(at(parent))?;
     }
@@ -1876,14 +1892,18 @@ pub(crate) fn write_incoming_sidecar(
 }
 
 pub fn write_sidecar(live: &Path, sidecar: &Path, kind: EntryKind) -> Result<(), ApplyError> {
-    if kind == EntryKind::Dir {
-        return Ok(());
-    }
-    let parent = sidecar.parent();
-    if let Some(parent) = parent {
+    let tmp_dir = sidecar.parent().unwrap_or_else(|| Path::new("."));
+    let needed = match kind {
+        EntryKind::Dir => return Ok(()),
+        EntryKind::File => fs::symlink_metadata(live).map_err(at(live))?.len(),
+        EntryKind::Symlink => fs::read_link(live).map_err(at(live))?.as_os_str().as_bytes().len() as u64,
+    };
+    crate::disk::check_space(tmp_dir, needed).map_err(at(tmp_dir))?;
+    #[cfg(any(test, feature = "test-support"))]
+    crate::test_support::io_faults::check_staging(tmp_dir).map_err(at(tmp_dir))?;
+    if let Some(parent) = sidecar.parent() {
         create_dir_all_with_mode(parent, 0o755)?;
     }
-    let tmp_dir = parent.unwrap_or_else(|| Path::new("."));
     let mut tmp = TempFile(tmp_dir.join(unique_tmp_name(".sidecar-tmp-")));
     match kind {
         EntryKind::Symlink => {

@@ -5,9 +5,9 @@ use crate::hash::{ContentHash, FileNode, SubtreeRoot};
 use crate::meta::FileMetadata;
 use crate::path::CanonicalPath;
 
-pub const PROTOCOL_VERSION: u16 = 15;
+pub const PROTOCOL_VERSION: u16 = 16;
 /// Protocol identifier label (transport sessions negotiate per-transport TLS ALPN).
-pub const PROTOCOL_PREAMBLE: &[u8] = b"arborsync-v15";
+pub const PROTOCOL_PREAMBLE: &[u8] = b"arborsync-v16";
 /// Maximum control frame (header + bincode body). Larger → disconnect.
 pub const MAX_CONTROL_FRAME: usize = 2 * 1024 * 1024;
 /// Target encoded-byte budget for one `ChangesResponse` page (~1 MiB, comfortably
@@ -89,10 +89,19 @@ pub enum TransferFailure {
     NoSession,
     UnknownCheckout,
     CaseCollision { existing: String },
+    NoSpace,
     Other { code: String, message: String },
 }
 
 impl TransferFailure {
+    pub fn is_retryable(&self) -> bool {
+        matches!(
+            self,
+            Self::NoSpace | Self::MissingBlob | Self::MissingHash | Self::SizeMismatch { .. }
+                | Self::UnknownTransfer | Self::Wiping | Self::Other { .. }
+        )
+    }
+
     pub fn code(&self) -> &str {
         match self {
             Self::MissingHash => "missing_hash",
@@ -108,6 +117,7 @@ impl TransferFailure {
             Self::Ignored => "ignored",
             Self::NoSession | Self::UnknownCheckout => "not_subscribed",
             Self::CaseCollision { .. } => "case_collision",
+            Self::NoSpace => "no_space",
             Self::Other { code, .. } => code.as_str(),
         }
     }
@@ -132,6 +142,7 @@ impl TransferFailure {
             Self::CaseCollision { existing } => {
                 format!("case-insensitive collision with existing entry {existing}")
             }
+            Self::NoSpace => "no space left on device".into(),
             Self::Other { message, .. } => message.clone(),
         }
     }

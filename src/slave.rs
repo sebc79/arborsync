@@ -14,6 +14,7 @@ use arborsync_core::protocol::ProtocolMessage;
 use arborsync_core::slave::{
     FulfillJob, LinkState, Reply, RescanStat, RescanStated, Slave, SlaveError, SlaveStep,
 };
+use arborsync_core::status::SlaveStatus;
 use arborsync_core::transport::{
     self, ClientEndpoint, Connection, ControlReader, SendStream, client_endpoint_with, connect,
 };
@@ -24,7 +25,9 @@ use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinSet;
 
 use crate::actor::Actor;
-use crate::daemon::{self, FulfillSent, HANDSHAKE_TIMEOUT, MAX_INBOUND_BULK};
+use crate::daemon::{
+    self, CoreSlot, CoreState, DISK_POLL_INTERVAL, FulfillSent, HANDSHAKE_TIMEOUT, MAX_INBOUND_BULK,
+};
 use crate::hash_pump::HashPump;
 use crate::reload::{ReloadTrigger, apply_file_log_level};
 use crate::watch::{WatchCommand, WatchControl, WatchHandle, watch_channel};
@@ -369,7 +372,7 @@ struct StatBatchDone {
 
 #[derive(Clone)]
 struct SlaveControlCtx {
-    slave: SlaveHandle,
+    core: CoreSlot<Slave>,
     control_out: ControlOutboundSlot,
     work_tx: WorkSender,
     link: Arc<Mutex<LinkState>>,
@@ -381,18 +384,27 @@ pub fn run(config: Option<PathBuf>, safe_mode: bool) -> anyhow::Result<()> {
 }
 
 async fn run_async(config: Option<PathBuf>, safe_mode: bool) -> anyhow::Result<()> {
+    run_async_with(config, safe_mode, crate::Shutdown::install()).await
+}
+
+pub(crate) async fn run_async_with(
+    config: Option<PathBuf>,
+    safe_mode: bool,
+    mut shutdown: crate::Shutdown,
+) -> anyhow::Result<()> {
     let config_path = config.unwrap_or_else(daemon::default_slave_config_path);
     let cfg = LoadedSlave::load(&config_path)
         .with_context(|| format!("load {}", config_path.display()))?;
     apply_file_log_level(cfg.log_level());
+    let db_path = cfg.db_path().to_path_buf();
     let secret = daemon::load_static_key(cfg.slave_key_path(), "slave")?;
-    let store = crate::open_db(cfg.db_path(), "cache")?;
+    let store = crate::open_db(&db_path, "cache")?;
 
-    let mut shutdown = crate::Shutdown::install();
-    let (slave, _actor_thread) = Actor::spawn(
+    let (mut slave, mut actor_thread) = Actor::spawn(
         "slave-actor",
         Slave::open_with_mode(cfg, store, safe_mode)?,
     );
+    let core: CoreSlot<Slave> = Arc::new(Mutex::new(CoreState::Running(slave.clone())));
     let control_out: ControlOutboundSlot = Arc::new(Mutex::new(None));
     let (work_tx, mut work_rx) = work_channel(MAX_QUEUED_LOCAL_EVENTS);
     let live_link = Arc::new(Mutex::new(LinkState::offline(0)));
@@ -412,7 +424,7 @@ async fn run_async(config: Option<PathBuf>, safe_mode: bool) -> anyhow::Result<(
         .await;
 
     let ctrl_ctx = SlaveControlCtx {
-        slave: slave.clone(),
+        core: Arc::clone(&core),
         control_out: Arc::clone(&control_out),
         work_tx: work_tx.clone(),
         link: Arc::clone(&live_link),
@@ -433,16 +445,46 @@ async fn run_async(config: Option<PathBuf>, safe_mode: bool) -> anyhow::Result<(
 
     'outer: loop {
         if shutdown.is_triggered() { break; }
-        let err_text = match session(
+        let (err_text, storage_failed) = match session(
             &secret, &slave, &control_out, &live_link, &progress, &mut work_rx, &mut reload,
             &config_path, &work_tx, &mut watchers, &mut backoff, &mut wake, &mut shutdown,
         ).await {
             Ok(SessionExit::Shutdown) => break,
-            Ok(SessionExit::HostWake) => None,
-            Err(err) => { let t = format!("{err:#}"); log::warn!("{t}"); Some(t) }
+            Ok(SessionExit::HostWake) => (None, None),
+            Err(err) => {
+                let sf = err.chain().find_map(|e| e.downcast_ref::<SlaveError>().and_then(SlaveError::storage_failed_reason)).map(str::to_owned);
+                let t = format!("{err:#}");
+                log::warn!("{t}");
+                (Some(t), sf)
+            }
         };
         work_rx.set_offline(true);
         *live_link.lock().expect("live_link") = LinkState::offline(work_rx.len());
+        if let Some(reason) = storage_failed {
+            log::error!("slave database write failed: {reason}; dropping state and waiting for disk space");
+            *core.lock().expect("core") = CoreState::StorageFailed(reason);
+            progress.notify_waiters();
+            watchers.stop_all();
+            drop(slave);
+            let _ = tokio::task::spawn_blocking(move || actor_thread.join()).await;
+            let Some(new_slave) = daemon::wait_storage_recovery("slave", &db_path, &mut shutdown, || {
+                let cfg = LoadedSlave::load(&config_path)?;
+                let store = crate::open_db(cfg.db_path(), "cache")?;
+                Ok(Slave::open_with_mode(cfg, store, safe_mode)?)
+            }).await else {
+                reload.stop();
+                drop(_control_socket);
+                return Ok(());
+            };
+            let (h, t) = Actor::spawn("slave-actor", new_slave);
+            (slave, actor_thread) = (h, t);
+            *core.lock().expect("core") = CoreState::Running(slave.clone());
+            let watched = slave.call(|s| s.watched_checkouts()).await;
+            watchers.spawn_many(watched.into_iter().map(|(id, ..)| id), &slave, &work_tx).await;
+            on_host_wake(&mut backoff, watchers.entries.keys().map(String::as_str), &work_tx);
+            progress.notify_waiters();
+            continue 'outer;
+        }
         let mut woke = err_text.is_none() || wake.check();
         let status_every = slave.call(move |s| {
             s.reset_session_state();
@@ -478,7 +520,9 @@ async fn run_async(config: Option<PathBuf>, safe_mode: bool) -> anyhow::Result<(
     watchers.stop_all();
     reload.stop();
     drop(_control_socket);
+    *core.lock().expect("core") = CoreState::Stopped;
     drop(slave);
+    let _ = tokio::task::spawn_blocking(move || actor_thread.join()).await;
     Ok(())
 }
 
@@ -487,18 +531,35 @@ fn send_to_control_out(control_out: &ControlOutboundSlot, msgs: Vec<ProtocolMess
 }
 
 async fn handle_slave_control(ctx: SlaveControlCtx, req: SlaveControlReq) -> SlaveControlResp {
-    match req {
-        SlaveControlReq::PathDump { checkout_id, path } => match ctx.slave.call(move |s| s.path_snapshot(&checkout_id, &path)).await {
-            Ok(snap) => SlaveControlResp::PathDump(snap),
-            Err(err) => SlaveControlResp::Error(err.to_string()),
+    let slave = match ctx.core.lock().expect("core").clone() {
+        CoreState::Running(s) => s,
+        CoreState::StorageFailed(reason) => return match req {
+            SlaveControlReq::Status => SlaveControlResp::Status(Box::new(SlaveStatus::storage_failed(reason))),
+            SlaveControlReq::SyncWait { .. } => SlaveControlResp::SyncWait(SyncWaitResult::DiskFull),
+            _ => SlaveControlResp::Error(format!("storage failed: {reason}")),
         },
-        SlaveControlReq::GetPlan { checkout_id } => {
-            SlaveControlResp::PlanResp(ctx.slave.call(move |s| s.plans(checkout_id.as_deref())).await)
-        }
+        CoreState::Stopped => return SlaveControlResp::Error("slave stopping".into()),
+    };
+    match req {
+        SlaveControlReq::PathDump { checkout_id, path } => match slave.try_call(move |s| s.path_snapshot(&checkout_id, &path)).await {
+            Some(Ok(snap)) => SlaveControlResp::PathDump(snap),
+            Some(Err(err)) => SlaveControlResp::Error(err.to_string()),
+            None => SlaveControlResp::Error("slave restarting".into()),
+        },
+        SlaveControlReq::GetPlan { checkout_id } => match slave.try_call(move |s| s.plans(checkout_id.as_deref())).await {
+            Some(plans) => SlaveControlResp::PlanResp(plans),
+            None => SlaveControlResp::Error("slave restarting".into()),
+        },
         SlaveControlReq::Status => {
             let mut link = ctx.link.lock().expect("live_link").clone();
             link.work_depth = ctx.work_tx.len();
-            SlaveControlResp::Status(Box::new(ctx.slave.call(move |s| s.status_snapshot(link)).await))
+            match slave.try_call(move |s| s.status_snapshot(link)).await {
+                Some(st) => SlaveControlResp::Status(Box::new(st)),
+                None => match ctx.core.lock().expect("core").clone() {
+                    CoreState::StorageFailed(r) => SlaveControlResp::Status(Box::new(SlaveStatus::storage_failed(r))),
+                    CoreState::Running(_) | CoreState::Stopped => SlaveControlResp::Error("slave restarting".into()),
+                },
+            }
         }
         SlaveControlReq::SyncWait { path, cwd, timeout_secs } => handle_sync_wait(ctx, path, cwd, timeout_secs).await,
     }
@@ -511,13 +572,21 @@ async fn handle_sync_wait(
     timeout_secs: u64,
 ) -> SlaveControlResp {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
-    let init = ctx.slave.call(move |s| {
+    let slave = match ctx.core.lock().expect("core").clone() {
+        CoreState::Running(s) => s,
+        CoreState::StorageFailed(_) => return SlaveControlResp::SyncWait(SyncWaitResult::DiskFull),
+        CoreState::Stopped => return SlaveControlResp::SyncWait(SyncWaitResult::NotConnected),
+    };
+    let Some(init) = slave.try_call(move |s| {
         let resolved = s.resolve_sync_targets(path.as_deref(), cwd.as_deref())?;
+        if resolved.checkouts.iter().any(|id| s.is_disk_full(id)) { return Ok(Err(SyncWaitResult::DiskFull)); }
         if !s.is_subscribed() { return Ok(Err(SyncWaitResult::NotConnected)); }
         if resolved.checkouts.iter().any(|id| !s.is_checkout_live(id)) { return Ok(Err(SyncWaitResult::Held)); }
         let conflicts = resolved.checkouts.iter().map(|id| s.checkout_conflicts(id)).sum::<u64>();
         Ok::<_, String>(Ok((resolved.checkouts, resolved.path, conflicts)))
-    }).await;
+    }).await else {
+        return SlaveControlResp::SyncWait(SyncWaitResult::DiskFull);
+    };
     let (targets, mut target_path, conflicts_before) = match init {
         Err(msg) => return SlaveControlResp::Error(msg),
         Ok(Err(res)) => return SlaveControlResp::SyncWait(res),
@@ -531,20 +600,33 @@ async fn handle_sync_wait(
         let notified = ctx.progress.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
+        let slave = match ctx.core.lock().expect("core").clone() {
+            CoreState::Running(s) => s,
+            CoreState::StorageFailed(_) => return SlaveControlResp::SyncWait(SyncWaitResult::DiskFull),
+            CoreState::Stopped => return SlaveControlResp::SyncWait(SyncWaitResult::NotConnected),
+        };
         let has_work = targets.iter().any(|id| ctx.work_tx.has_pending_for(id));
         let (t, cur, tp) = (targets.clone(), probes.clone(), target_path.take());
-        let step = ctx.slave.call(move |s| {
+        let Some(step) = slave.try_call(move |s| {
+            if t.iter().any(|id| s.is_disk_full(id)) { return Step::Reply(SlaveControlResp::SyncWait(SyncWaitResult::DiskFull)); }
             if !observed {
                 if let Some((ck, canon)) = tp {
                     return match s.observe_path_for_sync(&ck, canon) {
                         Ok(msgs) => Step::Send(msgs, None),
+                        Err(e) if e.storage_failed_reason().is_some() => Step::Reply(SlaveControlResp::SyncWait(SyncWaitResult::DiskFull)),
                         Err(e) => Step::Reply(SlaveControlResp::Error(e.to_string())),
                     };
                 }
                 if !s.is_subscribed() || has_work || t.iter().any(|id| s.is_rescanning(id)) { return Step::Wait; }
                 if t.iter().any(|id| !s.is_checkout_live(id)) { return Step::Reply(SlaveControlResp::SyncWait(SyncWaitResult::Held)); }
                 for id in &t {
-                    if let Err(e) = s.request_rescan(id) { return Step::Reply(SlaveControlResp::Error(e.to_string())); }
+                    if let Err(e) = s.request_rescan(id) {
+                        return if e.storage_failed_reason().is_some() {
+                            Step::Reply(SlaveControlResp::SyncWait(SyncWaitResult::DiskFull))
+                        } else {
+                            Step::Reply(SlaveControlResp::Error(e.to_string()))
+                        };
+                    }
                 }
                 return Step::Send(Vec::new(), None);
             }
@@ -572,7 +654,9 @@ async fn handle_sync_wait(
                     Step::Reply(SlaveControlResp::SyncWait(res))
                 }
             }
-        }).await;
+        }).await else {
+            return SlaveControlResp::SyncWait(SyncWaitResult::DiskFull);
+        };
         match step {
             Step::Reply(resp) => return resp,
             Step::Reset => probes = None,
@@ -639,6 +723,7 @@ async fn connect_and_open(
 ) -> anyhow::Result<Option<OpenedSession>> {
     let (addr_text, kind, pins, subscribe, status_every) = slave
         .call(|s| {
+            let _ = s.poll_disk_full();
             (
                 s.master_addr().to_string(),
                 s.transport(),
@@ -748,6 +833,8 @@ async fn session(
     log::info!("connected to {addr_text}");
 
     let mut status_clock = crate::status::Clock::new(status_every);
+    let mut disk_poll = tokio::time::interval_at(tokio::time::Instant::now() + DISK_POLL_INTERVAL, DISK_POLL_INTERVAL);
+    disk_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let inbound_bulk_sem = Arc::new(Semaphore::new(MAX_INBOUND_BULK));
     let mut bulk_in: JoinSet<anyhow::Result<Reply>> = JoinSet::new();
     loop {
@@ -838,6 +925,11 @@ async fn session(
                     config_path, slave, work_tx, watchers, peer, &outbound.urgent_tx, &mut status_clock,
                 ).await? {
                     crawl.clear_active_stat();
+                }
+            }
+            _ = disk_poll.tick() => {
+                for step in slave.call(Slave::poll_disk_full).await {
+                    if let SlaveStep::Reply(reply) = step { outbound.push_reply(reply)?; }
                 }
             }
             _ = status_clock.tick() => {
@@ -1530,5 +1622,264 @@ mod tests {
         assert_eq!(rx.len(), 2);
         rx.set_offline(true);
         assert_eq!(rx.len(), 1);
+    }
+
+    #[test]
+    fn daemon_disk_full_sync_wait_5_and_storage_failed_recovery() {
+        let _watch_guard = crate::watch::tests::LIVE_WATCH_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+        use arborsync_core::config::{CheckoutConfig, MasterConfig, MasterTransport, SlaveAcl, SlaveConfig};
+        use arborsync_core::control::{
+            MasterControlReq, MasterControlResp, SlaveControlReq, SlaveControlResp,
+            send_master_control, send_slave_control,
+        };
+        use arborsync_core::keys::{format_hex_key, write_static_key};
+        use arborsync_core::test_support::SyncSandbox;
+        use arborsync_core::test_support::io_faults::IoFaults;
+        use arborsync_core::tune::TuneSpec;
+
+        let sandbox = SyncSandbox::new();
+        let faults = IoFaults::new();
+        let local = sandbox.add_checkout("dev-alice", "src");
+        let master_key = sandbox.path().join("master/master.key");
+        let slave_key = sandbox.slave_root("dev-alice").join("slave.key");
+        std::fs::create_dir_all(master_key.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(slave_key.parent().unwrap()).unwrap();
+        let m_pub = write_static_key(&master_key).unwrap();
+        let s_pub = write_static_key(&slave_key).unwrap();
+
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let listen = format!("127.0.0.1:{port}");
+
+        let master_db = sandbox.master_db();
+        let slave_db = sandbox.slave_db("dev-alice");
+        std::fs::create_dir_all(master_db.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(slave_db.parent().unwrap()).unwrap();
+        faults.watch_db(&master_db);
+        faults.watch_db(&slave_db);
+
+        let master_sock = master_db.parent().unwrap().join("control.sock");
+        let slave_sock = slave_db.parent().unwrap().join("control.sock");
+
+        let m_cfg = MasterConfig {
+            central_root: sandbox.central_root().to_string_lossy().into_owned(),
+            listen_addr: listen.clone(),
+            transport: MasterTransport::Tcp,
+            master_key_path: master_key.to_string_lossy().into_owned(),
+            db_path: master_db.to_string_lossy().into_owned(),
+            log_level: "warn".into(),
+            watcher_debounce_ms: 200,
+            rescan_interval_seconds: 3600,
+            status_interval_seconds: 0,
+            max_checkouts_per_slave: 100,
+            max_connections: 100,
+            max_connection_attempts_per_minute: 60,
+            control_socket: Some(master_sock.to_string_lossy().into_owned()),
+            control_socket_mode: None,
+            ignore: Vec::new(),
+            slaves: vec![SlaveAcl {
+                id: "dev-alice".into(),
+                public_keys: vec![format_hex_key(&s_pub)],
+                allowed_prefixes: vec!["/src".into()],
+            }],
+            tune: TuneSpec::default(),
+        };
+        let m_cfg_path = sandbox.master_config_path();
+        std::fs::write(&m_cfg_path, m_cfg.to_toml().unwrap()).unwrap();
+        std::fs::set_permissions(&m_cfg_path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+
+        let s_cfg = SlaveConfig {
+            slave_id: "dev-alice".into(),
+            master_addr: listen,
+            transport: TransportKind::Tcp,
+            slave_key_path: slave_key.to_string_lossy().into_owned(),
+            master_public_keys: vec![format_hex_key(&m_pub)],
+            db_path: slave_db.to_string_lossy().into_owned(),
+            log_level: "warn".into(),
+            max_checkouts_per_slave: 100,
+            watcher_debounce_ms: 200,
+            rescan_interval_seconds: 3600,
+            status_interval_seconds: 0,
+            control_socket: Some(slave_sock.to_string_lossy().into_owned()),
+            control_socket_mode: None,
+            checkouts: vec![CheckoutConfig {
+                id: "src".into(),
+                central: "/src".into(),
+                local: local.to_string_lossy().into_owned(),
+                ignore: Vec::new(),
+            }],
+            tune: TuneSpec::default(),
+        };
+        let s_cfg_path = sandbox.slave_root("dev-alice").join("slave.toml");
+        std::fs::write(&s_cfg_path, s_cfg.to_toml().unwrap()).unwrap();
+        std::fs::set_permissions(&s_cfg_path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+
+        let (shut_tx, shut_rx) = tokio::sync::watch::channel(false);
+        struct ShutOnDrop(tokio::sync::watch::Sender<bool>);
+        impl Drop for ShutOnDrop { fn drop(&mut self) { let _ = self.0.send(true); } }
+        let _shut_guard = ShutOnDrop(shut_tx.clone());
+        let m_task = tokio::spawn(crate::master::run_async_with(Some(m_cfg_path), crate::Shutdown::from_watch(shut_rx.clone())));
+        let s_task = tokio::spawn(run_async_with(Some(s_cfg_path), false, crate::Shutdown::from_watch(shut_rx)));
+
+        let get_slave_status = |sock: &Path| {
+            let sock = sock.to_path_buf();
+            tokio::task::spawn_blocking(move || send_slave_control(&sock, &SlaveControlReq::Status, Duration::from_secs(5)))
+        };
+        let get_master_status = |sock: &Path| {
+            let sock = sock.to_path_buf();
+            tokio::task::spawn_blocking(move || send_master_control(&sock, &MasterControlReq::Status, Duration::from_secs(5)))
+        };
+        let sync_wait = |sock: &Path| {
+            let sock = sock.to_path_buf();
+            tokio::task::spawn_blocking(move || {
+                send_slave_control(&sock, &SlaveControlReq::SyncWait { path: None, cwd: None, timeout_secs: 15 }, Duration::from_secs(20))
+            })
+        };
+
+        // Wait until slave is connected & synced.
+        let start = Instant::now();
+        loop {
+            assert!(start.elapsed() < Duration::from_secs(15), "slave failed to connect");
+            if let Ok(Ok(SlaveControlResp::SyncWait(SyncWaitResult::Synced))) = sync_wait(&slave_sock).await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        // Part A (Test 3 end-to-end): Slave disk fills during download -> sync --wait returns 5 immediately,
+        // then clears and arrives within 10s with sync --wait returning 0!
+        let local_canon = std::fs::canonicalize(&local).unwrap();
+        let central_src = sandbox.central_root().join("src");
+        std::fs::create_dir_all(&central_src).unwrap();
+        // Wait until master's live watcher is armed and replicates base.txt to the slave.
+        let t_arm = Instant::now();
+        let mut n = 0u32;
+        loop {
+            assert!(t_arm.elapsed() < Duration::from_secs(45), "master watcher did not arm / sync base.txt");
+            if std::fs::read(local_canon.join("base.txt")).is_ok() {
+                break;
+            }
+            n += 1;
+            std::fs::write(central_src.join("base.txt"), format!("keep-me-{n}")).unwrap();
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        assert_eq!(sync_wait(&slave_sock).await.unwrap().unwrap().exit_code_if_sync(), Some(0));
+
+        faults.fail_part_write_after(&local_canon, 256 * 1024);
+        faults.set_free_bytes(&local_canon, arborsync_core::disk::DISK_RESERVE / 2);
+        let big = vec![0x5Au8; 2 * 1024 * 1024];
+        std::fs::write(central_src.join("big_dl.bin"), &big).unwrap();
+
+        let wait_df = Instant::now();
+        loop {
+            if wait_df.elapsed() >= Duration::from_secs(10) {
+                let mst = get_master_status(&master_sock).await;
+                let sst = get_slave_status(&slave_sock).await;
+                panic!("slave did not enter disk_full; master={mst:?} slave={sst:?} m_done={} s_done={}", m_task.is_finished(), s_task.is_finished());
+            }
+            if let Ok(Ok(SlaveControlResp::Status(st))) = get_slave_status(&slave_sock).await {
+                if st.checkouts.iter().any(|c| c.disk_full.is_some()) { break; }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // sync --wait returns exit code 5 IMMEDIATELY without waiting for timeout!
+        let t_sw = Instant::now();
+        let sw = sync_wait(&slave_sock).await.unwrap().unwrap();
+        assert!(matches!(sw, SlaveControlResp::SyncWait(SyncWaitResult::DiskFull)), "expected DiskFull, got {sw:?}");
+        assert!(t_sw.elapsed() < Duration::from_secs(3), "sync --wait must return 5 immediately");
+
+        // Clear fault -> arrives within 10s and sync --wait returns 0!
+        faults.clear_part_write(&local_canon);
+        faults.clear_free_bytes(&local_canon);
+        let t_rec = Instant::now();
+        loop {
+            assert!(t_rec.elapsed() < Duration::from_secs(10), "download did not recover within 10s");
+            if std::fs::read(local_canon.join("big_dl.bin")).ok().as_deref() == Some(big.as_slice()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        assert_eq!(sync_wait(&slave_sock).await.unwrap().unwrap().exit_code_if_sync(), Some(0));
+
+        // Part B (Test 7 - Slave DB failure): fail redb write on slave -> daemon stays running,
+        // Status shows storage_failed, SyncWait returns 5 -> clear -> reopens & converges!
+        faults.set_db_fail(&slave_db, true);
+        faults.set_free_bytes(slave_db.parent().unwrap(), arborsync_core::disk::DISK_RESERVE / 2);
+        std::fs::write(local_canon.join("after_slave_db_fail.txt"), b"slave-survives").unwrap();
+
+        let t_sf = Instant::now();
+        loop {
+            assert!(t_sf.elapsed() < Duration::from_secs(10), "slave did not enter storage_failed");
+            assert!(!s_task.is_finished(), "slave daemon must NOT exit on storage_failed");
+            if let Ok(Ok(SlaveControlResp::Status(st))) = get_slave_status(&slave_sock).await {
+                if st.storage_failed.is_some() { break; }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let sw = sync_wait(&slave_sock).await.unwrap().unwrap();
+        assert!(matches!(sw, SlaveControlResp::SyncWait(SyncWaitResult::DiskFull)), "expected DiskFull on storage_failed, got {sw:?}");
+
+        faults.set_db_fail(&slave_db, false);
+        faults.clear_free_bytes(slave_db.parent().unwrap());
+        let t_srec = Instant::now();
+        loop {
+            assert!(t_srec.elapsed() < Duration::from_secs(15), "slave did not recover from storage_failed");
+            if std::fs::read(central_src.join("after_slave_db_fail.txt")).ok().as_deref() == Some(b"slave-survives".as_slice()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        assert_eq!(sync_wait(&slave_sock).await.unwrap().unwrap().exit_code_if_sync(), Some(0));
+
+        // Part C (Test 7 - Master DB failure): fail redb write on central -> daemon stays running,
+        // Master Status shows storage_failed -> clear -> reopens & converges with no lost edit!
+        faults.set_db_fail(&master_db, true);
+        faults.set_free_bytes(master_db.parent().unwrap(), arborsync_core::disk::DISK_RESERVE / 2);
+        std::fs::write(central_src.join("after_master_db_fail.txt"), b"master-survives").unwrap();
+
+        let t_mf = Instant::now();
+        loop {
+            assert!(t_mf.elapsed() < Duration::from_secs(10), "master did not enter storage_failed");
+            assert!(!m_task.is_finished(), "master daemon must NOT exit on storage_failed");
+            if let Ok(Ok(MasterControlResp::Status(st))) = get_master_status(&master_sock).await {
+                if st.storage_failed.is_some() { break; }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        faults.set_db_fail(&master_db, false);
+        faults.clear_free_bytes(master_db.parent().unwrap());
+        let t_mrec = Instant::now();
+        loop {
+            assert!(t_mrec.elapsed() < Duration::from_secs(30), "master did not recover from storage_failed");
+            if std::fs::read(local_canon.join("after_master_db_fail.txt")).ok().as_deref() == Some(b"master-survives".as_slice()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        assert_eq!(sync_wait(&slave_sock).await.unwrap().unwrap().exit_code_if_sync(), Some(0));
+
+        let _ = shut_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(5), s_task).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), m_task).await;
+        });
+    }
+
+    trait SyncRespExt {
+        fn exit_code_if_sync(&self) -> Option<i32>;
+    }
+    impl SyncRespExt for SlaveControlResp {
+        fn exit_code_if_sync(&self) -> Option<i32> {
+            match self { SlaveControlResp::SyncWait(r) => Some(r.exit_code()), _ => None }
+        }
     }
 }

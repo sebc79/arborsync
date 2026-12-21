@@ -8,6 +8,7 @@ mod unicode;
 pub mod cdc;
 pub mod config;
 pub mod control;
+pub mod disk;
 pub mod hash;
 pub mod hashing;
 pub mod ignore;

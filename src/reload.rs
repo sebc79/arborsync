@@ -370,10 +370,14 @@ mod tests {
         // Wait for a successful arm, then rewrite so notify fires.
         let deadline = Instant::now() + Duration::from_secs(15);
         let mut armed = false;
+        let mut last_touch = Instant::now() - Duration::from_secs(1);
         while Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(100));
-            // Touch after parent exists so a later successful watch can see it.
-            fs::write(&cfg, format!("v{}\n", Instant::now().elapsed().as_millis())).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            // Space touches past the 200ms debounce window so rewrites never starve the debouncer.
+            if last_touch.elapsed() >= Duration::from_millis(400) {
+                fs::write(&cfg, format!("v{}\n", Instant::now().elapsed().as_millis())).unwrap();
+                last_touch = Instant::now();
+            }
             match rx.try_recv() {
                 Ok(()) => {
                     armed = true;

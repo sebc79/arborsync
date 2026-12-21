@@ -139,6 +139,18 @@ impl Slave {
                 }]))
             }
             ReceiveBulkOutcome::Failed { content_hash } => self.finish_failed_download(content_hash),
+            ReceiveBulkOutcome::NoSpace { content_hash, needed } => {
+                if let Some(dl) = self.pending_downloads.get(&content_hash) {
+                    let stage_root = dl.stage_root.clone();
+                    let cks: Vec<String> = dl.waiters.iter().map(|w| w.checkout_id.clone()).collect();
+                    for ck in cks {
+                        self.enter_disk_full(&ck, stage_root.clone(), needed);
+                    }
+                }
+                self.download_window.finish(&content_hash);
+                self.pending_downloads.remove(&content_hash);
+                Ok(Reply::Send(Vec::new()))
+            }
         }
     }
 
@@ -146,6 +158,8 @@ impl Slave {
         let touched = self.fail_pending_download(content_hash);
         let mut out = self.advance_cycles_to_pending()?;
         for ck in touched {
+            if let Some(c) = self.checkouts.get_mut(&ck) { c.verify.request(); }
+            self.settle_synced_seq(&ck, 0)?;
             self.maybe_emit_root_report(&ck, &mut out)?;
         }
         Ok(Reply::Send(out))
@@ -183,47 +197,45 @@ impl Slave {
         let mut touched_checkouts = HashSet::new();
         let last_idx = active_waiters.len().saturating_sub(1);
         for (idx, waiter) in active_waiters.into_iter().enumerate() {
-            let Some(staged_ref) = part.as_ref() else {
-                break;
+            let (staged_size, staged_root, staged_path) = {
+                let Some(staged_ref) = part.as_ref() else { break };
+                (staged_ref.size(), staged_ref.stage_root().map(PathBuf::from), staged_ref.path().to_path_buf())
             };
-            if staged_ref.size() != waiter.new.size() {
+            if staged_size != waiter.new.size() {
                 continue;
             }
-            let stage_root = self.checkout(&waiter.checkout_id)?.local.clone();
-            let direct = idx == last_idx
-                && (waiter.new.kind() == EntryKind::Symlink
-                    || Some(stage_root.as_path()) == staged_ref.stage_root());
-            let source = if direct {
-                apply::LiveSource::Part(part.take().unwrap())
-            } else {
-                let Some(s) = apply::stage_verified_from_path(
-                    &stage_root,
-                    staged_ref.path(),
-                    waiter.new.kind(),
-                    content_hash,
-                )?
-                else {
-                    continue;
+            let install_res: Result<bool, SlaveError> = (|| {
+                let stage_root = self.checkout(&waiter.checkout_id)?.local.clone();
+                let direct = idx == last_idx
+                    && (waiter.new.kind() == EntryKind::Symlink
+                        || staged_root.as_deref() == Some(stage_root.as_path()));
+                let source = if direct {
+                    apply::LiveSource::Part(part.take().unwrap())
+                } else {
+                    let Some(s) = apply::stage_verified_from_path(
+                        &stage_root, &staged_path, waiter.new.kind(), content_hash,
+                    )? else {
+                        return Ok(false);
+                    };
+                    s
                 };
-                s
-            };
-            self.install_to_checkout(
-                &waiter.checkout_id,
-                &waiter.path,
-                &waiter.new,
-                source,
-                waiter.sidecar_policy,
-            )?;
-            if waiter.incoming_seq.is_some() {
-                self.set_last_synced(
-                    &waiter.checkout_id,
-                    &waiter.path,
-                    &waiter.new,
-                    waiter.incoming_seq,
+                self.install_to_checkout(
+                    &waiter.checkout_id, &waiter.path, &waiter.new, source, waiter.sidecar_policy,
                 )?;
+                if waiter.incoming_seq.is_some() {
+                    self.set_last_synced(&waiter.checkout_id, &waiter.path, &waiter.new, waiter.incoming_seq)?;
+                }
+                self.clear_dirty_for_path(&waiter.checkout_id, &waiter.path, waiter.new.is_dir());
+                Ok(true)
+            })();
+            match install_res {
+                Ok(true) => { touched_checkouts.insert(waiter.checkout_id); }
+                Ok(false) => {}
+                Err(SlaveError::NoSpace { dir }) => {
+                    self.enter_disk_full(&waiter.checkout_id, dir, waiter.new.size());
+                }
+                Err(err) => return Err(err),
             }
-            self.clear_dirty_for_path(&waiter.checkout_id, &waiter.path, waiter.new.is_dir());
-            touched_checkouts.insert(waiter.checkout_id);
         }
         drop(part);
 
@@ -231,6 +243,7 @@ impl Slave {
         let mut sorted: Vec<String> = touched_checkouts.into_iter().collect();
         sorted.sort();
         for ck in sorted {
+            self.settle_synced_seq(&ck, 0)?;
             self.maybe_emit_root_report(&ck, &mut out)?;
         }
         Ok(Reply::Send(out))
@@ -271,6 +284,7 @@ impl Slave {
             chunks,
         };
         let stage_root = dl.stage_root.clone();
+        let waiter_cks: Vec<String> = dl.waiters.iter().map(|w| w.checkout_id.clone()).collect();
         let basis_paths: Vec<HostPath> = dl
             .waiters
             .iter()
@@ -278,28 +292,32 @@ impl Slave {
             .filter_map(|w| self.host_for(&w.checkout_id, &w.path).ok())
             .collect();
 
-        let Some(mut part) =
-            PartBuilder::create(&stage_root, &manifest).map_err(SlaveError::io(&stage_root))?
-        else {
-            return self.finish_failed_download(content_hash);
-        };
-        part.fill_from_basis(&basis_paths)
-            .map_err(SlaveError::io(&stage_root))?;
-
-        if part.is_complete() {
-            return match part.finalize().map_err(SlaveError::io(&stage_root))? {
-                Some(staged) => self.install_staged_part(staged),
-                None => self.finish_failed_download(content_hash),
+        let prepared = (|| -> Result<Option<Result<PartBuilder, Option<StagedPart>>>, SlaveError> {
+            crate::disk::check_space(&stage_root, size).map_err(SlaveError::io(&stage_root))?;
+            let Some(mut part) = PartBuilder::create(&stage_root, &manifest).map_err(SlaveError::io(&stage_root))? else {
+                return Ok(None);
             };
+            part.fill_from_basis(&basis_paths).map_err(SlaveError::io(&stage_root))?;
+            if part.is_complete() {
+                Ok(Some(Err(part.finalize().map_err(SlaveError::io(&stage_root))?)))
+            } else {
+                Ok(Some(Ok(part)))
+            }
+        })();
+        match prepared {
+            Err(SlaveError::NoSpace { dir }) => {
+                for ck in waiter_cks { self.enter_disk_full(&ck, dir.clone(), size); }
+                Ok(Reply::Send(Vec::new()))
+            }
+            Err(err) => Err(err),
+            Ok(None) | Ok(Some(Err(None))) => self.finish_failed_download(content_hash),
+            Ok(Some(Err(Some(staged)))) => self.install_staged_part(staged),
+            Ok(Some(Ok(part))) => {
+                let missing = part.missing_chunks();
+                if let Some(dl) = self.pending_downloads.get_mut(&content_hash) { dl.part = Some(part); }
+                Ok(Reply::Send(vec![ProtocolMessage::NeedChunks { content_hash, missing }]))
+            }
         }
-        let missing = part.missing_chunks();
-        if let Some(dl) = self.pending_downloads.get_mut(&content_hash) {
-            dl.part = Some(part);
-        }
-        Ok(Reply::Send(vec![ProtocolMessage::NeedChunks {
-            content_hash,
-            missing,
-        }]))
     }
 
     /// Handle `BlobReady` from master: release all queued upload-then-commit
@@ -601,6 +619,40 @@ impl Slave {
 
     pub(super) fn clear_pending_under(&mut self, checkout_id: &str, prefix: &CanonicalPath) {
         self.retain_pending(true, |ck, p| ck == checkout_id && prefix.covers(p));
+    }
+
+    pub(super) fn abort_uploads_no_space(&mut self) {
+        let mut cks = HashSet::new();
+        self.upload_window.clear();
+        for (_, ups) in std::mem::take(&mut self.pending_uploads) {
+            for u in ups {
+                let commit = self.take_in_flight_op(&u.checkout_id, u.transfer_id);
+                self.requeue_failed_commit(&u.checkout_id, commit, u.path);
+                cks.insert(u.checkout_id);
+            }
+        }
+        for ck in cks { self.enter_central_disk_full(&ck); }
+    }
+
+    pub(super) fn min_pending_download_seq(&self, checkout_id: &str) -> Option<Option<u64>> {
+        let mut any = false;
+        let mut min_seq: Option<u64> = None;
+        for dl in self.pending_downloads.values() {
+            for w in &dl.waiters {
+                if w.checkout_id == checkout_id {
+                    any = true;
+                    match w.incoming_seq {
+                        None => return Some(None),
+                        Some(s) => min_seq = Some(min_seq.map_or(s, |m| m.min(s))),
+                    }
+                }
+            }
+        }
+        any.then_some(min_seq)
+    }
+
+    pub(super) fn drop_pending_downloads_for_checkout(&mut self, checkout_id: &str) {
+        self.retain_pending(false, |ck, _| ck == checkout_id);
     }
 
     pub(super) fn drop_pending_checkout(&mut self, checkout_id: &str) {

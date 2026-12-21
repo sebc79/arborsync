@@ -100,6 +100,13 @@ impl Slave {
             }
             self.write_meta_only(&id, meta_only)?;
         }
+        let held_central: Vec<_> = staged.iter().filter(|r| {
+            self.checkouts.get(&r.checkout_id).is_some_and(|ck| ck.central_disk_full.as_ref().is_some_and(|c| !c.retry_pending))
+        }).map(|r| (r.checkout_id.clone(), r.path.clone())).collect();
+        let staged: Vec<_> = staged.into_iter().filter(|r| {
+            self.checkouts.get(&r.checkout_id).is_none_or(|ck| ck.central_disk_full.as_ref().is_none_or(|c| c.retry_pending))
+        }).collect();
+        for (ck, p) in held_central { self.mark_dirty(&ck, p, DirtyMode::CHANGED); }
         out.extend(self.commit_staged(staged)?);
         out.extend(self.advance_cycles_to_pending()?);
         for ck in touched_checkouts {

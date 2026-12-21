@@ -1254,3 +1254,247 @@ impl TestPair {
         conflict_sidecar_path(&self.local, &p(path), &hash_bytes(bytes)).exists()
     }
 }
+
+pub mod io_faults {
+    use std::collections::{HashMap, HashSet};
+    use std::fs::OpenOptions;
+    use std::io;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, LazyLock, Mutex};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Default)]
+    struct FaultTable {
+        free_bytes: HashMap<PathBuf, u64>,
+        part_write_budget: HashMap<PathBuf, u64>,
+        part_finalize_fail: HashSet<PathBuf>,
+        apply_mutate_budget: HashMap<PathBuf, usize>,
+        staging_fail: HashSet<PathBuf>,
+        db_watched: HashSet<PathBuf>,
+        db_fail: HashSet<PathBuf>,
+    }
+
+    static FAULTS: LazyLock<Mutex<FaultTable>> = LazyLock::new(|| Mutex::new(FaultTable::default()));
+
+    fn norm(path: &Path) -> PathBuf {
+        std::fs::canonicalize(path).unwrap_or_else(|_| {
+            if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+                if let Ok(cp) = std::fs::canonicalize(parent) {
+                    return cp.join(name);
+                }
+            }
+            path.to_path_buf()
+        })
+    }
+
+    fn enospc() -> io::Error {
+        io::Error::from_raw_os_error(libc::ENOSPC)
+    }
+
+    /// Scoped test guard that clears every path prefix registered through it on Drop.
+    #[derive(Default)]
+    pub struct IoFaults {
+        prefixes: Mutex<Vec<PathBuf>>,
+    }
+
+    impl IoFaults {
+        pub fn new() -> Self { Self::default() }
+
+        fn track(&self, path: &Path) -> PathBuf {
+            let p = norm(path);
+            self.prefixes.lock().expect("prefixes").push(p.clone());
+            p
+        }
+
+        pub fn set_free_bytes(&self, dir: &Path, bytes: u64) {
+            let p = self.track(dir);
+            FAULTS.lock().expect("faults").free_bytes.insert(p, bytes);
+        }
+
+        pub fn clear_free_bytes(&self, dir: &Path) {
+            let p = norm(dir);
+            FAULTS.lock().expect("faults").free_bytes.remove(&p);
+        }
+
+        pub fn fail_part_write_after(&self, root: &Path, bytes_before_fail: u64) {
+            let p = self.track(root);
+            FAULTS.lock().expect("faults").part_write_budget.insert(p, bytes_before_fail);
+        }
+
+        pub fn clear_part_write(&self, root: &Path) {
+            let p = norm(root);
+            FAULTS.lock().expect("faults").part_write_budget.remove(&p);
+        }
+
+        pub fn fail_part_finalize(&self, root: &Path, fail: bool) {
+            let p = self.track(root);
+            let mut g = FAULTS.lock().expect("faults");
+            if fail { g.part_finalize_fail.insert(p); } else { g.part_finalize_fail.remove(&p); }
+        }
+
+        pub fn fail_apply_after_ops(&self, root: &Path, ok_ops: usize) {
+            let p = self.track(root);
+            FAULTS.lock().expect("faults").apply_mutate_budget.insert(p, ok_ops);
+        }
+
+        pub fn clear_apply(&self, root: &Path) {
+            let p = norm(root);
+            FAULTS.lock().expect("faults").apply_mutate_budget.remove(&p);
+        }
+
+        pub fn fail_staging(&self, root: &Path, fail: bool) {
+            let p = self.track(root);
+            let mut g = FAULTS.lock().expect("faults");
+            if fail { g.staging_fail.insert(p); } else { g.staging_fail.remove(&p); }
+        }
+
+        pub fn watch_db(&self, db_path: &Path) {
+            let p = self.track(db_path);
+            FAULTS.lock().expect("faults").db_watched.insert(p);
+        }
+
+        pub fn set_db_fail(&self, db_path: &Path, fail: bool) {
+            let p = self.track(db_path);
+            let mut g = FAULTS.lock().expect("faults");
+            g.db_watched.insert(p.clone());
+            if fail { g.db_fail.insert(p); } else { g.db_fail.remove(&p); }
+        }
+
+        pub fn clear_all(&self) {
+            let prefixes = std::mem::take(&mut *self.prefixes.lock().expect("prefixes"));
+            let mut g = FAULTS.lock().expect("faults");
+            for p in prefixes {
+                g.free_bytes.remove(&p);
+                g.part_write_budget.remove(&p);
+                g.part_finalize_fail.remove(&p);
+                g.apply_mutate_budget.remove(&p);
+                g.staging_fail.remove(&p);
+                g.db_watched.remove(&p);
+                g.db_fail.remove(&p);
+            }
+        }
+    }
+
+    impl Drop for IoFaults {
+        fn drop(&mut self) {
+            self.clear_all();
+        }
+    }
+
+    pub(crate) fn available_override(dir: &Path) -> Option<u64> {
+        let p = norm(dir);
+        let g = FAULTS.lock().expect("faults");
+        g.free_bytes
+            .iter()
+            .filter(|(k, _)| p.starts_with(k))
+            .max_by_key(|(k, _)| k.components().count())
+            .map(|(_, &v)| v)
+    }
+
+    pub(crate) fn check_part_write(part_path: &Path, len: u64) -> io::Result<()> {
+        let p = norm(part_path);
+        let mut g = FAULTS.lock().expect("faults");
+        let Some(key) = g.part_write_budget.keys().filter(|k| p.starts_with(k)).max_by_key(|k| k.components().count()).cloned() else {
+            return Ok(());
+        };
+        let rem = g.part_write_budget.get_mut(&key).unwrap();
+        if *rem < len {
+            *rem = 0;
+            return Err(enospc());
+        }
+        *rem -= len;
+        Ok(())
+    }
+
+    pub(crate) fn check_part_finalize(part_path: &Path) -> io::Result<()> {
+        let p = norm(part_path);
+        let g = FAULTS.lock().expect("faults");
+        if g.part_finalize_fail.iter().any(|k| p.starts_with(k)) {
+            return Err(enospc());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_apply_mutate(root: &Path) -> io::Result<()> {
+        let p = norm(root);
+        let mut g = FAULTS.lock().expect("faults");
+        let Some(key) = g.apply_mutate_budget.keys().filter(|k| p.starts_with(k)).max_by_key(|k| k.components().count()).cloned() else {
+            return Ok(());
+        };
+        let rem = g.apply_mutate_budget.get_mut(&key).unwrap();
+        if *rem == 0 {
+            return Err(enospc());
+        }
+        *rem -= 1;
+        Ok(())
+    }
+
+    pub(crate) fn check_staging(root: &Path) -> io::Result<()> {
+        let p = norm(root);
+        let g = FAULTS.lock().expect("faults");
+        if g.staging_fail.iter().any(|k| p.starts_with(k)) {
+            return Err(enospc());
+        }
+        Ok(())
+    }
+
+    #[derive(Debug)]
+    pub struct FaultingBackend {
+        inner: Box<dyn redb::StorageBackend>,
+        path: Option<PathBuf>,
+        fail_flag: Arc<AtomicBool>,
+    }
+
+    impl FaultingBackend {
+        pub fn in_memory() -> (Self, Arc<AtomicBool>) {
+            let flag = Arc::new(AtomicBool::new(false));
+            (
+                Self {
+                    inner: Box::new(redb::backends::InMemoryBackend::new()),
+                    path: None,
+                    fail_flag: Arc::clone(&flag),
+                },
+                flag,
+            )
+        }
+
+        pub fn file(path: &Path) -> io::Result<Self> {
+            let f = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
+            let inner = redb::backends::FileBackend::new(f).map_err(io::Error::other)?;
+            Ok(Self { inner: Box::new(inner), path: Some(norm(path)), fail_flag: Arc::new(AtomicBool::new(false)) })
+        }
+
+        fn should_fail(&self) -> bool {
+            if self.fail_flag.load(Ordering::SeqCst) { return true; }
+            if let Some(ref p) = self.path {
+                return FAULTS.lock().expect("faults").db_fail.contains(p);
+            }
+            false
+        }
+    }
+
+    impl redb::StorageBackend for FaultingBackend {
+        fn len(&self) -> io::Result<u64> { self.inner.len() }
+        fn read(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> { self.inner.read(offset, len) }
+        fn set_len(&self, len: u64) -> io::Result<()> {
+            if self.should_fail() { return Err(enospc()); }
+            self.inner.set_len(len)
+        }
+        fn sync_data(&self, eventual: bool) -> io::Result<()> {
+            if self.should_fail() { return Err(enospc()); }
+            self.inner.sync_data(eventual)
+        }
+        fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+            if self.should_fail() { return Err(enospc()); }
+            self.inner.write(offset, data)
+        }
+    }
+
+    pub(crate) fn maybe_open_faulting_db(path: &Path) -> Result<Option<FaultingBackend>, crate::storage::RedbStoreError> {
+        let p = norm(path);
+        let watched = FAULTS.lock().expect("faults").db_watched.contains(&p);
+        if !watched { return Ok(None); }
+        let backend = FaultingBackend::file(path).map_err(redb::StorageError::Io)?;
+        Ok(Some(backend))
+    }
+}

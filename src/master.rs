@@ -13,6 +13,7 @@ use arborsync_core::master::{
 };
 use arborsync_core::path::host_to_canonical;
 use arborsync_core::protocol::ProtocolMessage;
+use arborsync_core::status::MasterStatus;
 use arborsync_core::transfer::PreparedFulfill;
 use arborsync_core::transport::{
     self, AttemptLimiter, Connection, Incoming, PeerAllowlist, TransportError,
@@ -25,7 +26,9 @@ use tokio::sync::{Notify, Semaphore, watch};
 use tokio::task::JoinSet;
 
 use crate::actor::Actor;
-use crate::daemon::{self, HANDSHAKE_TIMEOUT, MAX_INBOUND_BULK};
+use crate::daemon::{
+    self, CoreSlot, CoreState, DISK_POLL_INTERVAL, HANDSHAKE_TIMEOUT, MAX_INBOUND_BULK,
+};
 use crate::hash_pump::HashPump;
 use crate::reload::{ReloadTrigger, apply_file_log_level};
 use crate::watch::{WatchCommand, WatchControl, WatchHandle, watch_channel};
@@ -135,10 +138,18 @@ pub fn run(config: Option<PathBuf>) -> anyhow::Result<()> {
 }
 
 async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
+    run_async_with(config, crate::Shutdown::install()).await
+}
+
+pub(crate) async fn run_async_with(
+    config: Option<PathBuf>,
+    mut shutdown: crate::Shutdown,
+) -> anyhow::Result<()> {
     let (config_path, cfg) = crate::load_master_config(config)?;
     apply_file_log_level(cfg.log_level());
+    let db_path = cfg.db_path().to_path_buf();
     let secret = daemon::load_static_key(cfg.master_key_path(), "master")?;
-    let store = crate::open_db(cfg.db_path(), "index")?;
+    let store = crate::open_db(&db_path, "index")?;
     let (listen_addr, transport_kind, max_attempts) = (
         cfg.listen_addr(),
         cfg.transport(),
@@ -146,8 +157,9 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
     );
     let allowlist = PeerAllowlist::new(cfg.slaves().iter().flat_map(|a| a.public_keys().iter().copied()));
 
-    let (master, _actor_thread) = Actor::spawn("master-actor", Master::open(cfg, store)?);
-    let (socket, mode, workers, workers_spec, central_root, status_every) = master
+    let (mut master, mut actor_thread) = Actor::spawn("master-actor", Master::open(cfg, store)?);
+    let core: CoreSlot<Master> = Arc::new(Mutex::new(CoreState::Running(master.clone())));
+    let (socket, mode, workers, workers_spec, central_root, mut status_every) = master
         .call(|st| {
             (
                 st.control_socket().to_path_buf(),
@@ -160,95 +172,140 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
         })
         .await;
 
-    let ctrl_master = master.clone();
+    let ctrl_core = Arc::clone(&core);
     let _control_socket = daemon::spawn_control_socket(socket, mode, move |req| {
-        handle_master_control(ctrl_master.clone(), req)
+        handle_master_control(Arc::clone(&ctrl_core), req)
     });
     log::info!("tune hashing.workers={workers} from={workers_spec}");
     let endpoint = listen_with(transport_kind, listen_addr, &secret, allowlist.clone())?;
     log::info!("master transport {transport_kind}");
     log::info!("master watching {} and listening on {}", central_root.display(), endpoint.local_addr()?);
 
-    let mut shutdown = crate::Shutdown::install();
-    let (watch_handle, watch_control) = watch_channel();
-    let (hash_tx, hash_rx) = unbounded_channel::<Vec<HashNeed>>();
-    let hash_pump = tokio::spawn(run_master_hash_pump(master.clone(), hash_rx));
-    let watched = master.clone();
-    let watch_thread = daemon::spawn_watch_thread(
-        master.clone(),
-        true,
-        "filesystem watcher stopped".into(),
-        true,
-        watch_control,
-        |st| (Duration::from_millis(st.watcher_debounce_ms()), Duration::from_secs(st.rescan_interval_seconds())),
-        || false,
-        move |debounce, rescan_every, rescan_on_arm, ctrl| {
-            watch_central(&watched, debounce, rescan_every, rescan_on_arm, ctrl, &hash_tx)
-        },
-    );
-
     let limiter = Arc::new(Mutex::new(AttemptLimiter::new(max_attempts)));
     let sessions = Arc::new(Mutex::new(SessionTable::default()));
     let preauth_sem = Arc::new(Semaphore::new(MAX_PREAUTH_ACCEPTS));
     let mut reload = ReloadTrigger::new(config_path.clone())?;
-    let mut status_clock = crate::status::Clock::new(status_every);
-    let mut flush_tick = delayed_interval(Duration::from_secs(60));
-    let mut gc_tick = delayed_interval(Duration::from_secs(3600));
 
-    loop {
-        tokio::select! {
-            _ = shutdown.recv() => break,
-            incoming = endpoint.accept() => {
-                let Some(incoming) = incoming else { break };
-                let ip = incoming.remote_address().ip();
-                if limiter.lock().expect("limiter").limited(ip, Instant::now()) {
-                    incoming.ignore();
-                    continue;
-                }
-                let Ok(preauth_permit) = preauth_sem.clone().try_acquire_owned() else {
-                    log::warn!("pre-auth accept limit reached; ignoring {ip}");
-                    incoming.ignore();
-                    continue;
-                };
-                let (m, lim, sess) = (master.clone(), Arc::clone(&limiter), Arc::clone(&sessions));
-                tokio::spawn(async move {
-                    if let Err(err) = accept_session(incoming, preauth_permit, m.clone(), lim, sess).await {
-                        let msg = format!("{err:#}");
-                        log::warn!("{msg}");
-                        m.send(move |st| st.note_status_error(None, msg));
+    'run: loop {
+        let (sf_tx, mut sf_rx) = unbounded_channel::<String>();
+        let (watch_handle, watch_control) = watch_channel();
+        let (hash_tx, hash_rx) = unbounded_channel::<Vec<HashNeed>>();
+        let hash_pump = tokio::spawn(run_master_hash_pump(master.clone(), hash_rx, sf_tx.clone()));
+        let (watched, watch_sf) = (master.clone(), sf_tx.clone());
+        let watch_thread = daemon::spawn_watch_thread(
+            master.clone(),
+            true,
+            "filesystem watcher stopped".into(),
+            true,
+            watch_control,
+            |st| (Duration::from_millis(st.watcher_debounce_ms()), Duration::from_secs(st.rescan_interval_seconds())),
+            || false,
+            move |debounce, rescan_every, rescan_on_arm, ctrl| {
+                let res = watch_central(&watched, debounce, rescan_every, rescan_on_arm, ctrl, &hash_tx);
+                if let Err(ref err) = res { report_master_storage_fail(err, &watch_sf); }
+                res
+            },
+        );
+        let mut status_clock = crate::status::Clock::new(status_every);
+        let mut disk_poll = delayed_interval(DISK_POLL_INTERVAL);
+        let mut flush_tick = delayed_interval(Duration::from_secs(60));
+        let mut gc_tick = delayed_interval(Duration::from_secs(3600));
+        let mut failed_reason: Option<String> = None;
+
+        loop {
+            tokio::select! {
+                _ = shutdown.recv() => break,
+                Some(reason) = sf_rx.recv() => { failed_reason = Some(reason); break; }
+                incoming = endpoint.accept() => {
+                    let Some(incoming) = incoming else { break };
+                    let ip = incoming.remote_address().ip();
+                    if limiter.lock().expect("limiter").limited(ip, Instant::now()) {
+                        incoming.ignore();
+                        continue;
                     }
-                });
+                    let Ok(preauth_permit) = preauth_sem.clone().try_acquire_owned() else {
+                        log::warn!("pre-auth accept limit reached; ignoring {ip}");
+                        incoming.ignore();
+                        continue;
+                    };
+                    let (m, lim, sess, sf) = (master.clone(), Arc::clone(&limiter), Arc::clone(&sessions), sf_tx.clone());
+                    tokio::spawn(async move {
+                        if let Err(err) = accept_session(incoming, preauth_permit, m.clone(), lim, sess).await {
+                            report_master_storage_fail(&err, &sf);
+                            let msg = format!("{err:#}");
+                            log::warn!("{msg}");
+                            m.send(move |st| st.note_status_error(None, msg));
+                        }
+                    });
+                }
+                _ = reload.next() => {
+                    reload_master_from_disk(
+                        &config_path, &master, &allowlist, &limiter, &sessions, &watch_handle, &mut status_clock,
+                    ).await;
+                }
+                _ = disk_poll.tick() => master.send(Master::poll_disk_full),
+                _ = status_clock.tick() => emit_master_status(&master).await,
+                _ = flush_tick.tick() => if let Err(err) = master.call(Master::flush_synced_seqs).await {
+                    if let Some(r) = err.storage_failed_reason() { let _ = sf_tx.send(r.to_owned()); }
+                    log::warn!("periodic slave_synced_seq flush failed: {err}");
+                },
+                _ = gc_tick.tick() => if let Err(err) = master.call(Master::run_tombstone_gc).await {
+                    if let Some(r) = err.storage_failed_reason() { let _ = sf_tx.send(r.to_owned()); }
+                    log::warn!("periodic tombstone GC failed: {err}");
+                },
             }
-            _ = reload.next() => {
-                reload_master_from_disk(
-                    &config_path, &master, &allowlist, &limiter, &sessions, &watch_handle, &mut status_clock,
-                ).await;
-            }
-            _ = status_clock.tick() => emit_master_status(&master).await,
-            _ = flush_tick.tick() => if let Err(err) = master.call(Master::flush_synced_seqs).await {
-                log::warn!("periodic slave_synced_seq flush failed: {err}");
-            },
-            _ = gc_tick.tick() => if let Err(err) = master.call(Master::run_tombstone_gc).await {
-                log::warn!("periodic tombstone GC failed: {err}");
-            },
         }
-    }
 
-    watch_handle.stop();
-    reload.stop();
-    drop(_control_socket);
-    sessions.lock().expect("sessions").close_all(b"shutdown");
-    endpoint.close(b"shutdown");
-    let _ = tokio::time::timeout(Duration::from_secs(2), endpoint.wait_idle()).await;
-    if let Err(err) = watch_thread.join() {
-        log::warn!("master watch thread panicked: {err:?}");
+        if let Some(reason) = failed_reason.as_ref() {
+            log::error!("master database write failed: {reason}; dropping state and waiting for disk space");
+            *core.lock().expect("core") = CoreState::StorageFailed(reason.clone());
+        }
+        watch_handle.stop();
+        let close_reason: &[u8] = if failed_reason.is_some() { b"storage_failed" } else { b"shutdown" };
+        sessions.lock().expect("sessions").close_all(close_reason);
+        let _ = tokio::task::spawn_blocking(move || watch_thread.join()).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), hash_pump).await;
+
+        if failed_reason.is_some() {
+            drop(master);
+            let _ = tokio::task::spawn_blocking(move || actor_thread.join()).await;
+            let Some(new_master) = daemon::wait_storage_recovery("master", &db_path, &mut shutdown, || {
+                let (_, cfg) = crate::load_master_config(Some(config_path.clone()))?;
+                let store = crate::open_db(cfg.db_path(), "index")?;
+                Ok(Master::open(cfg, store)?)
+            }).await else {
+                reload.stop();
+                drop(_control_socket);
+                endpoint.close(b"shutdown");
+                let _ = tokio::time::timeout(Duration::from_secs(2), endpoint.wait_idle()).await;
+                return Ok(());
+            };
+            status_every = new_master.status_interval_seconds();
+            let (h, t) = Actor::spawn("master-actor", new_master);
+            (master, actor_thread) = (h, t);
+            *core.lock().expect("core") = CoreState::Running(master.clone());
+            continue 'run;
+        }
+
+        reload.stop();
+        drop(_control_socket);
+        endpoint.close(b"shutdown");
+        let _ = tokio::time::timeout(Duration::from_secs(2), endpoint.wait_idle()).await;
+        if let Err(err) = master.call(Master::flush_synced_seqs).await {
+            log::warn!("shutdown slave_synced_seq flush failed: {err}");
+        }
+        *core.lock().expect("core") = CoreState::Stopped;
+        drop(master);
+        let _ = tokio::task::spawn_blocking(move || actor_thread.join()).await;
+        break 'run;
     }
-    let _ = tokio::time::timeout(Duration::from_secs(2), hash_pump).await;
-    if let Err(err) = master.call(Master::flush_synced_seqs).await {
-        log::warn!("shutdown slave_synced_seq flush failed: {err}");
-    }
-    drop(master);
     Ok(())
+}
+
+fn report_master_storage_fail(err: &anyhow::Error, tx: &UnboundedSender<String>) {
+    if let Some(reason) = err.chain().find_map(|e| e.downcast_ref::<MasterError>().and_then(MasterError::storage_failed_reason)) {
+        let _ = tx.send(reason.to_owned());
+    }
 }
 
 fn delayed_interval(period: Duration) -> tokio::time::Interval {
@@ -257,17 +314,28 @@ fn delayed_interval(period: Duration) -> tokio::time::Interval {
     tick
 }
 
-async fn handle_master_control(master: MasterHandle, req: MasterControlReq) -> MasterControlResp {
+async fn handle_master_control(core: CoreSlot<Master>, req: MasterControlReq) -> MasterControlResp {
+    let master = match core.lock().expect("core").clone() {
+        CoreState::Running(m) => m,
+        CoreState::StorageFailed(reason) => return match req {
+            MasterControlReq::Status => MasterControlResp::Status(Box::new(MasterStatus::storage_failed(reason))),
+            MasterControlReq::PathDump { .. } => MasterControlResp::Error(format!("storage failed: {reason}")),
+        },
+        CoreState::Stopped => return MasterControlResp::Error("master stopping".into()),
+    };
     match req {
-        MasterControlReq::PathDump { path } => {
-            match master.call(move |m| m.path_snapshot(&path)).await {
-                Ok(snap) => MasterControlResp::PathDump(snap),
-                Err(err) => MasterControlResp::Error(err.to_string()),
-            }
-        }
-        MasterControlReq::Status => {
-            MasterControlResp::Status(Box::new(master.call(|m| m.status_snapshot()).await))
-        }
+        MasterControlReq::PathDump { path } => match master.try_call(move |m| m.path_snapshot(&path)).await {
+            Some(Ok(snap)) => MasterControlResp::PathDump(snap),
+            Some(Err(err)) => MasterControlResp::Error(err.to_string()),
+            None => MasterControlResp::Error("master restarting".into()),
+        },
+        MasterControlReq::Status => match master.try_call(|m| m.status_snapshot()).await {
+            Some(st) => MasterControlResp::Status(Box::new(st)),
+            None => match core.lock().expect("core").clone() {
+                CoreState::StorageFailed(r) => MasterControlResp::Status(Box::new(MasterStatus::storage_failed(r))),
+                CoreState::Running(_) | CoreState::Stopped => MasterControlResp::Error("master restarting".into()),
+            },
+        },
     }
 }
 
@@ -826,7 +894,11 @@ fn submit_master_hashes(hash_tx: &UnboundedSender<Vec<HashNeed>>, needs: Vec<Has
     }
 }
 
-async fn run_master_hash_pump(master: MasterHandle, mut needs_rx: UnboundedReceiver<Vec<HashNeed>>) {
+async fn run_master_hash_pump(
+    master: MasterHandle,
+    mut needs_rx: UnboundedReceiver<Vec<HashNeed>>,
+    sf_tx: UnboundedSender<String>,
+) {
     let mut pump = HashPump::new();
     let mut rx_open = true;
     while rx_open || pump.has_inflight() || pump.queued_len() > 0 {
@@ -839,7 +911,10 @@ async fn run_master_hash_pump(master: MasterHandle, mut needs_rx: UnboundedRecei
                 if let Some(batch) = daemon::finish_hash_step(&master, &mut pump, first).await {
                     match master.try_call(move |st| st.commit_hashed_batch(batch)).await {
                         Some(Ok(plan)) => daemon::offer_hashes(&master, &mut pump, plan.hash).await,
-                        Some(Err(err)) => log::warn!("commit hashed batch: {err}"),
+                        Some(Err(err)) => {
+                            if let Some(r) = err.storage_failed_reason() { let _ = sf_tx.send(r.to_owned()); }
+                            log::warn!("commit hashed batch: {err}");
+                        }
                         None => break,
                     }
                 }
@@ -1366,7 +1441,8 @@ mod tests {
         super::submit_master_hashes(&tx, needs);
         drop(tx);
 
-        super::run_master_hash_pump(master.clone(), rx).await;
+        let (sf_tx, _sf_rx) = unbounded_channel();
+        super::run_master_hash_pump(master.clone(), rx, sf_tx).await;
 
         let (extra_hash, child_hashes, outbox) = master
             .call(|st| {

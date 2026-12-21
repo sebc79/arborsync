@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
+use std::time::Instant;
 
 use tokio::sync::Notify;
 
@@ -25,7 +26,9 @@ use crate::meta::{self, FileMetadata};
 use crate::observe::{ObserveError, Observer};
 use crate::path::{CanonicalPath, HostPath, PathError, fold_case_nfc, join_central, strip_central};
 use crate::protocol::{CommitOp, ProtocolMessage, TransferFailure, TransferId};
-use crate::status::{MasterStatus, PeerCheckoutStatus, PeerLive, Queues, StatusLedger};
+use crate::status::{
+    Health, MasterDiskFullStatus, MasterStatus, PeerCheckoutStatus, PeerLive, Queues, StatusLedger,
+};
 use crate::storage::{
     CheckoutId, RedbStorage, RedbStoreError, TOMBSTONE_MAX_AGE_SECS, now_wall_secs,
 };
@@ -84,10 +87,14 @@ pub enum MasterError {
         #[source]
         source: io::Error,
     },
+    #[error("no space left on device: {}", dir.display())]
+    NoSpace { dir: PathBuf },
+    #[error("storage failed: {0}")]
+    StorageFailed(String),
     #[error(transparent)]
-    Apply(#[from] apply::ApplyError),
+    Apply(apply::ApplyError),
     #[error("index: {0}")]
-    Index(#[from] RedbStoreError),
+    Index(RedbStoreError),
     #[error("central_root holds a name that is not a canonical path component: {0}")]
     BadHostName(#[from] PathError),
     #[error("case-insensitive collision: {path:?} collides with existing {existing:?}")]
@@ -98,15 +105,35 @@ pub enum MasterError {
 }
 
 impl MasterError {
-    fn index(err: RedbStoreError) -> Self {
-        Self::Index(err)
+    pub fn storage_failed_reason(&self) -> Option<&str> {
+        match self { Self::StorageFailed(r) => Some(r), _ => None }
     }
+
+    fn index(err: RedbStoreError) -> Self { Self::from(err) }
 
     fn io<P: AsRef<Path> + ?Sized>(path: &P) -> impl Fn(io::Error) -> Self + '_ {
         let path = path.as_ref();
-        move |source| Self::Io {
-            path: path.to_path_buf(),
-            source,
+        move |source| if crate::disk::is_out_of_space(&source) {
+            Self::NoSpace { dir: crate::disk::space_dir(path) }
+        } else {
+            Self::Io { path: path.to_path_buf(), source }
+        }
+    }
+}
+
+impl From<RedbStoreError> for MasterError {
+    fn from(err: RedbStoreError) -> Self {
+        if err.is_io_failure() { Self::StorageFailed(err.to_string()) } else { Self::Index(err) }
+    }
+}
+
+impl From<apply::ApplyError> for MasterError {
+    fn from(err: apply::ApplyError) -> Self {
+        match err {
+            apply::ApplyError::Io { path, source } if crate::disk::is_out_of_space(&source) => {
+                Self::NoSpace { dir: crate::disk::space_dir(&path) }
+            }
+            other => Self::Apply(other),
         }
     }
 }
@@ -114,12 +141,14 @@ impl MasterError {
 impl From<ObserveError> for MasterError {
     fn from(err: ObserveError) -> Self {
         match err {
-            ObserveError::Io { path, source } => Self::Io { path, source },
-            ObserveError::Index(err) => Self::Index(err),
+            ObserveError::Io { path, source } => Self::io(&path)(source),
+            ObserveError::Index(err) => Self::from(err),
             ObserveError::Path(err) => Self::BadHostName(err),
         }
     }
 }
+
+struct MasterDiskFull { dir: PathBuf, free_bytes: u64, since: u64, entered_at: Instant }
 
 pub use crate::rules::{CasMergeDecision, merge_cas};
 
@@ -138,6 +167,7 @@ pub struct Master {
     synced_seqs: HashMap<(String, String), u64>,
     dirty_synced_seqs: HashSet<(String, String)>,
     removed_synced_seqs: HashSet<(String, String)>,
+    disk_full: Option<MasterDiskFull>,
 }
 
 impl Master {
@@ -161,6 +191,7 @@ impl Master {
             synced_seqs,
             dirty_synced_seqs: HashSet::new(),
             removed_synced_seqs: HashSet::new(),
+            disk_full: None,
         };
         master.prune_unknown_peers();
         master.flush_synced_seqs()?;
@@ -458,6 +489,36 @@ impl Master {
         crate::control::PathIndexSnapshot::read(&self.store, &CheckoutId::master(), path).map_err(MasterError::index)
     }
 
+    pub(super) fn enter_disk_full(&mut self, dir: PathBuf) {
+        let free_bytes = crate::disk::available_bytes(&dir).unwrap_or(0);
+        if let Some(state) = &mut self.disk_full {
+            state.free_bytes = free_bytes;
+        } else {
+            log::warn!("central disk full dir={} free_bytes={free_bytes}; pausing blob uploads", dir.display());
+            self.disk_full = Some(MasterDiskFull { dir, free_bytes, since: now_wall_secs(), entered_at: Instant::now() });
+        }
+    }
+
+    pub fn poll_disk_full(&mut self) {
+        let Some(state) = &mut self.disk_full else { return };
+        if let Ok(free) = crate::disk::available_bytes(&self.central_root) {
+            state.free_bytes = free;
+            if free >= 2 * crate::disk::DISK_RESERVE {
+                log::info!("central disk space recovered dir={} free_bytes={free} after={}s; resuming uploads", self.central_root.display(), state.entered_at.elapsed().as_secs());
+                self.disk_full = None;
+            }
+        }
+    }
+
+    pub(super) fn peer_no_space(&mut self, peer: [u8; 32], hint: Option<CanonicalPath>, dir: PathBuf) -> Reply {
+        self.enter_disk_full(dir);
+        let acl = self.cfg.acl_for_public_key(&peer);
+        let path = hint.filter(|p| acl.is_some_and(|a| a.allows_central(p)))
+            .or_else(|| acl.and_then(|a| a.allowed_prefixes().first().cloned()))
+            .unwrap_or_else(CanonicalPath::root);
+        Reply::Send(ProtocolMessage::transfer_failed(TransferId::NONE, String::new(), path, TransferFailure::NoSpace))
+    }
+
     pub fn status_snapshot(&self) -> MasterStatus {
         let master_epoch = self.store.master_epoch().unwrap_or(0);
         let master_seq = self.store.master_seq().unwrap_or(0);
@@ -478,7 +539,12 @@ impl Master {
                 queues: Queues { outbox: usize::from(session.pending_notify_seq.is_some()), ..Queues::default() },
             }
         }).collect();
-        self.status.snapshot_master(live, master_epoch, master_seq)
+        let mut st = self.status.snapshot_master(live, master_epoch, master_seq);
+        if let Some(d) = &self.disk_full {
+            st.disk_full = Some(MasterDiskFullStatus { dir: d.dir.display().to_string(), free_bytes: d.free_bytes, since: d.since });
+            st.health = Health::Failed;
+        }
+        st
     }
 
     pub fn take_status(&mut self) -> MasterStatus {
@@ -926,19 +992,23 @@ impl Master {
                 }
             }
             let valid_part = |part: &StagedPart| part.content_hash() == want_hash && part.size() == expected_size;
-            let source = if !more_need_hash {
+            let staged_res: Result<Option<apply::LiveSource<'static>>, MasterError> = if !more_need_hash {
                 match staged_parts.remove(&want_hash).filter(valid_part) {
-                    Some(part) => Some(apply::LiveSource::Part(part)),
-                    None => self.stage_local_blob(want_hash, p.target.kind(), expected_size)?,
+                    Some(part) => Ok(Some(apply::LiveSource::Part(part))),
+                    None => self.stage_local_blob(want_hash, p.target.kind(), expected_size),
                 }
             } else if let Some(part) = staged_parts.get(&want_hash).filter(|p| valid_part(p)) {
-                apply::stage_verified_from_path(&self.central_root, part.path(), p.target.kind(), want_hash)?
-                    .filter(|s| s.size() == expected_size)
+                apply::stage_verified_from_path(&self.central_root, part.path(), p.target.kind(), want_hash)
+                    .map(|opt| opt.filter(|s| s.size() == expected_size))
+                    .map_err(MasterError::from)
             } else {
-                self.stage_local_blob(want_hash, p.target.kind(), expected_size)?
+                self.stage_local_blob(want_hash, p.target.kind(), expected_size)
             };
-            let Some(source) = source else {
-                return fail(p.path.clone(), TransferFailure::MissingBlob);
+            let source = match staged_res {
+                Ok(Some(source)) => source,
+                Ok(None) => return fail(p.path.clone(), if self.disk_full.is_some() { TransferFailure::NoSpace } else { TransferFailure::MissingBlob }),
+                Err(MasterError::NoSpace { dir }) => { self.enter_disk_full(dir); return fail(p.path.clone(), TransferFailure::NoSpace); }
+                Err(err) => return Err(err),
             };
             put_execs.push(PutExec::Prepared(apply::PreparedEntry::from_source(p.target.clone(), source)));
         }
@@ -951,44 +1021,82 @@ impl Master {
             }
         }
 
+        enum Undo { Created(PathBuf), Restored(PathBuf, apply::SwappedOut), Renamed(PathBuf, PathBuf) }
+        let undo_all = |undos: Vec<Undo>| {
+            for u in undos.into_iter().rev() {
+                match u {
+                    Undo::Created(p) => { let _ = apply::remove_trash(&p); }
+                    Undo::Restored(p, old) => { if std::fs::rename(old.tmp_path(), &p).is_ok() { let _ = old.into_trash_path(); } }
+                    Undo::Renamed(from, to) => { let _ = std::fs::rename(&to, &from); }
+                }
+            }
+        };
+        let mut undos: Vec<Undo> = Vec::new();
         for (p, exec) in puts.iter().zip(put_execs) {
-            match exec {
+            let res: Result<Result<(), (CanonicalPath, apply::ObservedEntry)>, MasterError> = match exec {
                 PutExec::RenameFrom(del_idx) => {
-                    if let Err((bad, obs)) = apply::rename_file(
-                        &self.central_root, &deletes[del_idx].path, &p.path, p.current.is_some(), &p.target,
-                    )? {
-                        return reject(bad, obs.into_meta(), 0);
+                    match apply::rename_file(&self.central_root, &deletes[del_idx].path, &p.path, p.current.is_some(), &p.target) {
+                        Ok(Ok(())) => {
+                            if let (Some(f), Some(t)) = (self.central_host(&deletes[del_idx].path), self.central_host(&p.path)) {
+                                undos.push(Undo::Renamed(f.into_path_buf(), t.into_path_buf()));
+                            }
+                            Ok(Ok(()))
+                        }
+                        Ok(Err(d)) => Ok(Err(d)),
+                        Err(e) => Err(e.into()),
                     }
                 }
                 PutExec::MetaOnly(target) => {
                     let m = apply::Mutation::ForceInstall(apply::PreparedEntry::MetaOnly(target));
-                    if let apply::MutationResult::Diverged(obs) = apply::mutate(&self.central_root, &p.path, m)? {
-                        return reject(p.path.clone(), obs.into_meta(), 0);
+                    match apply::mutate(&self.central_root, &p.path, m) {
+                        Ok(apply::MutationResult::Applied(_)) => Ok(Ok(())),
+                        Ok(apply::MutationResult::Diverged(obs)) => Ok(Err((p.path.clone(), obs))),
+                        Err(e) => Err(e.into()),
                     }
                 }
                 PutExec::Prepared(prepared) => {
+                    let is_create = p.current.is_none();
                     let m = match &p.current {
                         None => apply::Mutation::Create(prepared),
                         Some(live) => apply::Mutation::Replace { expected: apply::ExpectedEntry::from_meta(live), new: prepared },
                     };
-                    if let apply::MutationResult::Diverged(obs) = apply::mutate(&self.central_root, &p.path, m)? {
-                        return reject(p.path.clone(), obs.into_meta(), 0);
+                    match apply::mutate(&self.central_root, &p.path, m) {
+                        Ok(apply::MutationResult::Applied(mut applied)) => {
+                            if let Some(host) = self.central_host(&p.path) {
+                                if is_create { undos.push(Undo::Created(host.into_path_buf())); }
+                                else if let Some(old) = applied.take_old() { undos.push(Undo::Restored(host.into_path_buf(), old)); }
+                            }
+                            Ok(Ok(()))
+                        }
+                        Ok(apply::MutationResult::Diverged(obs)) => Ok(Err((p.path.clone(), obs))),
+                        Err(e) => Err(e.into()),
                     }
                 }
+            };
+            match res {
+                Ok(Ok(())) => {}
+                Ok(Err((bad, obs))) => return reject(bad, obs.into_meta(), 0),
+                Err(MasterError::NoSpace { dir }) => { undo_all(undos); self.enter_disk_full(dir); return fail(p.path.clone(), TransferFailure::NoSpace); }
+                Err(err) => return Err(err),
             }
         }
 
         let mut trashes: Vec<PathBuf> = Vec::new();
         for (_, del) in deletes.iter().enumerate().filter(|(i, _)| !renamed_deletes.contains(i)) {
             let m = apply::Mutation::Remove { expected: apply::ExpectedEntry::from_meta(&del.previous) };
-            let mut applied = match apply::mutate(&self.central_root, &del.path, m)? {
-                apply::MutationResult::Applied(applied) => applied,
-                apply::MutationResult::Diverged(obs) => return reject(del.path.clone(), obs.into_meta(), 0),
+            let mut applied = match apply::mutate(&self.central_root, &del.path, m) {
+                Ok(apply::MutationResult::Applied(applied)) => applied,
+                Ok(apply::MutationResult::Diverged(obs)) => return reject(del.path.clone(), obs.into_meta(), 0),
+                Err(e) => match MasterError::from(e) {
+                    MasterError::NoSpace { dir } => { undo_all(undos); self.enter_disk_full(dir); return fail(del.path.clone(), TransferFailure::NoSpace); }
+                    other => return Err(other),
+                },
             };
             if let Some(old) = applied.take_old() {
                 trashes.push(old.into_trash_path());
             }
         }
+        drop(undos);
 
         // Single ACID redb write transaction: missing ancestors -> puts -> deletes!
         let mut ancestor_seen: HashSet<CanonicalPath> = puts.iter().map(|p| p.path.clone()).collect();

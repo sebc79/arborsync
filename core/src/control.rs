@@ -82,11 +82,11 @@ pub enum MasterControlReq { PathDump { path: CanonicalPath }, Status }
 pub enum MasterControlResp { PathDump(PathIndexSnapshot), Status(Box<MasterStatus>), Error(String) }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum SyncWaitResult { Synced, TimedOut, NotConnected, Held, SyncedWithConflicts { count: u64 } }
+pub enum SyncWaitResult { Synced, TimedOut, NotConnected, Held, SyncedWithConflicts { count: u64 }, DiskFull }
 
 impl SyncWaitResult {
     pub fn exit_code(&self) -> i32 {
-        match self { Self::Synced => 0, Self::TimedOut => 1, Self::NotConnected => 2, Self::Held => 3, Self::SyncedWithConflicts { .. } => 4 }
+        match self { Self::Synced => 0, Self::TimedOut => 1, Self::NotConnected => 2, Self::Held => 3, Self::SyncedWithConflicts { .. } => 4, Self::DiskFull => 5 }
     }
 }
 

@@ -1716,11 +1716,10 @@ fn serial_get_changes_prefetches_next_page_before_apply_and_converges_root() {
         } else {
             assert_eq!(get_count, 0, "final page must not emit another GetChanges");
         }
-        // Page must be applied immediately in arrival order.
-        assert_eq!(
-            alice.synced_seq("src").unwrap(),
-            next_seq,
-            "page {pages} must advance synced_seq immediately on arrival"
+        // synced_seq must NOT pass pending unapplied downloads on arrival.
+        assert!(
+            alice.synced_seq("src").unwrap() < next_seq,
+            "page {pages} must not advance synced_seq past pending downloads"
         );
         if pages == 1 {
             assert!(
@@ -1736,6 +1735,7 @@ fn serial_get_changes_prefetches_next_page_before_apply_and_converges_root() {
     // 5. Pump downloads, crawl completion, and final RootReport/RootAck until quiescent.
     pending_to_master.extend(alice.finish_crawl().unwrap());
     pump_pair(&sandbox, &mut master, ALICE, &mut alice, pending_to_master);
+    assert_eq!(alice.synced_seq("src").unwrap(), target_seq, "synced_seq must reach target_seq once downloads install");
 
     // 6. Verify all 30 files, exact Merkle root convergence, and post-catchup tombstone GC.
     for d in 0..3usize {

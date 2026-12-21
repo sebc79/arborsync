@@ -208,6 +208,7 @@ impl Slave {
         }
 
         for (id, force_snapshot) in &live_ids {
+            if self.checkouts.get(id).is_some_and(|ck| ck.disk_full.is_some()) { continue; }
             let req = if *force_snapshot { self.pull_changes(id, true) } else { self.maybe_request_changes(id, true) };
             if let Some(req) = req {
                 out.push(req);
@@ -229,12 +230,14 @@ impl Slave {
         Ok(out)
     }
 
-    fn pull_changes(&mut self, checkout_id: &str, rescan: bool) -> Option<ProtocolMessage> {
+    pub(super) fn pull_changes(&mut self, checkout_id: &str, rescan: bool) -> Option<ProtocolMessage> {
         let ck = self.checkouts.get_mut(checkout_id)?;
-        ck.catchup = if ck.synced_seq == 0 {
+        if ck.disk_full.is_some() { return None; }
+        let since = ck.synced_seq.max(ck.pending_synced_seq);
+        ck.catchup = if since == 0 {
             Catchup::Snapshot { start_seq: None, cursor: None, rescan }
         } else {
-            Catchup::Pulling { since: ck.synced_seq, rescan }
+            Catchup::Pulling { since, rescan }
         };
         ck.catchup.request(checkout_id)
     }
@@ -246,6 +249,7 @@ impl Slave {
         rescan: bool,
     ) -> Option<ProtocolMessage> {
         let ck = self.checkouts.get_mut(checkout_id)?;
+        if ck.disk_full.is_some() { return None; }
         ck.known_master_seq = ck.known_master_seq.max(target_seq);
         ck.catchup = Catchup::Snapshot { start_seq: None, cursor: None, rescan };
         ck.catchup.request(checkout_id)
@@ -253,7 +257,7 @@ impl Slave {
 
     pub fn probe_master_seq(&mut self, checkout_id: &str) -> Option<(u64, ProtocolMessage)> {
         let ck = self.checkouts.get(checkout_id)?;
-        let completions = (ck.plan_gate.is_live() && matches!(ck.catchup, Catchup::Idle)).then_some(ck.catchup_completions)?;
+        let completions = (ck.plan_gate.is_live() && ck.disk_full.is_none() && matches!(ck.catchup, Catchup::Idle)).then_some(ck.catchup_completions)?;
         let msg = self.pull_changes(checkout_id, false)?;
         self.status.outbound(None, &msg);
         Some((completions, msg))
@@ -265,10 +269,26 @@ impl Slave {
         rescan: bool,
     ) -> Option<ProtocolMessage> {
         let ck = self.checkouts.get(checkout_id)?;
-        if ck.is_catching_up() || ck.known_master_seq <= ck.synced_seq {
+        if ck.disk_full.is_some() || ck.is_catching_up() || ck.known_master_seq <= ck.synced_seq.max(ck.pending_synced_seq) {
             return None;
         }
         self.pull_changes(checkout_id, rescan)
+    }
+
+    pub(super) fn settle_synced_seq(&mut self, checkout_id: &str, candidate_seq: u64) -> Result<(), SlaveError> {
+        let Some(ck) = self.checkouts.get_mut(checkout_id) else { return Ok(()) };
+        if ck.disk_full.is_some() { return Ok(()); }
+        ck.pending_synced_seq = ck.pending_synced_seq.max(candidate_seq);
+        let target = ck.pending_synced_seq;
+        let (advance_to, clear) = match self.min_pending_download_seq(checkout_id) {
+            None => (target, true),
+            Some(None) => (0, false),
+            Some(Some(min_s)) => (target.min(min_s.saturating_sub(1)), false),
+        };
+        if clear {
+            if let Some(ck) = self.checkouts.get_mut(checkout_id) { ck.pending_synced_seq = 0; }
+        }
+        self.advance_synced_seq(checkout_id, advance_to)
     }
 
     pub(super) fn advance_synced_seq(
@@ -425,7 +445,15 @@ impl Slave {
         });
         let mut out = Vec::new();
         for (entry, last_synced) in entries {
-            self.apply_feed_entry(checkout_id, &central, entry, last_synced, &mut renames, &mut out)?;
+            let needed = match &entry.kind { ChangeKind::Present(m) => m.size(), _ => 0 };
+            match self.apply_feed_entry(checkout_id, &central, entry, last_synced, &mut renames, &mut out) {
+                Ok(()) => {}
+                Err(SlaveError::NoSpace { dir }) => {
+                    self.enter_disk_full(checkout_id, dir, needed);
+                    return Ok(Vec::new());
+                }
+                Err(err) => return Err(err),
+            }
         }
         Ok(out)
     }
@@ -557,8 +585,12 @@ impl Slave {
             }
             batch
         };
-        out.extend(self.apply_change_batch(checkout_id, batch)?);
-        self.advance_synced_seq(checkout_id, next_seq)?;
+        let batch_out = self.apply_change_batch(checkout_id, batch)?;
+        if self.checkouts.get(checkout_id).is_some_and(|ck| ck.disk_full.is_some()) {
+            return Ok(Vec::new());
+        }
+        out.extend(batch_out);
+        self.settle_synced_seq(checkout_id, next_seq)?;
         if let Some(rescan) = finish_rescan {
             self.finish_catchup(checkout_id, rescan, &mut out)?;
         }
@@ -612,7 +644,11 @@ impl Slave {
             }
         }
 
-        out.extend(self.apply_change_batch(checkout_id, batch)?);
+        let batch_out = self.apply_change_batch(checkout_id, batch)?;
+        if self.checkouts.get(checkout_id).is_some_and(|ck| ck.disk_full.is_some()) {
+            return Ok(Vec::new());
+        }
+        out.extend(batch_out);
 
         if next_after_path.is_none() {
             let (start_seq, rescan) = match self
@@ -650,7 +686,7 @@ impl Slave {
                 }
             }
 
-            self.advance_synced_seq(checkout_id, start_seq)?;
+            self.settle_synced_seq(checkout_id, start_seq)?;
             if let Some(ck) = self.checkouts.get_mut(checkout_id) {
                 ck.verify = Verify::Pending(Some(start_seq));
             }
@@ -783,7 +819,11 @@ impl Slave {
             }
         }
         self.write_meta_only(checkout_id, meta_only)?;
-        plan.send.extend(self.commit_staged(staged)?);
+        if self.checkouts.get(checkout_id).is_some_and(|ck| ck.central_disk_full.is_some()) {
+            for row in staged { self.mark_dirty(checkout_id, row.path, DirtyMode::CHANGED); }
+        } else {
+            plan.send.extend(self.commit_staged(staged)?);
+        }
         for need in needs {
             let path = need.key.path();
             let busy = self
@@ -857,7 +897,7 @@ impl Slave {
             if conflicts != ck.conflict_count {
                 (ck.conflict_count, ck.recent_conflicts) = (conflicts, recent);
             }
-            if ck.is_catching_up() || ck.known_master_seq > ck.synced_seq {
+            if ck.disk_full.is_some() || ck.is_catching_up() || ck.known_master_seq > ck.synced_seq {
                 ck.verify = Verify::Pending(None);
                 return Ok(out);
             }

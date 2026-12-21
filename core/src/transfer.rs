@@ -127,31 +127,33 @@ pub enum ReceiveBulkOutcome {
     Failed {
         content_hash: ContentHash,
     },
+    NoSpace {
+        content_hash: ContentHash,
+        needed: u64,
+    },
 }
 
 impl ReceiveBulkJob {
     pub fn run_slice(mut self, body: &[u8]) -> io::Result<ReceiveBulkOutcome> {
-        let content_hash = self.part.content_hash();
-        if !self.part.write_chunk_records(body)? {
-            return Ok(ReceiveBulkOutcome::Failed { content_hash });
+        let (content_hash, needed) = (self.part.content_hash(), self.part.size());
+        match self.part.write_chunk_records(body) {
+            Ok(true) => self.finish(),
+            Ok(false) => Ok(ReceiveBulkOutcome::Failed { content_hash }),
+            Err(e) if crate::disk::is_out_of_space(&e) => Ok(ReceiveBulkOutcome::NoSpace { content_hash, needed }),
+            Err(e) => Err(e),
         }
-        self.finish()
     }
 
     pub fn finish(self) -> io::Result<ReceiveBulkOutcome> {
-        let content_hash = self.part.content_hash();
+        let (content_hash, needed) = (self.part.content_hash(), self.part.size());
         if !self.part.is_complete() {
-            return Ok(ReceiveBulkOutcome::Partial {
-                part: self.part,
-                session_gen: self.session_gen,
-            });
+            return Ok(ReceiveBulkOutcome::Partial { part: self.part, session_gen: self.session_gen });
         }
-        match self.part.finalize()? {
-            Some(part) => Ok(ReceiveBulkOutcome::Ready {
-                part,
-                session_gen: self.session_gen,
-            }),
-            None => Ok(ReceiveBulkOutcome::Failed { content_hash }),
+        match self.part.finalize() {
+            Ok(Some(part)) => Ok(ReceiveBulkOutcome::Ready { part, session_gen: self.session_gen }),
+            Ok(None) => Ok(ReceiveBulkOutcome::Failed { content_hash }),
+            Err(e) if crate::disk::is_out_of_space(&e) => Ok(ReceiveBulkOutcome::NoSpace { content_hash, needed }),
+            Err(e) => Err(e),
         }
     }
 }

@@ -131,6 +131,15 @@ pub struct SlavePeerStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskFullStatus { pub dir: String, pub free_bytes: u64, pub needed_bytes: u64, pub since: u64 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CentralDiskFullStatus { pub since: u64 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MasterDiskFullStatus { pub dir: String, pub free_bytes: u64, pub since: u64 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MasterStatus {
     pub health: Health,
     pub connected: usize,
@@ -139,6 +148,8 @@ pub struct MasterStatus {
     pub flow: Flow,
     pub queues: Queues,
     pub last_error: Option<LastError>,
+    pub disk_full: Option<MasterDiskFullStatus>,
+    pub storage_failed: Option<String>,
     pub slaves: Vec<SlavePeerStatus>,
 }
 
@@ -157,6 +168,8 @@ pub struct CheckoutStatus {
     pub recent_conflicts: Vec<String>,
     pub last_catchup_at: Option<u64>,
     pub held: bool,
+    pub disk_full: Option<DiskFullStatus>,
+    pub central_disk_full: Option<CentralDiskFullStatus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -166,6 +179,7 @@ pub struct SlaveStatus {
     pub flow: Flow,
     pub queues: Queues,
     pub last_error: Option<LastError>,
+    pub storage_failed: Option<String>,
     pub conflicts: u64,
     pub recent_conflicts: Vec<String>,
     pub checkouts: Vec<CheckoutStatus>,
@@ -261,7 +275,7 @@ impl StatusLedger {
         MasterStatus {
             health: classify(&flow, &queues, errs),
             connected: slaves.iter().filter(|s| s.connected).count(),
-            master_epoch, master_seq, flow, queues, last_error, slaves,
+            master_epoch, master_seq, flow, queues, last_error, disk_full: None, storage_failed: None, slaves,
         }
     }
 
@@ -279,7 +293,7 @@ impl StatusLedger {
         let errs = last_error.as_ref().map_or(0, |e| e.count);
         SlaveStatus {
             health: classify(&flow, &queues, errs), link, flow, queues, last_error,
-            conflicts: 0, recent_conflicts: Vec::new(), checkouts: Vec::new(),
+            storage_failed: None, conflicts: 0, recent_conflicts: Vec::new(), checkouts: Vec::new(),
         }
     }
 
@@ -299,6 +313,15 @@ impl StatusLedger {
 }
 
 impl MasterStatus {
+    pub fn storage_failed(reason: String) -> Self {
+        Self {
+            health: Health::Failed, connected: 0, master_epoch: 0, master_seq: 0,
+            flow: Flow::default(), queues: Queues::default(),
+            last_error: Some(LastError { reason: sanitize_reason(&reason), count: 1 }),
+            disk_full: None, storage_failed: Some(reason), slaves: Vec::new(),
+        }
+    }
+
     pub fn lines(&self, period_secs: u64) -> Vec<String> {
         let total_conflicts: u64 = self.slaves.iter().flat_map(|s| &s.checkouts).map(|c| c.conflicts).sum();
         let mut header = format!(
@@ -307,6 +330,8 @@ impl MasterStatus {
             status_tail(&self.flow, &self.queues, true, &self.last_error),
         );
         if total_conflicts > 0 { let _ = write!(header, " conflicts={total_conflicts}"); }
+        if let Some(ref d) = self.disk_full { let _ = write!(header, " disk_full={} free_bytes={} since={}", d.dir, d.free_bytes, d.since); }
+        if let Some(ref e) = self.storage_failed { let _ = write!(header, " storage_failed={}", sanitize_reason(e)); }
         let mut out = vec![header];
         for slave in &self.slaves {
             let mut line = format!(
@@ -333,11 +358,20 @@ impl MasterStatus {
 }
 
 impl SlaveStatus {
+    pub fn storage_failed(reason: String) -> Self {
+        Self {
+            health: Health::Failed, link: "disconnected".into(), flow: Flow::default(), queues: Queues::default(),
+            last_error: Some(LastError { reason: sanitize_reason(&reason), count: 1 }),
+            storage_failed: Some(reason), conflicts: 0, recent_conflicts: Vec::new(), checkouts: Vec::new(),
+        }
+    }
+
     pub fn line(&self, period_secs: u64) -> String {
         let mut line = format!(
             "status {period_secs}s health={} link={} {}",
             self.health.as_str(), self.link, status_tail(&self.flow, &self.queues, false, &self.last_error),
         );
+        if let Some(ref e) = self.storage_failed { let _ = write!(line, " storage_failed={}", sanitize_reason(e)); }
         if self.conflicts > 0 {
             let _ = write!(line, " conflicts={}", self.conflicts);
             if !self.recent_conflicts.is_empty() {
@@ -357,6 +391,8 @@ impl SlaveStatus {
             );
             if let Some(ts) = ck.last_catchup_at { let _ = write!(l, " last_catchup_at={ts}"); }
             if ck.conflicts > 0 { let _ = write!(l, " conflicts={}", ck.conflicts); }
+            if let Some(ref d) = ck.disk_full { let _ = write!(l, " disk_full={} free_bytes={} needed_bytes={} since={}", d.dir, d.free_bytes, d.needed_bytes, d.since); }
+            if let Some(ref c) = ck.central_disk_full { let _ = write!(l, " central_disk_full=true since={}", c.since); }
             out.push(l);
         }
         out

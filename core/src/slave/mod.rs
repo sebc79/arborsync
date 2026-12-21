@@ -8,7 +8,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::apply;
 use crate::config::{ConfigError, LoadedCheckout, LoadedSlave, ReloadError, SlaveReload};
@@ -29,7 +29,9 @@ use crate::protocol::{
     CHANGES_PAGE_MAX_BYTES, ChangeEntry, ChangeKind, CheckoutRef, ProtocolMessage, TransferFailure,
     TransferId, TransferOutcome, TransferResult,
 };
-use crate::status::{CheckoutStatus, Queues, SlaveStatus, StatusLedger};
+use crate::status::{
+    CentralDiskFullStatus, CheckoutStatus, DiskFullStatus, Health, Queues, SlaveStatus, StatusLedger,
+};
 use crate::storage::{CheckoutId, LastSyncedRow, RedbStorage, RedbStoreError};
 use crate::transfer::BulkTransfer;
 use crate::tune::Tune;
@@ -86,10 +88,14 @@ pub enum SlaveError {
         #[source]
         source: io::Error,
     },
+    #[error("no space left on device: {}", dir.display())]
+    NoSpace { dir: PathBuf },
+    #[error("storage failed: {0}")]
+    StorageFailed(String),
     #[error(transparent)]
-    Apply(#[from] apply::ApplyError),
+    Apply(apply::ApplyError),
     #[error("index: {0}")]
-    Index(#[from] RedbStoreError),
+    Index(RedbStoreError),
     #[error(transparent)]
     Path(#[from] PathError),
     #[error("unknown checkout {0}")]
@@ -101,15 +107,35 @@ pub enum SlaveError {
 }
 
 impl SlaveError {
-    fn index(err: RedbStoreError) -> Self {
-        Self::Index(err)
+    pub fn storage_failed_reason(&self) -> Option<&str> {
+        match self { Self::StorageFailed(r) => Some(r), _ => None }
     }
+
+    fn index(err: RedbStoreError) -> Self { Self::from(err) }
 
     fn io<P: AsRef<Path> + ?Sized>(path: &P) -> impl Fn(io::Error) -> Self + '_ {
         let path = path.as_ref();
-        move |source| Self::Io {
-            path: path.to_path_buf(),
-            source,
+        move |source| if crate::disk::is_out_of_space(&source) {
+            Self::NoSpace { dir: crate::disk::space_dir(path) }
+        } else {
+            Self::Io { path: path.to_path_buf(), source }
+        }
+    }
+}
+
+impl From<RedbStoreError> for SlaveError {
+    fn from(err: RedbStoreError) -> Self {
+        if err.is_io_failure() { Self::StorageFailed(err.to_string()) } else { Self::Index(err) }
+    }
+}
+
+impl From<apply::ApplyError> for SlaveError {
+    fn from(err: apply::ApplyError) -> Self {
+        match err {
+            apply::ApplyError::Io { path, source } if crate::disk::is_out_of_space(&source) => {
+                Self::NoSpace { dir: crate::disk::space_dir(&path) }
+            }
+            other => Self::Apply(other),
         }
     }
 }
@@ -117,8 +143,8 @@ impl SlaveError {
 impl From<ObserveError> for SlaveError {
     fn from(err: ObserveError) -> Self {
         match err {
-            ObserveError::Io { path, source } => Self::Io { path, source },
-            ObserveError::Index(err) => Self::Index(err),
+            ObserveError::Io { path, source } => Self::io(&path)(source),
+            ObserveError::Index(err) => Self::from(err),
             ObserveError::Path(err) => Self::Path(err),
         }
     }
@@ -223,6 +249,22 @@ impl Verify {
     }
 }
 
+pub(super) struct DiskFullState {
+    pub dir: PathBuf,
+    pub free_bytes: u64,
+    pub needed_bytes: u64,
+    pub since: u64,
+    pub entered_at: Instant,
+}
+
+pub(super) struct CentralDiskFull {
+    pub since: u64,
+    pub entered_at: Instant,
+    pub next_retry: Instant,
+    pub backoff_secs: u64,
+    pub retry_pending: bool,
+}
+
 pub(super) struct Checkout {
     id: CheckoutId,
     central: CanonicalPath,
@@ -230,6 +272,7 @@ pub(super) struct Checkout {
     case_insensitive: bool,
     master_epoch: u64,
     synced_seq: u64,
+    pending_synced_seq: u64,
     known_master_seq: u64,
     catchup: Catchup,
     verify: Verify,
@@ -241,6 +284,8 @@ pub(super) struct Checkout {
     recent_conflicts: Vec<(SystemTime, String)>,
     last_catchup_at: Option<u64>,
     catchup_completions: u64,
+    disk_full: Option<DiskFullState>,
+    central_disk_full: Option<CentralDiskFull>,
 }
 
 impl Checkout {
@@ -250,9 +295,10 @@ impl Checkout {
         let ignores = Arc::new(RwLock::new(CombinedIgnores::new(IgnoreRules::defaults(), loaded.ignores().clone(), central.clone())));
         let observer = Observer::checkout(local.clone(), id.clone(), central.clone(), ignores);
         Self {
-            id, central, local, case_insensitive, master_epoch, synced_seq, known_master_seq: 0,
+            id, central, local, case_insensitive, master_epoch, synced_seq, pending_synced_seq: 0, known_master_seq: 0,
             catchup: Catchup::Idle, verify: Verify::Idle, plan_gate: PlanGate::Live, cycle: CheckoutCycle::default(),
             observer, catchup_trash: HashMap::new(), conflict_count, recent_conflicts, last_catchup_at: None, catchup_completions: 0,
+            disk_full: None, central_disk_full: None,
         }
     }
     pub(super) fn is_ignored(&self, path: &CanonicalPath, is_dir: bool) -> bool { self.observer.is_ignored(path, is_dir) }
@@ -284,6 +330,7 @@ impl Checkout {
     pub(super) fn reset_catchup(&mut self) {
         self.catchup = Catchup::Idle;
         self.verify = Verify::Idle;
+        self.pending_synced_seq = 0;
         self.reclaim_catchup_trash();
     }
 }
@@ -412,7 +459,82 @@ impl Slave {
     pub fn is_subscribed(&self) -> bool { self.subscribed }
     pub fn is_held(&self, checkout_id: &str) -> bool { self.checkouts.get(checkout_id).is_some_and(|ck| ck.plan_gate.is_held()) }
     pub fn is_checkout_live(&self, checkout_id: &str) -> bool { self.checkouts.get(checkout_id).is_some_and(|ck| ck.plan_gate.is_live()) }
+    pub fn is_disk_full(&self, checkout_id: &str) -> bool { self.checkouts.get(checkout_id).is_some_and(|ck| ck.disk_full.is_some() || ck.central_disk_full.is_some()) }
     pub fn checkout_conflicts(&self, checkout_id: &str) -> u64 { self.checkouts.get(checkout_id).map_or(0, |ck| ck.conflict_count) }
+
+    pub(super) fn enter_disk_full(&mut self, checkout_id: &str, dir: PathBuf, needed_bytes: u64) {
+        let free_bytes = crate::disk::available_bytes(&dir).unwrap_or(0);
+        self.drop_pending_downloads_for_checkout(checkout_id);
+        let Some(ck) = self.checkouts.get_mut(checkout_id) else { return };
+        ck.reset_catchup();
+        if let Some(st) = &mut ck.disk_full {
+            st.free_bytes = free_bytes;
+            st.needed_bytes = st.needed_bytes.max(needed_bytes);
+        } else {
+            log::warn!("disk full on checkout={checkout_id} dir={} free_bytes={free_bytes} needed_bytes={needed_bytes}; pausing downloads and apply", dir.display());
+            ck.disk_full = Some(DiskFullState { dir, free_bytes, needed_bytes, since: crate::storage::now_wall_secs(), entered_at: Instant::now() });
+        }
+    }
+
+    pub(super) fn enter_central_disk_full(&mut self, checkout_id: &str) {
+        let Some(ck) = self.checkouts.get_mut(checkout_id) else { return };
+        if let Some(st) = &mut ck.central_disk_full {
+            st.retry_pending = false;
+        } else {
+            log::warn!("central disk full for checkout={checkout_id}; pausing uploads");
+            let now = Instant::now();
+            ck.central_disk_full = Some(CentralDiskFull { since: crate::storage::now_wall_secs(), entered_at: now, next_retry: now + Duration::from_secs(5), backoff_secs: 5, retry_pending: false });
+        }
+    }
+
+    pub fn poll_disk_full(&mut self) -> Vec<SlaveStep> {
+        self.poll_disk_full_at(Instant::now())
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn poll_disk_full_at_for_test(&mut self, now: Instant) -> Vec<SlaveStep> {
+        self.poll_disk_full_at(now)
+    }
+
+    fn poll_disk_full_at(&mut self, now: Instant) -> Vec<SlaveStep> {
+        let mut msgs = Vec::new();
+        for id in self.sorted_checkout_ids() {
+            let recovered = self.checkouts.get_mut(&id).is_some_and(|ck| {
+                let Some(st) = &mut ck.disk_full else { return false };
+                let Ok(free) = crate::disk::available_bytes(&st.dir) else { return false };
+                st.free_bytes = free;
+                if free >= st.needed_bytes.saturating_add(crate::disk::DISK_RESERVE) {
+                    log::info!("disk space recovered on checkout={id} dir={} free_bytes={free} after={}s; resuming sync", st.dir.display(), st.entered_at.elapsed().as_secs());
+                    ck.disk_full = None;
+                    return true;
+                }
+                false
+            });
+            if recovered && self.subscribed {
+                msgs.extend(self.pull_changes(&id, false));
+            }
+            let due = self.checkouts.get_mut(&id).is_some_and(|ck| {
+                let Some(st) = &mut ck.central_disk_full else { return false };
+                if now >= st.next_retry {
+                    st.backoff_secs = (st.backoff_secs * 2).min(60);
+                    st.next_retry = now + Duration::from_secs(st.backoff_secs);
+                    st.retry_pending = true;
+                    return true;
+                }
+                false
+            });
+            if due && self.subscribed && self.checkouts.get(&id).is_some_and(|ck| !ck.is_catching_up() && ck.cycle.has_pending_work()) {
+                let mut plan = crate::hashing::HashPlan::default();
+                if self.run_checkout_cycle_limit(&id, &mut plan, Some(1)).is_ok() {
+                    self.pending_hash.extend(plan.hash);
+                    msgs.extend(plan.send);
+                    let _ = self.pump_transfers(&mut msgs);
+                }
+            }
+        }
+        for m in &msgs { self.status.outbound(None, m); }
+        if msgs.is_empty() { Vec::new() } else { vec![SlaveStep::Reply(Reply::Send(msgs))] }
+    }
 
     pub fn is_checkout_settled(&self, id: &str, min_completions: Option<u64>) -> bool {
         self.checkouts.get(id).is_some_and(|ck| {
@@ -779,8 +901,13 @@ impl Slave {
                 tmp_bytes: dir_size_bytes(&ck.local.join(RESERVED_TMP)), conflicts: ck.conflict_count,
                 recent_conflicts: ck.recent_conflicts.iter().map(|(_, p)| p.clone()).collect(),
                 last_catchup_at: ck.last_catchup_at, held: !ck.plan_gate.is_live(),
+                disk_full: ck.disk_full.as_ref().map(|d| DiskFullStatus { dir: d.dir.display().to_string(), free_bytes: d.free_bytes, needed_bytes: d.needed_bytes, since: d.since }),
+                central_disk_full: ck.central_disk_full.as_ref().map(|c| CentralDiskFullStatus { since: c.since }),
             })
         }).collect();
+        if status.checkouts.iter().any(|c| c.disk_full.is_some() || c.central_disk_full.is_some()) {
+            status.health = Health::Failed;
+        }
         status
     }
 
@@ -1111,7 +1238,7 @@ impl Slave {
             return Ok(Vec::new());
         };
         ck.known_master_seq = ck.known_master_seq.max(master_seq);
-        if ck.plan_gate.is_held() {
+        if ck.plan_gate.is_held() || ck.disk_full.is_some() {
             ck.reset_catchup();
             return Ok(Vec::new());
         }
@@ -1323,12 +1450,17 @@ impl Slave {
                     }
                     None => (None, false),
                 };
+                if let Some(ref ck_name) = accepted_ck {
+                    if let Some(prev) = self.checkouts.get_mut(ck_name).and_then(|ck| ck.central_disk_full.take()) {
+                        log::info!("central disk space recovered for checkout={ck_name} after={}s; resuming uploads", prev.entered_at.elapsed().as_secs());
+                    }
+                }
                 let mut out = self.advance_cycles_to_pending()?;
                 if let Some(ck_name) = accepted_ck {
                     if master_seq > 0 {
                         let ff = self.checkouts.get_mut(&ck_name).is_some_and(|ck| {
                             ck.known_master_seq = ck.known_master_seq.max(master_seq);
-                            if !can_fast_forward || ck.is_catching_up() || master_seq <= ck.synced_seq {
+                            if !can_fast_forward || ck.is_catching_up() || ck.pending_synced_seq > 0 || master_seq <= ck.synced_seq {
                                 return false;
                             }
                             if op_seqs.is_empty() {
@@ -1378,14 +1510,20 @@ impl Slave {
                 }
                 let keep_strict_descendants = current.as_ref().is_some_and(FileMetadata::is_dir);
                 self.clear_dirty_for_path(&checkout_id, &path, keep_strict_descendants);
-                let mut msgs = match current {
-                    None => {
-                        self.remove_path_for_sync(&checkout_id, &path, SidecarPolicy::AlwaysIfDiffers, false)?;
-                        Vec::new()
-                    }
+                let needed = current.as_ref().map_or(0, FileMetadata::size);
+                let apply_res = match current {
+                    None => self.remove_path_for_sync(&checkout_id, &path, SidecarPolicy::AlwaysIfDiffers, false).map(|()| Vec::new()),
                     Some(winner) => self.apply_new(
                         &checkout_id, path, winner, SidecarPolicy::AlwaysIfDiffers, (master_seq > 0).then_some(master_seq), None,
-                    )?,
+                    ),
+                };
+                let mut msgs = match apply_res {
+                    Ok(m) => m,
+                    Err(SlaveError::NoSpace { dir }) => {
+                        self.enter_disk_full(&checkout_id, dir, needed);
+                        return Ok(Vec::new());
+                    }
+                    Err(err) => return Err(err),
                 };
                 msgs.extend(self.advance_cycles_to_pending()?);
                 if master_seq > 0 && self.subscribed {
@@ -1395,23 +1533,39 @@ impl Slave {
                 Ok(msgs)
             }
             TransferOutcome::Failed(failure) => {
-                if failure == TransferFailure::MissingBlob && self.checkouts.contains_key(&checkout_id) {
-                    if let Some((_, commit)) = commit {
-                        for entry in commit.ops {
-                            let mode = match entry {
-                                InFlightEntry::Put { .. } => DirtyMode::FORCE_OFFER,
-                                InFlightEntry::Delete { .. } => DirtyMode::CHANGED,
-                            };
-                            self.mark_dirty(&checkout_id, entry.path().clone(), mode);
-                        }
-                    } else {
-                        self.mark_dirty(&checkout_id, path, DirtyMode::FORCE_OFFER);
+                if failure == TransferFailure::NoSpace {
+                    if id.is_none() {
+                        self.abort_uploads_no_space();
+                    } else if self.checkouts.contains_key(&checkout_id) {
+                        self.requeue_failed_commit(&checkout_id, commit, path);
+                        self.enter_central_disk_full(&checkout_id);
                     }
+                } else if failure.is_retryable() && self.checkouts.contains_key(&checkout_id) {
+                    self.requeue_failed_commit(&checkout_id, commit, path);
                 }
                 let mut out = self.advance_cycles_to_pending()?;
                 self.maybe_emit_root_report(&checkout_id, &mut out)?;
                 Ok(out)
             }
+        }
+    }
+
+    fn requeue_failed_commit(
+        &mut self,
+        checkout_id: &str,
+        commit: Option<(String, cycle::InFlightCommit)>,
+        path: CanonicalPath,
+    ) {
+        if let Some((ck, commit)) = commit {
+            for entry in commit.ops {
+                let mode = match entry {
+                    InFlightEntry::Put { .. } => DirtyMode::FORCE_OFFER,
+                    InFlightEntry::Delete { .. } => DirtyMode::CHANGED,
+                };
+                self.mark_dirty(&ck, entry.path().clone(), mode);
+            }
+        } else {
+            self.mark_dirty(checkout_id, path, DirtyMode::FORCE_OFFER);
         }
     }
 
@@ -1592,7 +1746,7 @@ impl Slave {
             return Ok(());
         }
         let prepared = apply::PreparedEntry::from_source(new.clone(), source);
-        let applied = match apply::mutate(
+        let mut applied = match apply::mutate(
             &local,
             &relative,
             apply::Mutation::ForceInstall(prepared),
@@ -1602,16 +1756,17 @@ impl Slave {
                 unreachable!("ForceInstall with prepared content never diverges")
             }
         };
-        if let Some(old) = applied.old() {
-            let _ = self.preserve_displaced(
-                checkout_id,
-                path,
-                old,
-                Some(new.kind()),
-                new.content_hash(),
-                sidecar_policy,
-                false,
-            )?;
+        if let Some(old) = applied.take_old() {
+            if let Err(err) = self.preserve_displaced(
+                checkout_id, path, &old, Some(new.kind()), new.content_hash(), sidecar_policy, false,
+            ) {
+                if matches!(err, SlaveError::NoSpace { .. }) {
+                    if let Ok(t) = HostPath::resolve(&local, &relative) {
+                        if fs::rename(old.tmp_path(), t.as_path()).is_ok() { let _ = old.into_trash_path(); }
+                    }
+                }
+                return Err(err);
+            }
         }
         let ck = self.checkout(checkout_id)?.id.clone();
         self.index_ancestors(checkout_id, path, index::LastSynced::AdoptLeaf)?;
@@ -1736,9 +1891,20 @@ impl Slave {
         };
         let had_old = applied.old().is_some();
         if let Some(old) = applied.take_old() {
-            if let Some((hash, size)) = self.preserve_displaced(
+            let preserved = match self.preserve_displaced(
                 checkout_id, path, &old, None, ContentHash::ZERO, policy, stash_trash,
-            )? {
+            ) {
+                Ok(v) => v,
+                Err(err) => {
+                    if matches!(err, SlaveError::NoSpace { .. }) {
+                        if let Ok(t) = HostPath::resolve(&local, &relative) {
+                            if fs::rename(old.tmp_path(), t.as_path()).is_ok() { let _ = old.into_trash_path(); }
+                        }
+                    }
+                    return Err(err);
+                }
+            };
+            if let Some((hash, size)) = preserved {
                 let tmp = old.into_trash_path();
                 match apply::move_to_catchup_trash(&local, &tmp)? {
                     Some(trash_path) => self.record_catchup_trash(checkout_id, hash, size, trash_path),

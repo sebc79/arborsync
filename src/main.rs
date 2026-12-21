@@ -80,6 +80,11 @@ impl Shutdown {
         Self { rx }
     }
 
+    #[cfg(test)]
+    pub(crate) fn from_watch(rx: tokio::sync::watch::Receiver<bool>) -> Self {
+        Self { rx }
+    }
+
     pub(crate) fn is_triggered(&self) -> bool {
         *self.rx.borrow()
     }

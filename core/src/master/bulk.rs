@@ -3,7 +3,7 @@ use crate::cdc::{self, BlobManifest, ChunkHash, ChunkRef, FastCdc, PartBuilder};
 use crate::hash::ContentHash;
 use crate::meta::EntryKind;
 use crate::path::{CanonicalPath, HostPath};
-use crate::protocol::{BulkHeader, ProtocolMessage};
+use crate::protocol::{BulkHeader, ProtocolMessage, TransferOutcome, TransferResult};
 use crate::storage::CheckoutId;
 use crate::transfer::{FulfillJob, ReceiveBulkJob, ReceiveBulkOutcome, ReceiveBulkPlan};
 
@@ -40,7 +40,9 @@ impl Master {
                 self.status.apply_ok(slave.as_deref());
             }
             Reply::Send(
-                ProtocolMessage::Error { .. } | ProtocolMessage::BlobMissing { .. },
+                ProtocolMessage::Error { .. }
+                | ProtocolMessage::BlobMissing { .. }
+                | ProtocolMessage::TransferResult(TransferResult { outcome: TransferOutcome::Failed(_), .. }),
             ) => {
                 self.status.apply_fail(slave.as_deref());
             }
@@ -107,6 +109,10 @@ impl Master {
                 self.in_flight_parts.remove(&(peer, content_hash));
                 Ok(Reply::Send(ProtocolMessage::BlobMissing { content_hash }))
             }
+            ReceiveBulkOutcome::NoSpace { content_hash, .. } => {
+                self.in_flight_parts.remove(&(peer, content_hash));
+                Ok(self.peer_no_space(peer, None, self.central_root.clone()))
+            }
         }
     }
 
@@ -122,50 +128,46 @@ impl Master {
         chunks: Vec<ChunkRef>,
         hint_path: Option<CanonicalPath>,
     ) -> Result<Reply, MasterError> {
-        if size == 0 || self.has_local_blob(peer, content_hash, size)? {
+        if size == 0 {
             return Ok(Reply::Send(ProtocolMessage::BlobReady { content_hash }));
         }
-        let manifest = BlobManifest {
-            content_hash,
-            size,
-            chunks,
-        };
-        let Some(mut part) = PartBuilder::create(&self.central_root, &manifest)
-            .map_err(MasterError::io(&self.central_root))?
-        else {
-            return Ok(Reply::Send(ProtocolMessage::BlobMissing { content_hash }));
-        };
-        if let Some(ref hint) = hint_path {
-            if self
-                .cfg
-                .acl_for_public_key(&peer)
-                .is_some_and(|acl| acl.allows_central(hint) && !self.cfg.ignores().is_ignored(hint, false))
-            {
-                if let Some(host) = self.central_host(hint) {
-                    part.fill_from_basis(&[host])
-                        .map_err(MasterError::io(&self.central_root))?;
+        if self.disk_full.is_some() {
+            return Ok(self.peer_no_space(peer, hint_path, self.central_root.clone()));
+        }
+        if self.has_local_blob(peer, content_hash, size)? {
+            return Ok(Reply::Send(ProtocolMessage::BlobReady { content_hash }));
+        }
+        let res = (|| -> Result<Reply, MasterError> {
+            crate::disk::check_space(&self.central_root, size).map_err(MasterError::io(&self.central_root))?;
+            let manifest = BlobManifest { content_hash, size, chunks };
+            let Some(mut part) = PartBuilder::create(&self.central_root, &manifest).map_err(MasterError::io(&self.central_root))? else {
+                return Ok(Reply::Send(ProtocolMessage::BlobMissing { content_hash }));
+            };
+            if let Some(ref hint) = hint_path {
+                if self.cfg.acl_for_public_key(&peer).is_some_and(|acl| acl.allows_central(hint) && !self.cfg.ignores().is_ignored(hint, false)) {
+                    if let Some(host) = self.central_host(hint) {
+                        part.fill_from_basis(&[host]).map_err(MasterError::io(&self.central_root))?;
+                    }
                 }
             }
+            if part.is_complete() {
+                return match part.finalize().map_err(MasterError::io(&self.central_root))? {
+                    Some(staged) => {
+                        self.in_flight_parts.remove(&(peer, content_hash));
+                        self.staged_uploads.insert((peer, content_hash), staged);
+                        Ok(Reply::Send(ProtocolMessage::BlobReady { content_hash }))
+                    }
+                    None => Ok(Reply::Send(ProtocolMessage::BlobMissing { content_hash })),
+                };
+            }
+            let missing = part.missing_chunks();
+            self.in_flight_parts.insert((peer, content_hash), part);
+            Ok(Reply::Send(ProtocolMessage::NeedChunks { content_hash, missing }))
+        })();
+        match res {
+            Err(MasterError::NoSpace { dir }) => Ok(self.peer_no_space(peer, hint_path, dir)),
+            other => other,
         }
-        if part.is_complete() {
-            return match part
-                .finalize()
-                .map_err(MasterError::io(&self.central_root))?
-            {
-                Some(staged) => {
-                    self.in_flight_parts.remove(&(peer, content_hash));
-                    self.staged_uploads.insert((peer, content_hash), staged);
-                    Ok(Reply::Send(ProtocolMessage::BlobReady { content_hash }))
-                }
-                None => Ok(Reply::Send(ProtocolMessage::BlobMissing { content_hash })),
-            };
-        }
-        let missing = part.missing_chunks();
-        self.in_flight_parts.insert((peer, content_hash), part);
-        Ok(Reply::Send(ProtocolMessage::NeedChunks {
-            content_hash,
-            missing,
-        }))
     }
 
     /// Handle `NeedBlob` (download): ACL-check `CONTENT_INDEX` for `peer` and

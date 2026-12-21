@@ -310,9 +310,10 @@ async fn receive_bulk_outcome_from<R: AsyncRead + Unpin>(
     size: u64,
     job: ReceiveBulkJob,
 ) -> Result<ReceiveBulkOutcome, TransportError> {
-    let content_hash = job.part.content_hash();
+    let (content_hash, part_size) = (job.part.content_hash(), job.part.size());
     let session_gen = job.session_gen;
     let mut part = Some(job.part);
+    let mut no_space = false;
     let mut reader = BulkLogicalReader::new(recv, size);
     let mut hdr_buf = [0u8; CHUNK_RECORD_HEADER_LEN];
 
@@ -335,12 +336,18 @@ async fn receive_bulk_outcome_from<R: AsyncRead + Unpin>(
             })
             .await
             .map_err(|err| TransportError::Stream(format!("part write join: {err}")))?;
-            if ok.map_err(|err| TransportError::Stream(err.to_string()))? {
-                part = Some(p);
+            match ok {
+                Ok(true) => part = Some(p),
+                Ok(false) => {}
+                Err(e) if crate::disk::is_out_of_space(&e) => no_space = true,
+                Err(e) => return Err(TransportError::Stream(e.to_string())),
             }
         }
     }
     reader.finish().await?;
+    if no_space {
+        return Ok(ReceiveBulkOutcome::NoSpace { content_hash, needed: part_size });
+    }
     let Some(p) = part else {
         return Ok(ReceiveBulkOutcome::Failed { content_hash });
     };

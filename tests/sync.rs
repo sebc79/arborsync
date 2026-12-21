@@ -931,7 +931,7 @@ fn status_json_snapshot_and_human_output_for_master_and_slave() {
     let slave_v = status_json(&slave_cfg);
     assert_eq!(
         sorted_keys(&slave_v),
-        vec!["checkouts", "conflicts", "flow", "health", "last_error", "link", "queues", "recent_conflicts"]
+        vec!["checkouts", "conflicts", "flow", "health", "last_error", "link", "queues", "recent_conflicts", "storage_failed"]
     );
     assert_eq!(slave_v["link"], "connected");
     assert!(slave_v["last_error"].is_null());
@@ -940,9 +940,9 @@ fn status_json_snapshot_and_human_output_for_master_and_slave() {
     assert_eq!(
         sorted_keys(ck),
         vec![
-            "catchup", "conflicts", "dirty", "held", "id", "in_flight_commits",
-            "known_master_seq", "lag", "last_catchup_at", "pending_downloads",
-            "recent_conflicts", "synced_seq", "tmp_bytes"
+            "catchup", "central_disk_full", "conflicts", "dirty", "disk_full", "held", "id",
+            "in_flight_commits", "known_master_seq", "lag", "last_catchup_at",
+            "pending_downloads", "recent_conflicts", "synced_seq", "tmp_bytes"
         ]
     );
     assert_eq!(ck["id"], "src");
@@ -960,7 +960,7 @@ fn status_json_snapshot_and_human_output_for_master_and_slave() {
     let master_v = status_json(&master_cfg);
     assert_eq!(
         sorted_keys(&master_v),
-        vec!["connected", "flow", "health", "last_error", "master_epoch", "master_seq", "queues", "slaves"]
+        vec!["connected", "disk_full", "flow", "health", "last_error", "master_epoch", "master_seq", "queues", "slaves", "storage_failed"]
     );
     assert_eq!(master_v["connected"], 1);
     assert!(master_v["master_epoch"].as_u64().unwrap() > 0);
