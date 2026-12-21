@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
@@ -13,14 +13,20 @@ use std::time::{Duration, Instant};
 use arborsync_core::config::{
     CheckoutConfig, MasterConfig, MasterTransport, SlaveAcl, SlaveConfig, TransportKind,
 };
+use arborsync_core::disk::{DISK_RESERVE, available_bytes, is_out_of_space};
 use arborsync_core::meta::hash_bytes;
+use arborsync_core::status::{MasterStatus, SlaveStatus};
 use arborsync_core::tune::TuneSpec;
 
 use crate::oracle::{
     ActorView, EntryKey, Health, LocalSnap, Observed, Residue, SnapBody, StatusSnap, TreeSnap,
     status_settled,
 };
-use crate::schedule::{Actor, Bin, DiskOp, Layout, MtimeNs, RelPath, SecondView, SpecialFile, UnixMode, WorldOp};
+use crate::proxy::TcpProxy;
+use crate::schedule::{
+    Actor, Bin, DiskFullMode, DiskOp, Layout, MtimeNs, RelPath, ResetTarget, SecondView,
+    SpecialFile, UnixMode, WorldOp,
+};
 use crate::types::{Finding, HarnessError};
 
 const SETTLE_LIMIT: Duration = Duration::from_secs(30);
@@ -245,6 +251,14 @@ impl Daemon {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct WorldOptions {
+    pub use_tcp_proxy: bool,
+    pub disk_full_dir: Option<PathBuf>,
+    pub ignore_patterns: Vec<String>,
+    pub max_connection_attempts_per_minute: Option<u32>,
+}
+
 struct SlaveDraft {
     id: String,
     index: u8,
@@ -255,21 +269,26 @@ struct SlaveDraft {
     central: String,
     toml_path: PathBuf,
     log_path: PathBuf,
+    control_socket: PathBuf,
     prefix: String,
 }
 
 pub(crate) struct World {
     root: PrivateRoot,
     layout: Layout,
+    options: WorldOptions,
     phase: Phase,
     addr: Option<BoundAddr>,
     yard: [u8; 32],
     yard_path: PathBuf,
     central_tree: PathBuf,
     central_root: PathBuf,
+    master_db: PathBuf,
     master_toml: PathBuf,
     master_toml_clean: String,
     master_log: PathBuf,
+    harness_tmp: PathBuf,
+    disk_full_tmp: Option<PathBuf>,
     manifest: PathBuf,
     child_tmp: PathBuf,
     bin: PathBuf,
@@ -277,7 +296,9 @@ pub(crate) struct World {
     master_public: String,
     daemons: Vec<Daemon>,
     slaves: Vec<SlaveDraft>,
+    proxies: Vec<TcpProxy>,
     frozen: BTreeSet<Actor>,
+    tmp_seq: AtomicU64,
 }
 
 pub(crate) enum Boot {
@@ -291,7 +312,16 @@ pub(crate) enum Wait {
 }
 
 impl World {
+    #[cfg(test)]
     pub(crate) fn claim(bin: &Bin, layout: &Layout) -> Result<Self, HarnessError> {
+        Self::claim_with(bin, layout, WorldOptions::default())
+    }
+
+    pub(crate) fn claim_with(
+        bin: &Bin,
+        layout: &Layout,
+        options: WorldOptions,
+    ) -> Result<Self, HarnessError> {
         let root = create_root()?;
         let owner = std::process::id();
         let manifest = root.path().join("manifest");
@@ -302,6 +332,8 @@ impl World {
         )?;
         let child_tmp = root.path().join("tmp");
         fs::create_dir_all(&child_tmp).map_err(ioe)?;
+        let harness_tmp = root.path().join("htmp");
+        fs::create_dir_all(&harness_tmp).map_err(ioe)?;
         let central_root = root.path().join("central");
         let central_tree = central_root.join("src");
         fs::create_dir_all(&central_tree).map_err(ioe)?;
@@ -320,12 +352,27 @@ impl World {
         let yard = hash_bytes(b"yard-marker-v1").into_bytes();
         fs::create_dir_all(root.path().join("epochs")).map_err(ioe)?;
 
+        let disk_full_canon = match &options.disk_full_dir {
+            Some(dir) => Some(dir.canonicalize().map_err(ioe)?),
+            None => None,
+        };
+        let disk_full_tmp = if let Some(ref df_dir) = disk_full_canon {
+            let tmp = df_dir.join(".harness-tmp");
+            fs::create_dir_all(&tmp).map_err(ioe)?;
+            Some(tmp)
+        } else {
+            None
+        };
+
         let master_key = root.path().join("master.key");
         let master_public = keygen(bin.path(), &master_key)?;
-        guard_config_path(root.path(), &master_key)?;
-        let master_db = root.path().join("master.redb");
+        guard_config_path_any(root.path(), disk_full_canon.as_deref(), &master_key)?;
+        let master_db_dir = root.path().join("m_db");
+        fs::create_dir_all(&master_db_dir).map_err(ioe)?;
+        let master_db = master_db_dir.join("index.redb");
         let master_toml = root.path().join("master.toml");
         let master_log = root.path().join("master.log");
+        let master_sock = root.path().join("m.sock");
         File::create(&master_log).map_err(ioe)?;
 
         let mut slaves = Vec::new();
@@ -335,28 +382,43 @@ impl World {
             // Keep slave paths and Unix socket paths short so `sun_path` stays
             // well under macOS's 104-byte sockaddr_un limit.
             let dir = root.path().join(format!("s{index}"));
-            let checkout = dir.join("c");
+            fs::create_dir_all(&dir).map_err(ioe)?;
+            let (checkout, db_dir) = if index == 0 {
+                if let Some(ref df_dir) = disk_full_canon {
+                    let df_s0 = df_dir.join("s0");
+                    (df_s0.join("c"), df_s0.join("db"))
+                } else {
+                    (dir.join("c"), dir.join("db"))
+                }
+            } else {
+                (dir.join("c"), dir.join("db"))
+            };
             fs::create_dir_all(&checkout).map_err(ioe)?;
+            fs::create_dir_all(&db_dir).map_err(ioe)?;
+            let db_path = db_dir.join("index.redb");
             let key_path = dir.join("slave.key");
             let public = keygen(bin.path(), &key_path)?;
             let prefix = central_prefix(layout, index);
+            let control_socket = root.path().join(format!("s{index}.sock"));
             let draft = SlaveDraft {
                 id: id.into(),
                 index,
                 key_path,
                 public: public.clone(),
-                db_path: dir.join("slave.redb"),
+                db_path,
                 checkout,
                 central: prefix.into(),
                 toml_path: dir.join("slave.toml"),
                 log_path: dir.join("slave.log"),
+                control_socket,
                 prefix: prefix.into(),
             };
             File::create(&draft.log_path).map_err(ioe)?;
-            guard_config_path(root.path(), &draft.key_path)?;
-            guard_config_path(root.path(), &draft.db_path)?;
-            guard_config_path(root.path(), &draft.checkout)?;
-            guard_config_path(root.path(), &draft.toml_path)?;
+            guard_config_path_any(root.path(), disk_full_canon.as_deref(), &draft.key_path)?;
+            guard_config_path_any(root.path(), disk_full_canon.as_deref(), &draft.db_path)?;
+            guard_config_path_any(root.path(), disk_full_canon.as_deref(), &draft.checkout)?;
+            guard_config_path_any(root.path(), disk_full_canon.as_deref(), &draft.toml_path)?;
+            guard_config_path_any(root.path(), disk_full_canon.as_deref(), &draft.control_socket)?;
             acls.push(SlaveAcl {
                 id: draft.id.clone(),
                 public_keys: vec![draft.public.clone()],
@@ -365,13 +427,25 @@ impl World {
             slaves.push(draft);
         }
 
-        for path in [&central_root, &master_db, &master_toml, &master_log, &child_tmp, &yard_path] {
-            guard_config_path(root.path(), path)?;
+        for path in [
+            &central_root,
+            &master_db,
+            &master_toml,
+            &master_log,
+            &master_sock,
+            &child_tmp,
+            &yard_path,
+        ] {
+            guard_config_path_any(root.path(), disk_full_canon.as_deref(), path)?;
         }
         let master_cfg = MasterConfig {
             central_root: central_root.to_string_lossy().into_owned(),
             listen_addr: "127.0.0.1:0".into(),
-            transport: MasterTransport::Both,
+            transport: if options.use_tcp_proxy {
+                MasterTransport::Tcp
+            } else {
+                MasterTransport::Both
+            },
             master_key_path: master_key.to_string_lossy().into_owned(),
             db_path: master_db.to_string_lossy().into_owned(),
             log_level: "info".into(),
@@ -380,10 +454,12 @@ impl World {
             status_interval_seconds: 1,
             max_checkouts_per_slave: 100,
             max_connections: 100,
-            max_connection_attempts_per_minute: 60,
-            control_socket: None,
+            max_connection_attempts_per_minute: options
+                .max_connection_attempts_per_minute
+                .unwrap_or(60),
+            control_socket: Some(master_sock.to_string_lossy().into_owned()),
             control_socket_mode: None,
-            ignore: Vec::new(),
+            ignore: options.ignore_patterns.clone(),
             slaves: acls,
             tune: TuneSpec::default(),
         };
@@ -392,18 +468,25 @@ impl World {
             .map_err(|err| HarnessError::Io(err.to_string()))?;
         write_mode(&master_toml, &toml, 0o600)?;
 
+        let mut opts = options;
+        opts.disk_full_dir = disk_full_canon;
+
         Ok(Self {
             root,
             layout: layout.clone(),
+            options: opts,
             phase: Phase::Claimed,
             addr: None,
             yard,
             yard_path,
             central_tree,
             central_root,
+            master_db,
             master_toml,
             master_toml_clean: toml,
             master_log,
+            harness_tmp,
+            disk_full_tmp,
             manifest,
             child_tmp,
             bin: bin.path().to_path_buf(),
@@ -411,7 +494,9 @@ impl World {
             master_public,
             daemons: Vec::new(),
             slaves,
+            proxies: Vec::new(),
             frozen: BTreeSet::new(),
+            tmp_seq: AtomicU64::new(0),
         })
     }
 
@@ -427,6 +512,245 @@ impl World {
         match actor {
             Actor::Master => &self.central_tree,
             Actor::Slave(ix) => &self.slaves[ix.get() as usize].checkout,
+        }
+    }
+
+    pub(crate) fn central_root(&self) -> &Path {
+        &self.central_root
+    }
+
+    pub(crate) fn slave_count(&self) -> usize {
+        self.slaves.len()
+    }
+
+    pub(crate) fn db_paths(&self) -> Vec<(String, PathBuf)> {
+        let mut out = vec![("master".to_string(), self.master_db.clone())];
+        for s in &self.slaves {
+            out.push((format!("slave:{}", s.index), s.db_path.clone()));
+        }
+        out
+    }
+
+    pub(crate) fn slave_checkouts(&self) -> Vec<PathBuf> {
+        self.slaves.iter().map(|s| s.checkout.clone()).collect()
+    }
+
+    pub(crate) fn daemon_pids(&self) -> Vec<(Actor, u32)> {
+        self.daemons.iter().map(|d| (d.actor, d.pid)).collect()
+    }
+
+    pub(crate) fn master_rescan_sum(&mut self) -> Result<u64, HarnessError> {
+        let _ = self.pump_logs()?;
+        Ok(self
+            .daemons
+            .iter()
+            .find(|d| d.actor == Actor::Master)
+            .map(|d| d.rescan_sum)
+            .unwrap_or(0))
+    }
+
+    pub(crate) fn check_unexpected_exits(&mut self) -> Result<Option<Finding>, HarnessError> {
+        for daemon in &mut self.daemons {
+            if self.frozen.contains(&daemon.actor) {
+                continue;
+            }
+            if daemon.try_wait()? || !pid_alive(daemon.pid) {
+                let raw = fs::read(&daemon.log_path).unwrap_or_default();
+                let note = tail(&String::from_utf8_lossy(&raw));
+                return Ok(Some(Finding::Crash {
+                    actor: daemon.actor.label(),
+                    note: format!("process exited unexpectedly: {note}"),
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn master_status_json(&self) -> Result<MasterStatus, HarnessError> {
+        let output = Command::new(&self.bin)
+            .args(["status", "--json", "--config"])
+            .arg(&self.master_toml)
+            .env_remove("ARBORSYNC_CONFIG")
+            .output()
+            .map_err(ioe)?;
+        if !output.status.success() {
+            return Err(HarnessError::Io(format!(
+                "master status failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        serde_json::from_slice(&output.stdout)
+            .map_err(|err| HarnessError::Io(format!("parse master status json: {err}")))
+    }
+
+    pub(crate) fn slave_status_json(&self, slave: usize) -> Result<SlaveStatus, HarnessError> {
+        let toml = &self.slaves[slave].toml_path;
+        let output = Command::new(&self.bin)
+            .args(["status", "--json", "--config"])
+            .arg(toml)
+            .env_remove("ARBORSYNC_CONFIG")
+            .output()
+            .map_err(ioe)?;
+        if !output.status.success() {
+            return Err(HarnessError::Io(format!(
+                "slave:{slave} status failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        serde_json::from_slice(&output.stdout)
+            .map_err(|err| HarnessError::Io(format!("parse slave:{slave} status json: {err}")))
+    }
+
+    pub(crate) fn sync_wait_slave(&self, slave: usize, timeout_secs: u64) -> Result<i32, HarnessError> {
+        let toml = &self.slaves[slave].toml_path;
+        let output = Command::new(&self.bin)
+            .args(["sync", "--wait", "--timeout"])
+            .arg(timeout_secs.max(1).to_string())
+            .arg("--config")
+            .arg(toml)
+            .env_remove("ARBORSYNC_CONFIG")
+            .output()
+            .map_err(ioe)?;
+        Ok(output.status.code().unwrap_or(2))
+    }
+
+    /// Write `bytes` to `rel` inside `actor`'s tree via a same-filesystem temp
+    /// file, `fsync`, and atomic `rename`. Returns `Ok(true)` ONLY if the rename
+    /// succeeded; returns `Ok(false)` on out-of-space or file/dir collision.
+    pub(crate) fn atomic_write_file(
+        &self,
+        actor: Actor,
+        rel: &RelPath,
+        bytes: &[u8],
+    ) -> Result<bool, HarnessError> {
+        let root = self.tree_root(actor);
+        let host = host_path(root, rel)?;
+        let stage_dir = match actor {
+            Actor::Slave(ix) if ix.get() == 0 => self
+                .disk_full_tmp
+                .as_deref()
+                .unwrap_or(&self.harness_tmp),
+            _ => &self.harness_tmp,
+        };
+        if let Some(parent) = host.parent() {
+            match fs::create_dir_all(parent) {
+                Ok(()) => {}
+                Err(err) if is_benign_live_fs_err(&err) => return Ok(false),
+                Err(err) => return Err(ioe(err)),
+            }
+        }
+        if let Ok(meta) = fs::symlink_metadata(&host) {
+            if meta.file_type().is_dir() {
+                return Ok(false);
+            }
+        }
+        let seq = self.tmp_seq.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = stage_dir.join(format!("w-{}-{seq}.tmp", std::process::id()));
+        let mut file = match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(f) => f,
+            Err(err) if is_benign_live_fs_err(&err) => return Ok(false),
+            Err(err) => return Err(ioe(err)),
+        };
+        if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _ = fs::remove_file(&tmp_path);
+            if is_benign_live_fs_err(&err) {
+                return Ok(false);
+            }
+            return Err(ioe(err));
+        }
+        drop(file);
+        match fs::rename(&tmp_path, &host) {
+            Ok(()) => Ok(true),
+            Err(err) if is_benign_live_fs_err(&err) => {
+                let _ = fs::remove_file(&tmp_path);
+                Ok(false)
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&tmp_path);
+                Err(ioe(err))
+            }
+        }
+    }
+
+    pub(crate) fn live_unlink(&self, actor: Actor, rel: &RelPath) -> Result<bool, HarnessError> {
+        let root = self.tree_root(actor);
+        let host = host_path(root, rel)?;
+        let Ok(meta) = fs::symlink_metadata(&host) else {
+            return Ok(false);
+        };
+        if meta.file_type().is_dir() {
+            return Ok(false);
+        }
+        match fs::remove_file(&host) {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound || is_benign_live_fs_err(&err) => {
+                Ok(false)
+            }
+            Err(err) => Err(ioe(err)),
+        }
+    }
+
+    pub(crate) fn live_rename(
+        &self,
+        actor: Actor,
+        from: &RelPath,
+        to: &RelPath,
+    ) -> Result<Option<Vec<u8>>, HarnessError> {
+        if from == to {
+            return Ok(None);
+        }
+        let root = self.tree_root(actor);
+        let src = host_path(root, from)?;
+        let dst = host_path(root, to)?;
+        let Ok(src_meta) = fs::symlink_metadata(&src) else {
+            return Ok(None);
+        };
+        if !src_meta.file_type().is_file() {
+            return Ok(None);
+        }
+        if let Some(parent) = dst.parent() {
+            if let Err(err) = fs::create_dir_all(parent) {
+                if is_benign_live_fs_err(&err) {
+                    return Ok(None);
+                }
+                return Err(ioe(err));
+            }
+        }
+        if let Ok(dst_meta) = fs::symlink_metadata(&dst) {
+            if dst_meta.file_type().is_dir() {
+                return Ok(None);
+            }
+        }
+        match fs::rename(&src, &dst) {
+            Ok(()) => match fs::read(&dst) {
+                Ok(bytes) => Ok(Some(bytes)),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(err) => Err(ioe(err)),
+            },
+            Err(err)
+                if err.kind() == std::io::ErrorKind::NotFound || is_benign_live_fs_err(&err) =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(ioe(err)),
+        }
+    }
+
+    pub(crate) fn live_mkdir(&self, actor: Actor, rel: &RelPath) -> Result<bool, HarnessError> {
+        let root = self.tree_root(actor);
+        let host = host_path(root, rel)?;
+        if host.symlink_metadata().is_ok() {
+            return Ok(false);
+        }
+        match fs::create_dir_all(&host) {
+            Ok(()) => Ok(true),
+            Err(err) if is_benign_live_fs_err(&err) => Ok(false),
+            Err(err) => Err(ioe(err)),
         }
     }
 
@@ -449,8 +773,20 @@ impl World {
             Err(found) => return Ok(Boot::Failed(found)),
         };
         self.phase = Phase::MasterBound;
+        if self.options.use_tcp_proxy {
+            self.proxies.clear();
+            for _ in 0..self.slaves.len() {
+                self.proxies.push(TcpProxy::start(Some(addr.addr()))?);
+            }
+        }
         for index in 0..self.slaves.len() {
-            if let Some(found) = self.boot_slave(index, addr)? {
+            let connect_addr = if self.options.use_tcp_proxy {
+                BoundAddr::new(self.proxies[index].local_addr())
+                    .expect("proxy loopback bound addr")
+            } else {
+                addr
+            };
+            if let Some(found) = self.boot_slave(index, connect_addr)? {
                 return Ok(Boot::Failed(found));
             }
         }
@@ -482,6 +818,10 @@ impl World {
         addr: BoundAddr,
     ) -> Result<Option<Finding>, HarnessError> {
         self.write_slave_toml(index, addr)?;
+        self.boot_slave_existing(index)
+    }
+
+    fn boot_slave_existing(&mut self, index: usize) -> Result<Option<Finding>, HarnessError> {
         let toml = self.slaves[index].toml_path.clone();
         let log = self.slaves[index].log_path.clone();
         let actor = Actor::Slave(crate::schedule::SlaveIx::new(
@@ -553,6 +893,236 @@ impl World {
             )),
             WorldOp::StruckReload => self.struck_reload(),
             WorldOp::Restore { epoch } => self.restore(*epoch),
+            WorldOp::KillMaster { restart_delay_ms } => self.kill_master(*restart_delay_ms),
+            WorldOp::KillSlave {
+                slave,
+                restart_delay_ms,
+            } => self.kill_slave(*slave, *restart_delay_ms),
+            WorldOp::Pause { slave, secs } => self.pause_slave(*slave, *secs),
+            WorldOp::NetDrop { slave, secs } => self.net_drop(*slave, *secs),
+            WorldOp::DiskFull { secs, mode } => self.disk_full(*secs, *mode),
+            WorldOp::IndexReset { target } => self.index_reset(*target),
+        }
+    }
+
+    pub(crate) fn kill_master(&mut self, restart_delay_ms: u64) -> Result<Boot, HarnessError> {
+        self.require_live()?;
+        self.stop_actor(Actor::Master)?;
+        for proxy in &self.proxies {
+            proxy.set_upstream(None);
+        }
+        if restart_delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(restart_delay_ms));
+        }
+        let addr = match self.boot_master()? {
+            Ok(addr) => addr,
+            Err(found) => return Ok(Boot::Failed(found)),
+        };
+        if self.options.use_tcp_proxy {
+            for proxy in &self.proxies {
+                proxy.set_upstream(Some(addr.addr()));
+            }
+        } else {
+            for index in 0..self.slaves.len() {
+                let actor = Actor::Slave(crate::schedule::SlaveIx::new(
+                    index as u8,
+                    self.layout.slave_count(),
+                )?);
+                self.stop_actor(actor)?;
+                if let Some(found) = self.boot_slave(index, addr)? {
+                    return Ok(Boot::Failed(found));
+                }
+            }
+        }
+        Ok(Boot::Up)
+    }
+
+    pub(crate) fn kill_slave(
+        &mut self,
+        slave: usize,
+        restart_delay_ms: u64,
+    ) -> Result<Boot, HarnessError> {
+        self.require_live()?;
+        let actor = Actor::Slave(crate::schedule::SlaveIx::new(
+            slave as u8,
+            self.layout.slave_count(),
+        )?);
+        self.stop_actor(actor)?;
+        if restart_delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(restart_delay_ms));
+        }
+        match self.boot_slave_existing(slave)? {
+            Some(found) => Ok(Boot::Failed(found)),
+            None => Ok(Boot::Up),
+        }
+    }
+
+    pub(crate) fn pause_slave_start(&mut self, slave: usize) -> Result<FreezeToken, HarnessError> {
+        let actor = Actor::Slave(crate::schedule::SlaveIx::new(
+            slave as u8,
+            self.layout.slave_count(),
+        )?);
+        self.freeze(actor)
+    }
+
+    pub(crate) fn pause_slave_end(&mut self, token: FreezeToken) -> Result<(), HarnessError> {
+        self.thaw(token)
+    }
+
+    fn pause_slave(&mut self, slave: usize, secs: u64) -> Result<Boot, HarnessError> {
+        let token = self.pause_slave_start(slave)?;
+        std::thread::sleep(Duration::from_secs(secs));
+        self.pause_slave_end(token)?;
+        Ok(Boot::Up)
+    }
+
+    pub(crate) fn net_drop_start(&mut self, slave: usize) -> Result<(), HarnessError> {
+        self.require_live()?;
+        let proxy = self.proxies.get(slave).ok_or_else(|| {
+            HarnessError::Sandbox(format!("no tcp proxy for slave:{slave}"))
+        })?;
+        proxy.set_dropping(true);
+        Ok(())
+    }
+
+    pub(crate) fn net_drop_end(&mut self, slave: usize) -> Result<(), HarnessError> {
+        self.require_live()?;
+        let proxy = self.proxies.get(slave).ok_or_else(|| {
+            HarnessError::Sandbox(format!("no tcp proxy for slave:{slave}"))
+        })?;
+        proxy.set_dropping(false);
+        Ok(())
+    }
+
+    fn net_drop(&mut self, slave: usize, secs: u64) -> Result<Boot, HarnessError> {
+        self.net_drop_start(slave)?;
+        std::thread::sleep(Duration::from_secs(secs));
+        self.net_drop_end(slave)?;
+        Ok(Boot::Up)
+    }
+
+    pub(crate) fn disk_full_fill(&self, mode: DiskFullMode) -> Result<(), HarnessError> {
+        let dir = self.options.disk_full_dir.as_deref().ok_or_else(|| {
+            HarnessError::Sandbox("DiskFull requires --disk-full-dir".into())
+        })?;
+        let filler = dir.join("filler");
+        let _ = fs::remove_file(&filler);
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&filler)
+            .map_err(ioe)?;
+        let cap_guard = fs_total_capacity(dir)
+            .unwrap_or(2 * 1024 * 1024 * 1024)
+            .saturating_add(64 * 1024 * 1024);
+        let block_1m = vec![0u8; 1024 * 1024];
+        let mut written = 0u64;
+        match mode {
+            DiskFullMode::Soft => {
+                let target_free = DISK_RESERVE / 2;
+                while available_bytes(dir).map_err(ioe)? > target_free && written < cap_guard {
+                    match file.write_all(&block_1m) {
+                        Ok(()) => written += block_1m.len() as u64,
+                        Err(err) if is_out_of_space(&err) => break,
+                        Err(err) => return Err(ioe(err)),
+                    }
+                }
+                if let Err(err) = file.sync_all() {
+                    if !is_out_of_space(&err) {
+                        return Err(ioe(err));
+                    }
+                }
+            }
+            DiskFullMode::Hard => {
+                let block_64k = vec![0u8; 64 * 1024];
+                let block_4k = vec![0u8; 4 * 1024];
+                for block in [&block_1m, &block_64k, &block_4k] {
+                    while written < cap_guard {
+                        match file.write_all(block) {
+                            Ok(()) => written += block.len() as u64,
+                            Err(err) if is_out_of_space(&err) => break,
+                            Err(err) => return Err(ioe(err)),
+                        }
+                    }
+                }
+                let _ = file.sync_all();
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn disk_full_free(&self) -> Result<(), HarnessError> {
+        let Some(dir) = self.options.disk_full_dir.as_deref() else {
+            return Ok(());
+        };
+        let filler = dir.join("filler");
+        match fs::remove_file(&filler) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(ioe(err)),
+        }
+    }
+
+    fn disk_full(&mut self, secs: u64, mode: DiskFullMode) -> Result<Boot, HarnessError> {
+        self.disk_full_fill(mode)?;
+        std::thread::sleep(Duration::from_secs(secs));
+        self.disk_full_free()?;
+        Ok(Boot::Up)
+    }
+
+    pub(crate) fn index_reset(&mut self, target: ResetTarget) -> Result<Boot, HarnessError> {
+        self.require_live()?;
+        match target {
+            ResetTarget::Master => {
+                self.stop_actor(Actor::Master)?;
+                for proxy in &self.proxies {
+                    proxy.set_upstream(None);
+                }
+                if let Err(err) = fs::remove_file(&self.master_db) {
+                    if err.kind() != std::io::ErrorKind::NotFound {
+                        return Err(ioe(err));
+                    }
+                }
+                let addr = match self.boot_master()? {
+                    Ok(addr) => addr,
+                    Err(found) => return Ok(Boot::Failed(found)),
+                };
+                if self.options.use_tcp_proxy {
+                    for proxy in &self.proxies {
+                        proxy.set_upstream(Some(addr.addr()));
+                    }
+                } else {
+                    for index in 0..self.slaves.len() {
+                        let actor = Actor::Slave(crate::schedule::SlaveIx::new(
+                            index as u8,
+                            self.layout.slave_count(),
+                        )?);
+                        self.stop_actor(actor)?;
+                        if let Some(found) = self.boot_slave(index, addr)? {
+                            return Ok(Boot::Failed(found));
+                        }
+                    }
+                }
+                Ok(Boot::Up)
+            }
+            ResetTarget::Slave(slave) => {
+                let actor = Actor::Slave(crate::schedule::SlaveIx::new(
+                    slave as u8,
+                    self.layout.slave_count(),
+                )?);
+                self.stop_actor(actor)?;
+                let db = self.slaves[slave].db_path.clone();
+                if let Err(err) = fs::remove_file(&db) {
+                    if err.kind() != std::io::ErrorKind::NotFound {
+                        return Err(ioe(err));
+                    }
+                }
+                match self.boot_slave_existing(slave)? {
+                    Some(found) => Ok(Boot::Failed(found)),
+                    None => Ok(Boot::Up),
+                }
+            }
         }
     }
 
@@ -670,7 +1240,13 @@ impl World {
         for mut daemon in daemons {
             daemon.kill_and_reap();
         }
+        self.proxies.clear();
         self.frozen.clear();
+        if let Some(ref df_dir) = self.options.disk_full_dir {
+            let _ = fs::remove_file(df_dir.join("filler"));
+            let _ = remove_dir_tree(&df_dir.join("s0"));
+            let _ = remove_dir_tree(&df_dir.join(".harness-tmp"));
+        }
         let _ = remove_dir_tree(self.root.path());
         self.phase = Phase::Closed;
     }
@@ -815,14 +1391,20 @@ impl World {
 
     fn write_slave_toml(&self, index: usize, addr: BoundAddr) -> Result<(), HarnessError> {
         let draft = &self.slaves[index];
-        guard_config_path(self.root.path(), &draft.toml_path)?;
-        guard_config_path(self.root.path(), &draft.key_path)?;
-        guard_config_path(self.root.path(), &draft.db_path)?;
-        guard_config_path(self.root.path(), &draft.checkout)?;
+        let extra = self.options.disk_full_dir.as_deref();
+        guard_config_path_any(self.root.path(), extra, &draft.toml_path)?;
+        guard_config_path_any(self.root.path(), extra, &draft.key_path)?;
+        guard_config_path_any(self.root.path(), extra, &draft.db_path)?;
+        guard_config_path_any(self.root.path(), extra, &draft.checkout)?;
+        guard_config_path_any(self.root.path(), extra, &draft.control_socket)?;
         let cfg = SlaveConfig {
             slave_id: draft.id.clone(),
             master_addr: addr.addr().to_string(),
-            transport: TransportKind::Quic,
+            transport: if self.options.use_tcp_proxy {
+                TransportKind::Tcp
+            } else {
+                TransportKind::Quic
+            },
             slave_key_path: draft.key_path.to_string_lossy().into_owned(),
             master_public_keys: vec![self.master_public.clone()],
             db_path: draft.db_path.to_string_lossy().into_owned(),
@@ -831,7 +1413,7 @@ impl World {
             watcher_debounce_ms: 200,
             rescan_interval_seconds: 2,
             status_interval_seconds: 1,
-            control_socket: None,
+            control_socket: Some(draft.control_socket.to_string_lossy().into_owned()),
             control_socket_mode: None,
             checkouts: vec![CheckoutConfig {
                 id: "src".into(),
@@ -880,15 +1462,31 @@ impl World {
             Ok(addr) => addr,
             Err(found) => return Ok(Boot::Failed(found)),
         };
-        // master_addr is RestartRequired, so the slave process has to be replaced.
-        for index in 0..self.slaves.len() {
-            let actor = Actor::Slave(crate::schedule::SlaveIx::new(
-                index as u8,
-                self.layout.slave_count(),
-            )?);
-            self.stop_actor(actor)?;
-            if let Some(found) = self.boot_slave(index, addr)? {
-                return Ok(Boot::Failed(found));
+        if self.options.use_tcp_proxy {
+            for proxy in &self.proxies {
+                proxy.set_upstream(Some(addr.addr()));
+            }
+            for index in 0..self.slaves.len() {
+                let actor = Actor::Slave(crate::schedule::SlaveIx::new(
+                    index as u8,
+                    self.layout.slave_count(),
+                )?);
+                self.stop_actor(actor)?;
+                if let Some(found) = self.boot_slave_existing(index)? {
+                    return Ok(Boot::Failed(found));
+                }
+            }
+        } else {
+            // master_addr is RestartRequired, so the slave process has to be replaced.
+            for index in 0..self.slaves.len() {
+                let actor = Actor::Slave(crate::schedule::SlaveIx::new(
+                    index as u8,
+                    self.layout.slave_count(),
+                )?);
+                self.stop_actor(actor)?;
+                if let Some(found) = self.boot_slave(index, addr)? {
+                    return Ok(Boot::Failed(found));
+                }
             }
         }
         Ok(Boot::Up)
@@ -1116,7 +1714,11 @@ fn create_root() -> Result<PrivateRoot, HarnessError> {
     }
 }
 
-fn guard_config_path(root: &Path, path: &Path) -> Result<(), HarnessError> {
+fn guard_config_path_any(
+    root: &Path,
+    extra: Option<&Path>,
+    path: &Path,
+) -> Result<(), HarnessError> {
     if ends_with_test_master(path) || forbidden(path) {
         return Err(HarnessError::Sandbox(format!(
             "refusing config path {}",
@@ -1124,13 +1726,39 @@ fn guard_config_path(root: &Path, path: &Path) -> Result<(), HarnessError> {
         )));
     }
     let canon = canonicalize_file(path)?;
-    if ends_with_test_master(&canon) || forbidden(&canon) || !canon.starts_with(root) {
+    let in_root = canon.starts_with(root);
+    let in_extra = extra.is_some_and(|dir| canon.starts_with(dir));
+    if ends_with_test_master(&canon) || forbidden(&canon) || (!in_root && !in_extra) {
         return Err(HarnessError::Sandbox(format!(
             "refusing config path {}",
             canon.display()
         )));
     }
     Ok(())
+}
+
+#[allow(clippy::unnecessary_cast)]
+pub(crate) fn fs_total_capacity(dir: &Path) -> Result<u64, HarnessError> {
+    let c_dir = std::ffi::CString::new(dir.as_os_str().as_bytes())
+        .map_err(|_| HarnessError::Io("NUL byte in path".into()))?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c_dir.as_ptr(), &mut st) } != 0 {
+        return Err(ioe(std::io::Error::last_os_error()));
+    }
+    let block = if st.f_frsize > 0 {
+        st.f_frsize as u64
+    } else {
+        st.f_bsize as u64
+    };
+    Ok((st.f_blocks as u64).saturating_mul(block))
+}
+
+fn is_benign_live_fs_err(err: &std::io::Error) -> bool {
+    is_out_of_space(err)
+        || matches!(
+            err.raw_os_error(),
+            Some(libc::EISDIR | libc::ENOTDIR | libc::EEXIST | libc::ENOTEMPTY | libc::EINVAL)
+        )
 }
 
 fn ends_with_test_master(path: &Path) -> bool {

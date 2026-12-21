@@ -661,17 +661,6 @@ fn test_8_real_small_filesystem_slave_download() {
     let s_cfg = sandbox.write_slave_checkouts("dev-alice", &[("src", "/src", &ck_dir)]);
     let mut slave = Slave::open(LoadedSlave::load(&s_cfg).unwrap(), RedbStorage::in_memory().unwrap()).unwrap();
 
-    // Subscribe
-    let sub = slave.subscribe();
-    let MasterReply::Send(ack) = master.handle(ALICE, sub).unwrap() else { panic!("expected SubscribeAck") };
-    let _ = slave.handle(ack).unwrap();
-
-    // Seed payload on master & push ChangesAvailable
-    fs::create_dir_all(central_root.join("src")).unwrap();
-    fs::write(central_root.join("src/real_big.bin"), &payload).unwrap();
-    master.note_local(LocalEvent::Changed(p("/src/real_big.bin"))).unwrap();
-    let seq_big = master.master_seq().unwrap();
-
     let pump = |master: &mut Master, slave: &mut Slave, mut to_slave: Vec<ProtocolMessage>| {
         let mut to_master = Vec::new();
         for _ in 0..1000 {
@@ -698,6 +687,17 @@ fn test_8_real_small_filesystem_slave_download() {
             }
         }
     };
+
+    // Subscribe and complete initial catchup
+    let sub = slave.subscribe();
+    let MasterReply::Send(ack) = master.handle(ALICE, sub).unwrap() else { panic!("expected SubscribeAck") };
+    pump(&mut master, &mut slave, vec![ack]);
+
+    // Seed payload on master & push ChangesAvailable
+    fs::create_dir_all(central_root.join("src")).unwrap();
+    fs::write(central_root.join("src/real_big.bin"), &payload).unwrap();
+    master.note_local(LocalEvent::Changed(p("/src/real_big.bin"))).unwrap();
+    let seq_big = master.master_seq().unwrap();
 
     let init = master.poll(ALICE);
     pump(&mut master, &mut slave, init);

@@ -3,8 +3,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
 
-use crate::campaign::{execute, replay};
+use crate::campaign::{execute, replay_with};
 use crate::schedule::{Bin, Limits, Schedule};
+use crate::soak::{SoakConfig, parse_duration, run_soak};
 use crate::types::{HarnessError, Verdict};
 
 #[derive(Parser, Debug)]
@@ -27,10 +28,31 @@ pub(crate) enum Command {
         #[arg(long, default_value_t = 2)]
         slaves: u8,
     },
+    /// Run a continuous fault-injection soak test with periodic oracle checkpoints.
+    Soak {
+        #[arg(long)]
+        bin: Option<PathBuf>,
+        /// Duration string such as 20s, 10m, 6h, or 72h.
+        #[arg(long)]
+        duration: String,
+        #[arg(long)]
+        seed: Option<u64>,
+        #[arg(long, default_value_t = 2)]
+        slaves: u8,
+        /// Directory for progress.log, summary.json, and findings/.
+        #[arg(long)]
+        out: PathBuf,
+        /// Empty directory on a small (<= 2 GiB) separate filesystem to enable DiskFull faults.
+        #[arg(long)]
+        disk_full_dir: Option<PathBuf>,
+    },
     /// Re-run one finding artifact with shrink turned off.
     Replay {
         #[arg(long)]
         bin: Option<PathBuf>,
+        /// Required only when replaying a soak artifact containing DiskFull actions.
+        #[arg(long)]
+        disk_full_dir: Option<PathBuf>,
         artifact: PathBuf,
     },
 }
@@ -47,15 +69,38 @@ pub(crate) fn main_from_env() -> i32 {
 }
 
 pub(crate) fn main_result(cmd: Command) -> i32 {
-    let result = match cmd {
+    match cmd {
         Command::Run {
             bin,
             seed,
             steps,
             slaves,
-        } => run_new(bin, seed, steps, slaves),
-        Command::Replay { bin, artifact } => open_bin(bin).and_then(|bin| replay(&bin, &artifact)),
-    };
+        } => handle_verdict(run_new(bin, seed, steps, slaves)),
+        Command::Soak {
+            bin,
+            duration,
+            seed,
+            slaves,
+            out,
+            disk_full_dir,
+        } => match run_soak_cmd(bin, &duration, seed, slaves, out, disk_full_dir) {
+            Ok(code) => code,
+            Err(err) => {
+                eprintln!("{err}");
+                2
+            }
+        },
+        Command::Replay {
+            bin,
+            disk_full_dir,
+            artifact,
+        } => handle_verdict(
+            open_bin(bin).and_then(|bin| replay_with(&bin, &artifact, disk_full_dir.as_deref())),
+        ),
+    }
+}
+
+fn handle_verdict(result: Result<Verdict, HarnessError>) -> i32 {
     match result {
         Ok(Verdict::Clean) => 0,
         Ok(Verdict::Finding { found, artifact }) => {
@@ -67,6 +112,28 @@ pub(crate) fn main_result(cmd: Command) -> i32 {
             2
         }
     }
+}
+
+fn run_soak_cmd(
+    bin: Option<PathBuf>,
+    duration: &str,
+    seed: Option<u64>,
+    slaves: u8,
+    out: PathBuf,
+    disk_full_dir: Option<PathBuf>,
+) -> Result<i32, HarnessError> {
+    let duration = parse_duration(duration)?;
+    let bin = open_bin(bin)?;
+    let seed = seed.unwrap_or_else(draw_seed);
+    let summary = run_soak(SoakConfig {
+        bin,
+        duration,
+        seed,
+        slaves,
+        out,
+        disk_full_dir,
+    })?;
+    Ok(if summary.pass { 0 } else { 1 })
 }
 
 fn run_new(

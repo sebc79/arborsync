@@ -6,8 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::oracle::{self, Intent, judge, project};
 use crate::schedule::{Actor, Bin, Schedule, Step};
+use crate::soak::{SoakArtifact, replay_soak_artifact};
 use crate::types::{Finding, Fingerprint, HarnessError, Verdict};
-use crate::world::{Boot, FreezeToken, Wait, World, reap_abandoned};
+use crate::world::{Boot, FreezeToken, Wait, World, WorldOptions, reap_abandoned};
 
 pub(crate) enum Shrink {
     On,
@@ -144,16 +145,71 @@ pub fn execute(bin: &Bin, schedule: Schedule) -> Result<Verdict, HarnessError> {
 }
 
 pub fn replay(bin: &Bin, artifact: &Path) -> Result<Verdict, HarnessError> {
+    replay_with(bin, artifact, None)
+}
+
+pub fn replay_with(
+    bin: &Bin,
+    artifact: &Path,
+    disk_full_dir: Option<&Path>,
+) -> Result<Verdict, HarnessError> {
     let bytes = std::fs::read(artifact).map_err(|err| {
         HarnessError::Artifact(format!("read {}: {err}", artifact.display()))
     })?;
+    if let Some(parsed) = SoakArtifact::parse_if_soak(&bytes) {
+        return replay_soak_artifact(bin, &parsed?, disk_full_dir);
+    }
     let schedule = Schedule::from_bytes(&bytes)?;
-    execute_with(bin, schedule, Shrink::Off)
+    if schedule.uses_disk_full() && disk_full_dir.is_none() {
+        return Err(HarnessError::Limits(
+            "schedule contains DiskFull; pass --disk-full-dir DIR to replay it".into(),
+        ));
+    }
+    execute_with_opts(bin, schedule, Shrink::Off, disk_full_dir)
+}
+
+fn execute_with_opts(
+    bin: &Bin,
+    schedule: Schedule,
+    shrink: Shrink,
+    disk_full_dir: Option<&Path>,
+) -> Result<Verdict, HarnessError> {
+    let outcome = run_once_with(bin, &schedule, disk_full_dir)?;
+    match outcome {
+        Run::Clean => Ok(Verdict::Clean),
+        Run::Found { found, ran } => {
+            let ran = if matches!(shrink, Shrink::On) {
+                shrink_to(bin, ran, found.fingerprint())?
+            } else {
+                ran
+            };
+            let artifact = write_artifact(&ran, &found)?;
+            Ok(Verdict::Finding { found, artifact })
+        }
+    }
 }
 
 fn run_once(bin: &Bin, schedule: &Schedule) -> Result<Run, HarnessError> {
+    run_once_with(bin, schedule, None)
+}
+
+fn run_once_with(
+    bin: &Bin,
+    schedule: &Schedule,
+    disk_full_dir: Option<&Path>,
+) -> Result<Run, HarnessError> {
     reap_abandoned()?;
-    let mut world = World::claim(bin, schedule.layout())?;
+    let opts = WorldOptions {
+        use_tcp_proxy: schedule.needs_tcp_proxy(),
+        disk_full_dir: disk_full_dir.map(Path::to_path_buf),
+        ignore_patterns: Vec::new(),
+        max_connection_attempts_per_minute: if schedule.needs_tcp_proxy() {
+            Some(600)
+        } else {
+            None
+        },
+    };
+    let mut world = World::claim_with(bin, schedule.layout(), opts)?;
     match world.spawn()? {
         Boot::Failed(found) => {
             world.close();

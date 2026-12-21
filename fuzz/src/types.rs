@@ -7,6 +7,10 @@ pub enum Finding {
     Protocol { actor: String, token: String },
     Mismatch { actor: String, path: String, detail: String },
     Escaped { path: String },
+    DataLoss { path: String, detail: String },
+    TmpLeak { actor: String, bytes: u64, files: usize },
+    DbBloat { actor: String, bytes: u64, limit: u64 },
+    DiskFullStatus { detail: String },
 }
 
 impl Finding {
@@ -17,6 +21,10 @@ impl Finding {
             Finding::Protocol { .. } => Fingerprint::Protocol,
             Finding::Mismatch { path, .. } => Fingerprint::Mismatch { path: path.clone() },
             Finding::Escaped { .. } => Fingerprint::Escaped,
+            Finding::DataLoss { path, .. } => Fingerprint::DataLoss { path: path.clone() },
+            Finding::TmpLeak { actor, .. } => Fingerprint::TmpLeak { actor: actor.clone() },
+            Finding::DbBloat { actor, .. } => Fingerprint::DbBloat { actor: actor.clone() },
+            Finding::DiskFullStatus { .. } => Fingerprint::DiskFullStatus,
         }
     }
 
@@ -27,6 +35,10 @@ impl Finding {
             Finding::Protocol { .. } => "protocol",
             Finding::Mismatch { .. } => "mismatch",
             Finding::Escaped { .. } => "escaped",
+            Finding::DataLoss { .. } => "dataloss",
+            Finding::TmpLeak { .. } => "tmpleak",
+            Finding::DbBloat { .. } => "dbbloat",
+            Finding::DiskFullStatus { .. } => "diskfull",
         }
     }
 }
@@ -38,6 +50,10 @@ pub(crate) enum Fingerprint {
     Protocol,
     Mismatch { path: String },
     Escaped,
+    DataLoss { path: String },
+    TmpLeak { actor: String },
+    DbBloat { actor: String },
+    DiskFullStatus,
 }
 
 impl std::fmt::Display for Finding {
@@ -52,6 +68,14 @@ impl std::fmt::Display for Finding {
                 write!(f, "mismatch actor={actor} path={path} {detail}")
             }
             Finding::Escaped { path } => write!(f, "escaped path={path}"),
+            Finding::DataLoss { path, detail } => write!(f, "dataloss path={path} {detail}"),
+            Finding::TmpLeak { actor, bytes, files } => {
+                write!(f, "tmpleak actor={actor} bytes={bytes} files={files}")
+            }
+            Finding::DbBloat { actor, bytes, limit } => {
+                write!(f, "dbbloat actor={actor} bytes={bytes} limit={limit}")
+            }
+            Finding::DiskFullStatus { detail } => write!(f, "diskfull {detail}"),
         }
     }
 }

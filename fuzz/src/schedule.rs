@@ -2,6 +2,8 @@ use std::collections::BTreeSet;
 use std::num::{NonZeroU16, NonZeroU8};
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
 use crate::types::HarnessError;
 
 /// Path to the `arborsync` binary this run will exec.
@@ -14,6 +16,9 @@ impl Bin {
     /// Rejects a missing or non-executable path. A bare name is resolved on `PATH`.
     pub fn new(path: PathBuf) -> Result<Self, HarnessError> {
         let path = resolve_bin(path)?;
+        let path = std::fs::canonicalize(&path).map_err(|err| {
+            HarnessError::Bin(format!("{}: {err}", path.display()))
+        })?;
         let meta = std::fs::metadata(&path).map_err(|err| {
             HarnessError::Bin(format!("{}: {err}", path.display()))
         })?;
@@ -324,6 +329,20 @@ pub(crate) enum SpecialFile {
     Device,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum DiskFullMode {
+    Soft,
+    Hard,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ResetTarget {
+    Master,
+    Slave(usize),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum WorldOp {
     Grammar(GrammarFault),
@@ -332,6 +351,12 @@ pub(crate) enum WorldOp {
     /// The process must stay on the old root.
     StruckReload,
     Restore { epoch: u32 },
+    KillMaster { restart_delay_ms: u64 },
+    KillSlave { slave: usize, restart_delay_ms: u64 },
+    Pause { slave: usize, secs: u64 },
+    NetDrop { slave: usize, secs: u64 },
+    DiskFull { secs: u64, mode: DiskFullMode },
+    IndexReset { target: ResetTarget },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -416,6 +441,28 @@ impl Schedule {
         &self.steps
     }
 
+    pub(crate) fn needs_tcp_proxy(&self) -> bool {
+        self.steps.iter().any(|step| {
+            matches!(
+                step,
+                Step::World(
+                    WorldOp::KillMaster { .. }
+                        | WorldOp::KillSlave { .. }
+                        | WorldOp::Pause { .. }
+                        | WorldOp::NetDrop { .. }
+                        | WorldOp::DiskFull { .. }
+                        | WorldOp::IndexReset { .. }
+                )
+            )
+        })
+    }
+
+    pub(crate) fn uses_disk_full(&self) -> bool {
+        self.steps
+            .iter()
+            .any(|step| matches!(step, Step::World(WorldOp::DiskFull { .. })))
+    }
+
     pub(crate) fn prefix(&self, len: usize) -> Result<Self, HarnessError> {
         Self::try_from_parts(self.seed, self.layout.clone(), self.steps[..len].to_vec())
     }
@@ -477,6 +524,20 @@ impl Schedule {
                         )));
                     }
                 }
+                Step::World(
+                    WorldOp::KillSlave { slave, .. }
+                    | WorldOp::Pause { slave, .. }
+                    | WorldOp::NetDrop { slave, .. }
+                    | WorldOp::IndexReset {
+                        target: ResetTarget::Slave(slave),
+                    },
+                ) => {
+                    if *slave >= slaves.get() as usize {
+                        return Err(HarnessError::Artifact(format!(
+                            "slave index {slave} outside layout"
+                        )));
+                    }
+                }
                 Step::World(_) | Step::Quiesce => {}
                 Step::Settle => {
                     if !frozen.is_empty() {
@@ -511,10 +572,10 @@ fn check_actor(actor: Actor, slaves: SlaveCount) -> Result<(), HarnessError> {
     Ok(())
 }
 
-struct Rng(u64);
+pub(crate) struct Rng(u64);
 
 impl Rng {
-    fn new(seed: u64) -> Self {
+    pub(crate) fn new(seed: u64) -> Self {
         Self(if seed == 0 {
             0xA5A5_A5A5_1234_5678
         } else {
@@ -522,7 +583,7 @@ impl Rng {
         })
     }
 
-    fn next_u64(&mut self) -> u64 {
+    pub(crate) fn next_u64(&mut self) -> u64 {
         let mut x = self.0;
         x ^= x << 13;
         x ^= x >> 7;
@@ -531,12 +592,26 @@ impl Rng {
         x
     }
 
-    fn below(&mut self, n: usize) -> usize {
+    pub(crate) fn below(&mut self, n: usize) -> usize {
         debug_assert!(n > 0);
         (self.next_u64() as usize) % n
     }
 
-    fn pick<T: Copy>(&mut self, items: &[(u32, T)]) -> T {
+    pub(crate) fn range_inclusive(&mut self, lo: u64, hi: u64) -> u64 {
+        if hi <= lo {
+            return lo;
+        }
+        lo + (self.next_u64() % (hi - lo + 1))
+    }
+
+    pub(crate) fn shuffle<T>(&mut self, items: &mut [T]) {
+        for i in (1..items.len()).rev() {
+            let j = self.below(i + 1);
+            items.swap(i, j);
+        }
+    }
+
+    pub(crate) fn pick<T: Copy>(&mut self, items: &[(u32, T)]) -> T {
         let total: u32 = items.iter().map(|item| item.0).sum();
         let mut x = (self.next_u64() as u32) % total.max(1);
         for (weight, value) in items {
@@ -829,6 +904,24 @@ fn world_token(op: &WorldOp) -> String {
             let name = GRAMMARS.iter().find(|(f, _)| f == fault).unwrap().1;
             format!("grammar:{name}")
         }
+        WorldOp::KillMaster { restart_delay_ms } => format!("kill_master:{restart_delay_ms}"),
+        WorldOp::KillSlave {
+            slave,
+            restart_delay_ms,
+        } => format!("kill_slave:{slave}:{restart_delay_ms}"),
+        WorldOp::Pause { slave, secs } => format!("pause:{slave}:{secs}"),
+        WorldOp::NetDrop { slave, secs } => format!("net_drop:{slave}:{secs}"),
+        WorldOp::DiskFull { secs, mode } => {
+            let m = match mode {
+                DiskFullMode::Soft => "soft",
+                DiskFullMode::Hard => "hard",
+            };
+            format!("disk_full:{m}:{secs}")
+        }
+        WorldOp::IndexReset { target } => match target {
+            ResetTarget::Master => "index_reset:master".into(),
+            ResetTarget::Slave(s) => format!("index_reset:slave:{s}"),
+        },
     }
 }
 
@@ -1017,6 +1110,78 @@ fn parse_world(token: Option<&str>) -> Result<WorldOp, HarnessError> {
             .ok_or_else(|| HarnessError::Artifact(format!("bad grammar {name}")))?;
         return Ok(WorldOp::Grammar(fault));
     }
+    if let Some(ms) = token.strip_prefix("kill_master:") {
+        let restart_delay_ms = ms
+            .parse()
+            .map_err(|_| HarnessError::Artifact("bad kill_master delay".into()))?;
+        return Ok(WorldOp::KillMaster { restart_delay_ms });
+    }
+    if let Some(rest) = token.strip_prefix("kill_slave:") {
+        let (s, ms) = rest
+            .split_once(':')
+            .ok_or_else(|| HarnessError::Artifact("bad kill_slave".into()))?;
+        let slave = s
+            .parse()
+            .map_err(|_| HarnessError::Artifact("bad kill_slave index".into()))?;
+        let restart_delay_ms = ms
+            .parse()
+            .map_err(|_| HarnessError::Artifact("bad kill_slave delay".into()))?;
+        return Ok(WorldOp::KillSlave {
+            slave,
+            restart_delay_ms,
+        });
+    }
+    if let Some(rest) = token.strip_prefix("pause:") {
+        let (s, secs) = rest
+            .split_once(':')
+            .ok_or_else(|| HarnessError::Artifact("bad pause".into()))?;
+        let slave = s
+            .parse()
+            .map_err(|_| HarnessError::Artifact("bad pause slave".into()))?;
+        let secs = secs
+            .parse()
+            .map_err(|_| HarnessError::Artifact("bad pause secs".into()))?;
+        return Ok(WorldOp::Pause { slave, secs });
+    }
+    if let Some(rest) = token.strip_prefix("net_drop:") {
+        let (s, secs) = rest
+            .split_once(':')
+            .ok_or_else(|| HarnessError::Artifact("bad net_drop".into()))?;
+        let slave = s
+            .parse()
+            .map_err(|_| HarnessError::Artifact("bad net_drop slave".into()))?;
+        let secs = secs
+            .parse()
+            .map_err(|_| HarnessError::Artifact("bad net_drop secs".into()))?;
+        return Ok(WorldOp::NetDrop { slave, secs });
+    }
+    if let Some(rest) = token.strip_prefix("disk_full:") {
+        let (m, secs) = rest
+            .split_once(':')
+            .ok_or_else(|| HarnessError::Artifact("bad disk_full".into()))?;
+        let mode = match m {
+            "soft" => DiskFullMode::Soft,
+            "hard" => DiskFullMode::Hard,
+            _ => return Err(HarnessError::Artifact(format!("bad disk_full mode {m}"))),
+        };
+        let secs = secs
+            .parse()
+            .map_err(|_| HarnessError::Artifact("bad disk_full secs".into()))?;
+        return Ok(WorldOp::DiskFull { secs, mode });
+    }
+    if let Some(rest) = token.strip_prefix("index_reset:") {
+        let target = if rest == "master" {
+            ResetTarget::Master
+        } else if let Some(s) = rest.strip_prefix("slave:") {
+            let slave = s
+                .parse()
+                .map_err(|_| HarnessError::Artifact("bad index_reset slave".into()))?;
+            ResetTarget::Slave(slave)
+        } else {
+            return Err(HarnessError::Artifact(format!("bad index_reset {rest}")));
+        };
+        return Ok(WorldOp::IndexReset { target });
+    }
     Err(HarnessError::Artifact(format!("bad world op {token}")))
 }
 
@@ -1135,5 +1300,57 @@ mod tests {
         assert!(Limits::new(0, 1).is_err());
         assert!(Limits::new(4, 0).is_err());
         assert!(Limits::new(4, 3).is_err());
+    }
+
+    #[test]
+    fn fault_world_ops_round_trip_and_validate_slave_bounds() {
+        let steps = vec![
+            Step::World(WorldOp::KillMaster {
+                restart_delay_ms: 250,
+            }),
+            Step::World(WorldOp::KillSlave {
+                slave: 0,
+                restart_delay_ms: 500,
+            }),
+            Step::World(WorldOp::Pause { slave: 1, secs: 35 }),
+            Step::World(WorldOp::NetDrop { slave: 0, secs: 12 }),
+            Step::World(WorldOp::DiskFull {
+                secs: 30,
+                mode: DiskFullMode::Soft,
+            }),
+            Step::World(WorldOp::DiskFull {
+                secs: 45,
+                mode: DiskFullMode::Hard,
+            }),
+            Step::World(WorldOp::IndexReset {
+                target: ResetTarget::Master,
+            }),
+            Step::World(WorldOp::IndexReset {
+                target: ResetTarget::Slave(1),
+            }),
+            Step::Settle,
+        ];
+        let sched = Schedule::try_from_parts(
+            99,
+            Layout::Two {
+                second: SecondView::Whole,
+            },
+            steps,
+        )
+        .unwrap();
+        assert!(sched.needs_tcp_proxy());
+        assert!(sched.uses_disk_full());
+        let again = Schedule::from_bytes(&sched.to_bytes()).unwrap();
+        assert_eq!(again, sched);
+
+        // Out-of-range slave index must fail validation.
+        assert!(
+            Schedule::try_from_parts(
+                1,
+                Layout::One,
+                vec![Step::World(WorldOp::NetDrop { slave: 1, secs: 5 })],
+            )
+            .is_err()
+        );
     }
 }

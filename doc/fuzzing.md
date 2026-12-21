@@ -39,7 +39,109 @@ Exit 2 means the fuzzer could not start. The temp dir was not writable, or `--bi
 /path/to/arborsync-fuzz replay --bin /path/to/arborsync findings/mismatch-1.json
 ```
 
-Replay runs that artifact with shrink turned off.
+Replay runs that artifact with shrink turned off. For a soak finding that contains `DiskFull` actions, pass an empty small filesystem via `--disk-full-dir DIR`:
+
+```bash
+/path/to/arborsync-fuzz replay \
+  --bin /path/to/arborsync \
+  --disk-full-dir /mnt/arborsync-small \
+  /path/to/out/findings/diskfull-1.json
+```
+
+## Fault-injection soak (`arborsync-fuzz soak`)
+
+`arborsync-fuzz soak` drives a live `arborsync master` and one or two `arborsync slave` processes over per-slave TCP forwarding proxies while injecting filesystem mutations and faults continuously.
+
+```bash
+/path/to/arborsync-fuzz soak \
+  --bin /path/to/arborsync \
+  --duration 10m \
+  --seed 42 \
+  --slaves 2 \
+  --out /tmp/arborsync-soak-out \
+  --disk-full-dir /mnt/arborsync-small
+```
+
+### Flags and duration format
+
+- `--bin PATH`: path to the `arborsync` binary (defaults to `arborsync` on `PATH`).
+- `--duration <Ns|Nm|Nh>`: total soak duration, e.g. `20s`, `10m`, `6h`, `72h` (must be `> 0`).
+- `--seed N`: deterministic PRNG seed (drawn from clock + PID if omitted).
+- `--slaves 1|2`: number of slave daemons (default `2`).
+- `--out DIR`: output directory for `progress.log`, `summary.json`, and `findings/`.
+- `--disk-full-dir DIR` (optional): empty directory on a separate small (`<= 2 GiB`) filesystem hosting slave 0's checkout root (including `.arborsync-tmp`) and database directory (`s0/db/index.redb`). Everything else stays on normal disk. Without `--disk-full-dir`, `DiskFull` faults are skipped and the harness writes `note DiskFull skipped: --disk-full-dir was not supplied` on the first line of `progress.log` and to stderr.
+
+### Setting up `--disk-full-dir`
+
+On **Linux** (256 MiB `tmpfs`):
+
+```bash
+sudo mkdir -p /mnt/arborsync-small
+sudo mount -t tmpfs -o size=256M tmpfs /mnt/arborsync-small
+# When finished:
+sudo umount /mnt/arborsync-small
+```
+
+On **macOS** (256 MiB APFS RAM disk):
+
+```bash
+DEV=$(hdiutil attach -nomount ram://524288 | awk '{print $1}')
+diskutil erasevolume APFS ArborsyncSmallFS "$DEV"
+# macOS creates .fseventsd at the volume root, so use an empty subdirectory on it:
+mkdir -p /Volumes/ArborsyncSmallFS/work
+# Pass --disk-full-dir /Volumes/ArborsyncSmallFS/work
+# When finished:
+hdiutil detach "$DEV"
+```
+
+Before spawning any daemons, `arborsync-fuzz soak` validates `--disk-full-dir` and exits `2` if any check fails:
+1. `DIR` exists and is a directory.
+2. `DIR` is empty (`read_dir` has 0 entries).
+3. `DIR` is on a different filesystem from `--out` (`st_dev` differs).
+4. `DIR`'s filesystem total capacity (`f_blocks * unit`) is `<= 2 GiB`.
+
+Slave 0's generated tree is capped at half of `DIR`'s filesystem capacity.
+
+### Injected fault actions
+
+All fault actions are serializable in finding artifacts so `arborsync-fuzz replay` can reproduce them:
+
+- `KillMaster { restart_delay_ms }`: sends `SIGKILL` to master, sleeps `restart_delay_ms`, restarts master, and re-targets the per-slave TCP proxies.
+- `KillSlave { slave, restart_delay_ms }`: sends `SIGKILL` to a slave, sleeps `restart_delay_ms`, and restarts it.
+- `Pause { slave, secs }`: sends `SIGSTOP` to a slave for `secs` (`> 30s`, exceeding the 30 s idle timeout, `32..=45s`), then sends `SIGCONT`.
+- `NetDrop { slave, secs }`: closes all active proxied TCP connections for `slave` with immediate TCP RST and refuses new connections for `secs`.
+- `DiskFull { secs, mode }` (`Soft` / `Hard`, 50/50, requires `--disk-full-dir`): fills `DIR/filler` using 1 MiB zero writes (no `fallocate`) until `available_bytes(DIR) <= DISK_RESERVE / 2` (`Soft`) or `ENOSPC` (`Hard`) and calls `fsync`; holds for `secs` (`30..=300s`, or `30..=34s` on runs `<= 10m`) while other actors keep writing files slave 0 must download and harness writes into slave 0's checkout use temp file + `fsync` + atomic rename (entering the edit ledger only if rename succeeds); polls `arborsync status --json` on slave 0 and records a finding if neither `disk_full` nor `storage_failed` is reported; deletes `DIR/filler` and verifies slave 0 converges within `60s`.
+- `IndexReset { target }` (`Master` | `Slave(usize)`): stops the process, deletes its `index.redb`, and restarts it.
+
+### Checkpoints, oracle, outputs, and exit codes
+
+Every 15 minutes and at the end of the run, the harness pauses injection, quiesces the cluster (`arborsync status --json` + `arborsync sync --wait`), and checks five invariants:
+1. All replicas equal, excluding ignored paths and `.arborsync-conflicts/` folders.
+2. Every latest edit in the edit ledger is present at its path on central or byte-identical in some machine's `.arborsync-conflicts/` folder.
+3. `.arborsync-tmp` has `(0 bytes, 0 files)` on every machine.
+4. Every database file is within `max(64 MiB, 8 * tree_bytes + 16 MiB)`.
+5. No daemon exited unexpectedly (outside injected kills/stops).
+
+Outputs written under `--out DIR`:
+- `DIR/progress.log`: one structured line per checkpoint with `checkpoint`, `elapsed_s`, `oracle` (`PASS` or `FAIL(...)`), `file_ops`, `faults={...}` by kind, `max_tmp_bytes`, `db_bytes={...}`, `peak_fds={...}`, and `peak_rss_kib={...}` (sampled via `/proc/<pid>` on Linux and `proc_pidinfo` on macOS).
+- `DIR/findings/<kind>-<n>.json`: on any oracle or fault-check failure, the soak keeps running, shrinks the failing schedule window, and saves a replayable JSON artifact here.
+- `DIR/summary.json`: final JSON summary with totals, fault counts, peak metrics, finding list, and `"pass": true|false`.
+
+Exit codes for `arborsync-fuzz soak`:
+- `0`: completed with `"pass": true` and `0` findings.
+- `1`: completed with one or more findings recorded in `DIR/findings/` and `DIR/summary.json`.
+- `2`: startup or CLI validation failed (bad flags, invalid duration, missing binary, or `--disk-full-dir` failed a startup check).
+
+### Recommended soak profiles
+
+- **10-minute CI soak** (no mount required):
+  ```bash
+  arborsync-fuzz soak --bin target/release/arborsync --duration 10m --seed 1 --slaves 2 --out /tmp/soak-ci
+  ```
+- **6-hour / 72-hour full soak** (with `--disk-full-dir` mounted on a 256 MiB–1 GiB tmpfs or APFS RAM disk):
+  ```bash
+  arborsync-fuzz soak --bin target/release/arborsync --duration 72h --seed 1 --slaves 2 --out /tmp/soak-72h --disk-full-dir /mnt/arborsync-small
+  ```
 
 ## Read a clean result
 

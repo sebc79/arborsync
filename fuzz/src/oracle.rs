@@ -1,11 +1,17 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 
+use arborsync_core::ignore::IgnoreRules;
 use arborsync_core::meta::hash_bytes;
+use arborsync_core::path::{CanonicalPath, RESERVED_CONFLICTS, RESERVED_TMP};
 
 use crate::schedule::{
     Actor, DiskOp, Layout, MtimeNs, RelPath, SecondView, UnixMode, WorldOp,
 };
-use crate::types::Finding;
+use crate::types::{Finding, HarnessError};
 
 pub(crate) struct Intent {
     layout: Layout,
@@ -255,7 +261,16 @@ pub(crate) fn project(intent: &Intent) -> Projection {
             Event::World(WorldOp::BadBulk { path }) => {
                 fold.master_error = ErrorExpect::KeepLive(path.clone());
             }
-            Event::World(WorldOp::Grammar(_) | WorldOp::StruckReload) => {}
+            Event::World(
+                WorldOp::Grammar(_)
+                | WorldOp::StruckReload
+                | WorldOp::KillMaster { .. }
+                | WorldOp::KillSlave { .. }
+                | WorldOp::Pause { .. }
+                | WorldOp::NetDrop { .. }
+                | WorldOp::DiskFull { .. }
+                | WorldOp::IndexReset { .. },
+            ) => {}
             Event::Quiesce => {
                 if !fold.deny {
                     commit(&mut fold);
@@ -1047,6 +1062,352 @@ fn body_diff(want: &SnapBody, got: &SnapBody) -> Option<String> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct LedgerEntry {
+    pub len: u64,
+    pub blake3: [u8; 32],
+}
+
+impl LedgerEntry {
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Self {
+        Self {
+            len: bytes.len() as u64,
+            blake3: hash_bytes(bytes).into_bytes(),
+        }
+    }
+}
+
+pub(crate) struct SoakOracleInput<'a> {
+    pub central_root: &'a Path,
+    pub central_tree: &'a Path,
+    pub slave_checkouts: &'a [PathBuf],
+    pub db_paths: &'a [(String, PathBuf)],
+    pub ignores: &'a IgnoreRules,
+    pub ledger: &'a BTreeMap<RelPath, LedgerEntry>,
+    pub dead: &'a [Actor],
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SoakOracleReport {
+    pub finding: Option<Finding>,
+    pub max_tmp_bytes: u64,
+    pub db_bytes: Vec<(String, u64)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SoakNode {
+    File {
+        len: u64,
+        blake3: [u8; 32],
+        mode: u32,
+    },
+    Dir,
+    Symlink {
+        target: Vec<u8>,
+    },
+}
+
+pub(crate) fn tmp_usage(root: &Path) -> (u64, usize) {
+    let mut out = (0u64, 0usize);
+    let mut stack = vec![root.join(RESERVED_TMP)];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if let Ok(md) = fs::symlink_metadata(&path) {
+                if md.file_type().is_dir() {
+                    stack.push(path);
+                } else {
+                    out.0 = out.0.saturating_add(md.len());
+                    out.1 = out.1.saturating_add(1);
+                }
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn db_size_limit(tree_bytes: u64) -> u64 {
+    (64 * 1024 * 1024u64).max(tree_bytes.saturating_mul(8).saturating_add(16 * 1024 * 1024))
+}
+
+pub(crate) fn judge_soak(input: &SoakOracleInput<'_>) -> Result<SoakOracleReport, HarnessError> {
+    let mut finding: Option<Finding> = None;
+
+    // 5. Unexpected process exits.
+    if let Some(actor) = input.dead.first() {
+        finding = Some(Finding::Crash {
+            actor: actor.label(),
+            note: "process exited unexpectedly".into(),
+        });
+    }
+
+    // 3. .arborsync-tmp must be (0 bytes, 0 files) on every machine.
+    let mut max_tmp_bytes = 0u64;
+    let tmp_targets: Vec<(String, &Path)> = std::iter::once(("master".to_string(), input.central_root))
+        .chain(std::iter::once(("master:tree".to_string(), input.central_tree)))
+        .chain(
+            input
+                .slave_checkouts
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (format!("slave:{i}"), p.as_path())),
+        )
+        .collect();
+    for (actor, root) in tmp_targets {
+        let (bytes, files) = tmp_usage(root);
+        max_tmp_bytes = max_tmp_bytes.max(bytes);
+        if finding.is_none() && (bytes > 0 || files > 0) {
+            finding = Some(Finding::TmpLeak {
+                actor,
+                bytes,
+                files,
+            });
+        }
+    }
+
+    // 1. All replicas equal, excluding ignored paths and .arborsync-conflicts/.
+    let central_map = scan_soak_tree(input.central_tree, input.ignores)?;
+    let tree_bytes: u64 = central_map
+        .values()
+        .filter_map(|node| match node {
+            SoakNode::File { len, .. } => Some(*len),
+            _ => None,
+        })
+        .sum();
+    for (idx, checkout) in input.slave_checkouts.iter().enumerate() {
+        let slave_map = scan_soak_tree(checkout, input.ignores)?;
+        if finding.is_none() {
+            finding = diff_soak_trees(&format!("slave:{idx}"), &central_map, &slave_map);
+        }
+    }
+
+    // 2. Every latest edit in the ledger is live at its path on central OR
+    //    byte-identical in some machine's .arborsync-conflicts/ folder.
+    if finding.is_none() && !input.ledger.is_empty() {
+        let mut conflict_hashes = BTreeSet::new();
+        collect_conflict_hashes(&input.central_root.join(RESERVED_CONFLICTS), &mut conflict_hashes)?;
+        collect_conflict_hashes(&input.central_tree.join(RESERVED_CONFLICTS), &mut conflict_hashes)?;
+        for checkout in input.slave_checkouts {
+            collect_conflict_hashes(&checkout.join(RESERVED_CONFLICTS), &mut conflict_hashes)?;
+        }
+        for (rel, expected) in input.ledger {
+            let live_ok = matches!(
+                central_map.get(rel),
+                Some(SoakNode::File { len, blake3, .. })
+                    if *len == expected.len && *blake3 == expected.blake3
+            );
+            if !live_ok && !conflict_hashes.contains(expected) {
+                finding = Some(Finding::DataLoss {
+                    path: rel.join(),
+                    detail: format!("missing latest edit ({} bytes)", expected.len),
+                });
+                break;
+            }
+        }
+    }
+
+    // 4. DB files within size bound proportional to tree size.
+    let limit = db_size_limit(tree_bytes);
+    let mut db_bytes = Vec::with_capacity(input.db_paths.len());
+    for (actor, path) in input.db_paths {
+        let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        db_bytes.push((actor.clone(), size));
+        if finding.is_none() && size > limit {
+            finding = Some(Finding::DbBloat {
+                actor: actor.clone(),
+                bytes: size,
+                limit,
+            });
+        }
+    }
+
+    Ok(SoakOracleReport {
+        finding,
+        max_tmp_bytes,
+        db_bytes,
+    })
+}
+
+pub(crate) fn replicas_equal(
+    central_tree: &Path,
+    slave_checkout: &Path,
+    ignores: &IgnoreRules,
+) -> Result<Option<Finding>, HarnessError> {
+    let central = scan_soak_tree(central_tree, ignores)?;
+    let slave = scan_soak_tree(slave_checkout, ignores)?;
+    Ok(diff_soak_trees("slave:0", &central, &slave))
+}
+
+fn scan_soak_tree(
+    root: &Path,
+    ignores: &IgnoreRules,
+) -> Result<BTreeMap<RelPath, SoakNode>, HarnessError> {
+    let mut out = BTreeMap::new();
+    scan_soak_dir(root, root, ignores, &mut out)?;
+    Ok(out)
+}
+
+fn scan_soak_dir(
+    root: &Path,
+    dir: &Path,
+    ignores: &IgnoreRules,
+    out: &mut BTreeMap<RelPath, SoakNode>,
+) -> Result<(), HarnessError> {
+    let entries = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(HarnessError::Io(err.to_string())),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|err| HarnessError::Io(err.to_string()))?;
+        let name = entry.file_name();
+        let rel_dir = dir.strip_prefix(root).unwrap_or(Path::new(""));
+        if rel_dir.as_os_str().is_empty()
+            && (name == RESERVED_TMP || name == RESERVED_CONFLICTS)
+        {
+            continue;
+        }
+        let host = entry.path();
+        let meta = match fs::symlink_metadata(&host) {
+            Ok(m) => m,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(HarnessError::Io(err.to_string())),
+        };
+        let rel_host = host.strip_prefix(root).unwrap_or(&host);
+        let parts: Vec<String> = rel_host
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(p) => Some(p.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect();
+        let Ok(rel) = RelPath::new(parts) else {
+            continue;
+        };
+        let is_dir = meta.file_type().is_dir();
+        if let Ok(canon) = CanonicalPath::parse(&format!("/{}", rel.join())) {
+            if ignores.is_ignored(&canon, is_dir) {
+                continue;
+            }
+        }
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            let target = fs::read_link(&host).map_err(|e| HarnessError::Io(e.to_string()))?;
+            out.insert(
+                rel,
+                SoakNode::Symlink {
+                    target: target.as_os_str().as_bytes().to_vec(),
+                },
+            );
+        } else if is_dir {
+            out.insert(rel, SoakNode::Dir);
+            scan_soak_dir(root, &host, ignores, out)?;
+        } else if ft.is_file() {
+            let bytes = fs::read(&host).map_err(|e| HarnessError::Io(e.to_string()))?;
+            out.insert(
+                rel,
+                SoakNode::File {
+                    len: bytes.len() as u64,
+                    blake3: hash_bytes(&bytes).into_bytes(),
+                    mode: meta.permissions().mode() & 0o777,
+                },
+            );
+        }
+    }
+    Ok(())
+}
+
+fn diff_soak_trees(
+    actor: &str,
+    central: &BTreeMap<RelPath, SoakNode>,
+    slave: &BTreeMap<RelPath, SoakNode>,
+) -> Option<Finding> {
+    for (path, want) in central {
+        match slave.get(path) {
+            None => {
+                return Some(Finding::Mismatch {
+                    actor: actor.into(),
+                    path: path.join(),
+                    detail: "missing".into(),
+                });
+            }
+            Some(got) if got != want => {
+                let detail = match (want, got) {
+                    (
+                        SoakNode::File {
+                            len: wl,
+                            blake3: wh,
+                            mode: wm,
+                        },
+                        SoakNode::File {
+                            len: gl,
+                            blake3: gh,
+                            mode: gm,
+                        },
+                    ) => {
+                        if wl != gl || wh != gh {
+                            format!("bytes (central={wl}B slave={gl}B)")
+                        } else {
+                            format!("mode (central={wm:o} slave={gm:o})")
+                        }
+                    }
+                    _ => "kind".into(),
+                };
+                return Some(Finding::Mismatch {
+                    actor: actor.into(),
+                    path: path.join(),
+                    detail,
+                });
+            }
+            Some(_) => {}
+        }
+    }
+    for path in slave.keys() {
+        if !central.contains_key(path) {
+            return Some(Finding::Mismatch {
+                actor: actor.into(),
+                path: path.join(),
+                detail: "unexpected".into(),
+            });
+        }
+    }
+    None
+}
+
+fn collect_conflict_hashes(
+    dir: &Path,
+    out: &mut BTreeSet<LedgerEntry>,
+) -> Result<(), HarnessError> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let entries = match fs::read_dir(&cur) {
+            Ok(rd) => rd,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(HarnessError::Io(err.to_string())),
+        };
+        for entry in entries {
+            let entry = entry.map_err(|e| HarnessError::Io(e.to_string()))?;
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_dir() {
+                stack.push(path);
+            } else if meta.file_type().is_file() {
+                let bytes = fs::read(&path).map_err(|e| HarnessError::Io(e.to_string()))?;
+                out.insert(LedgerEntry::from_bytes(&bytes));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1493,5 +1854,116 @@ mod tests {
                 path: "yard".into()
             })
         );
+    }
+
+    #[test]
+    fn soak_oracle_checks_all_five_invariants() {
+        let root = std::env::temp_dir().join(format!(
+            "arborsync-soak-oracle-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let central_root = root.join("central");
+        let central_tree = central_root.join("src");
+        let slave0 = root.join("s0");
+        let db_m = root.join("m.redb");
+        let db_s = root.join("s0.redb");
+        fs::create_dir_all(&central_tree).unwrap();
+        fs::create_dir_all(&slave0).unwrap();
+        fs::write(&db_m, vec![0u8; 4096]).unwrap();
+        fs::write(&db_s, vec![0u8; 4096]).unwrap();
+
+        let ignores = IgnoreRules::compile(&["*.swp".into(), "ignored/".into()]);
+        fs::write(central_tree.join("a.txt"), b"live-v1").unwrap();
+        fs::write(slave0.join("a.txt"), b"live-v1").unwrap();
+        // Ignored files may differ across replicas without causing a mismatch.
+        fs::write(slave0.join("scratch.swp"), b"ignored-only-on-slave").unwrap();
+        fs::create_dir_all(slave0.join("ignored")).unwrap();
+        fs::write(slave0.join("ignored/local.bin"), b"ignored-dir").unwrap();
+        // Conflict sidecar preserves a losing concurrent edit.
+        let conflicts = slave0.join(RESERVED_CONFLICTS).join("src");
+        fs::create_dir_all(&conflicts).unwrap();
+        fs::write(conflicts.join("b.txt--0123456789abcdef"), b"losing-edit").unwrap();
+
+        let mut ledger = BTreeMap::new();
+        ledger.insert(path("a.txt"), LedgerEntry::from_bytes(b"live-v1"));
+        ledger.insert(path("b.txt"), LedgerEntry::from_bytes(b"losing-edit"));
+
+        let dbs = vec![("master".into(), db_m.clone()), ("slave:0".into(), db_s.clone())];
+        let slaves = vec![slave0.clone()];
+
+        let ok = judge_soak(&SoakOracleInput {
+            central_root: &central_root,
+            central_tree: &central_tree,
+            slave_checkouts: &slaves,
+            db_paths: &dbs,
+            ignores: &ignores,
+            ledger: &ledger,
+            dead: &[],
+        })
+        .unwrap();
+        assert_eq!(ok.finding, None);
+        assert_eq!(ok.max_tmp_bytes, 0);
+
+        // Missing ledger edit -> DataLoss.
+        let mut bad_ledger = ledger.clone();
+        bad_ledger.insert(path("lost.txt"), LedgerEntry::from_bytes(b"never-saved"));
+        let dl = judge_soak(&SoakOracleInput {
+            central_root: &central_root,
+            central_tree: &central_tree,
+            slave_checkouts: &slaves,
+            db_paths: &dbs,
+            ignores: &ignores,
+            ledger: &bad_ledger,
+            dead: &[],
+        })
+        .unwrap();
+        assert!(matches!(dl.finding, Some(Finding::DataLoss { ref path, .. }) if path == "lost.txt"));
+
+        // Non-empty .arborsync-tmp -> TmpLeak.
+        fs::create_dir_all(slave0.join(RESERVED_TMP)).unwrap();
+        fs::write(slave0.join(RESERVED_TMP).join("leftover.part"), b"12345").unwrap();
+        let tl = judge_soak(&SoakOracleInput {
+            central_root: &central_root,
+            central_tree: &central_tree,
+            slave_checkouts: &slaves,
+            db_paths: &dbs,
+            ignores: &ignores,
+            ledger: &ledger,
+            dead: &[],
+        })
+        .unwrap();
+        assert!(matches!(tl.finding, Some(Finding::TmpLeak { bytes: 5, files: 1, .. })));
+        fs::remove_dir_all(slave0.join(RESERVED_TMP)).unwrap();
+
+        // Replica mismatch -> Mismatch.
+        fs::write(slave0.join("a.txt"), b"diverged").unwrap();
+        let mm = judge_soak(&SoakOracleInput {
+            central_root: &central_root,
+            central_tree: &central_tree,
+            slave_checkouts: &slaves,
+            db_paths: &dbs,
+            ignores: &ignores,
+            ledger: &ledger,
+            dead: &[],
+        })
+        .unwrap();
+        assert!(matches!(mm.finding, Some(Finding::Mismatch { ref path, .. }) if path == "a.txt"));
+        fs::write(slave0.join("a.txt"), b"live-v1").unwrap();
+
+        // Dead process -> Crash.
+        let cr = judge_soak(&SoakOracleInput {
+            central_root: &central_root,
+            central_tree: &central_tree,
+            slave_checkouts: &slaves,
+            db_paths: &dbs,
+            ignores: &ignores,
+            ledger: &ledger,
+            dead: &[Actor::Master],
+        })
+        .unwrap();
+        assert!(matches!(cr.finding, Some(Finding::Crash { ref actor, .. }) if actor == "master"));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

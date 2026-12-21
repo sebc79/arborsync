@@ -120,6 +120,8 @@ dependencies = [
  "clap",
  "filetime",
  "libc",
+ "serde",
+ "serde_json",
  "thiserror",
 ]
 
