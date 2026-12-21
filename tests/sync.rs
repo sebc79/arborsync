@@ -859,3 +859,323 @@ fn quic_master_delete_while_slave_offline_does_not_resurrect() {
 fn tcp_master_delete_while_slave_offline_does_not_resurrect() {
     run_offline_delete_non_resurrection(TransportKind::Tcp);
 }
+
+#[cfg(target_os = "macos")]
+const SIGSTOP: i32 = 17;
+#[cfg(not(target_os = "macos"))]
+const SIGSTOP: i32 = 19;
+#[cfg(target_os = "macos")]
+const SIGCONT: i32 = 19;
+#[cfg(not(target_os = "macos"))]
+const SIGCONT: i32 = 18;
+
+fn signal_child(child: &Child, sig: i32) {
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    let rc = unsafe { kill(child.id() as i32, sig) };
+    assert_eq!(rc, 0, "kill({}, {sig})", child.id());
+}
+
+fn status_json(config: &Path) -> serde_json::Value {
+    let out = bin()
+        .args(["status", "--config"])
+        .arg(config)
+        .arg("--json")
+        .output()
+        .expect("run status --json");
+    assert!(
+        out.status.success(),
+        "status --json failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).expect("parse status json")
+}
+
+fn wait_master_seq_gt(master_cfg: &Path, prev: u64, timeout: Duration) -> u64 {
+    let start = Instant::now();
+    loop {
+        let seq = status_json(master_cfg)["master_seq"].as_u64().expect("master_seq");
+        if seq > prev {
+            return seq;
+        }
+        assert!(start.elapsed() < timeout, "timed out waiting for master_seq > {prev}");
+        sleep(Duration::from_millis(50));
+    }
+}
+
+fn sorted_keys(val: &serde_json::Value) -> Vec<String> {
+    let mut keys: Vec<String> = val.as_object().expect("json object").keys().cloned().collect();
+    keys.sort();
+    keys
+}
+
+#[test]
+fn status_json_snapshot_and_human_output_for_master_and_slave() {
+    let mut pair = DaemonPair::start();
+    let master_cfg = pair._sandbox.master_config_path();
+    let slave_cfg = pair._sandbox.slave_root("dev-alice").join("slave.toml");
+
+    fs::write(pair.local.join("snap.txt"), b"snapshot-payload").unwrap();
+    let sync = bin()
+        .args(["sync", "--wait", "--timeout", "15", "--config"])
+        .arg(&slave_cfg)
+        .output()
+        .expect("run sync --wait");
+    assert_eq!(sync.status.code(), Some(0), "stderr={}\n{}", String::from_utf8_lossy(&sync.stderr), pair.log_tails());
+
+    let slave_v = status_json(&slave_cfg);
+    assert_eq!(
+        sorted_keys(&slave_v),
+        vec!["checkouts", "conflicts", "flow", "health", "last_error", "link", "queues", "recent_conflicts"]
+    );
+    assert_eq!(slave_v["link"], "connected");
+    assert!(slave_v["last_error"].is_null());
+    assert_eq!(slave_v["conflicts"], 0);
+    let ck = &slave_v["checkouts"][0];
+    assert_eq!(
+        sorted_keys(ck),
+        vec![
+            "catchup", "conflicts", "dirty", "held", "id", "in_flight_commits",
+            "known_master_seq", "lag", "last_catchup_at", "pending_downloads",
+            "recent_conflicts", "synced_seq", "tmp_bytes"
+        ]
+    );
+    assert_eq!(ck["id"], "src");
+    assert_eq!(ck["catchup"], "idle");
+    assert_eq!(ck["lag"], 0);
+    assert_eq!(ck["dirty"], 0);
+    assert_eq!(ck["in_flight_commits"], 0);
+    assert_eq!(ck["pending_downloads"], 0);
+    assert_eq!(ck["tmp_bytes"], 0);
+    assert_eq!(ck["held"], false);
+    assert!(ck["synced_seq"].as_u64().unwrap() >= 1);
+    assert_eq!(ck["known_master_seq"], ck["synced_seq"]);
+    assert!(ck["last_catchup_at"].as_u64().is_some());
+
+    let master_v = status_json(&master_cfg);
+    assert_eq!(
+        sorted_keys(&master_v),
+        vec!["connected", "flow", "health", "last_error", "master_epoch", "master_seq", "queues", "slaves"]
+    );
+    assert_eq!(master_v["connected"], 1);
+    assert!(master_v["master_epoch"].as_u64().unwrap() > 0);
+    let mseq = master_v["master_seq"].as_u64().unwrap();
+    assert!(mseq >= 1);
+    let peer = &master_v["slaves"][0];
+    assert_eq!(
+        sorted_keys(peer),
+        vec!["checkouts", "connected", "flow", "health", "last_error", "queues", "slave_id"]
+    );
+    assert_eq!(peer["slave_id"], "dev-alice");
+    assert_eq!(peer["connected"], true);
+    let pck = &peer["checkouts"][0];
+    assert_eq!(sorted_keys(pck), vec!["conflicts", "id", "lag", "synced_seq"]);
+    assert_eq!(pck["id"], "src");
+    assert_eq!(pck["synced_seq"], mseq);
+    assert_eq!(pck["lag"], 0);
+    assert_eq!(pck["conflicts"], 0);
+
+    // Human-readable output renders from the same structs.
+    let human_slave = bin().args(["status", "--config"]).arg(&slave_cfg).output().unwrap();
+    assert!(human_slave.status.success());
+    let hs = String::from_utf8_lossy(&human_slave.stdout);
+    assert!(hs.contains("link=connected") && hs.contains("checkout=src") && hs.contains("held=false"), "{hs}");
+
+    let human_master = bin().args(["status", "--config"]).arg(&master_cfg).output().unwrap();
+    assert!(human_master.status.success());
+    let hm = String::from_utf8_lossy(&human_master.stdout);
+    assert!(hm.contains("master_seq=") && hm.contains("master_epoch=0x") && hm.contains("slave=dev-alice") && hm.contains("checkout=src"), "{hm}");
+
+    pair.kill_both();
+}
+
+#[test]
+fn sync_wait_acts_as_bidirectional_barrier_for_local_and_central_writes() {
+    let mut pair = DaemonPair::start();
+    let master_cfg = pair._sandbox.master_config_path();
+    let slave_cfg = pair._sandbox.slave_root("dev-alice").join("slave.toml");
+
+    // 1. Local write + explicit PATH argument: zero sleep, zero polling after exit 0.
+    let local_p1 = pair.local.join("explicit.txt");
+    fs::write(&local_p1, b"explicit-local").unwrap();
+    let res = bin()
+        .args(["sync", "--wait", "--timeout", "15", "--config"])
+        .arg(&slave_cfg)
+        .arg(&local_p1)
+        .output()
+        .unwrap();
+    assert_eq!(res.status.code(), Some(0), "stderr={}\n{}", String::from_utf8_lossy(&res.stderr), pair.log_tails());
+    assert_eq!(fs::read(pair.central_root.join("src/explicit.txt")).unwrap(), b"explicit-local");
+
+    // 2. Central write (indexed on master) + fresh local write + no-path `sync --wait`.
+    let seq_before = status_json(&master_cfg)["master_seq"].as_u64().unwrap();
+    fs::write(pair.central_root.join("src/from-central.txt"), b"central-payload").unwrap();
+    wait_master_seq_gt(&master_cfg, seq_before, Duration::from_secs(10));
+
+    fs::write(pair.local.join("from-local.txt"), b"local-payload").unwrap();
+    let res = bin()
+        .args(["sync", "--wait", "--timeout", "15", "--config"])
+        .arg(&slave_cfg)
+        .output()
+        .unwrap();
+    assert_eq!(res.status.code(), Some(0), "stderr={}\n{}", String::from_utf8_lossy(&res.stderr), pair.log_tails());
+    assert_eq!(fs::read(pair.central_root.join("src/from-local.txt")).unwrap(), b"local-payload");
+    assert_eq!(fs::read(pair.local.join("from-central.txt")).unwrap(), b"central-payload");
+
+    // 3. Local delete observed immediately by no-path `sync --wait`.
+    fs::remove_file(pair.local.join("from-local.txt")).unwrap();
+    let res = bin()
+        .args(["sync", "--wait", "--timeout", "15", "--config"])
+        .arg(&slave_cfg)
+        .output()
+        .unwrap();
+    assert_eq!(res.status.code(), Some(0), "stderr={}\n{}", String::from_utf8_lossy(&res.stderr), pair.log_tails());
+    assert!(fs::symlink_metadata(pair.central_root.join("src/from-local.txt")).is_err());
+
+    pair.kill_both();
+}
+
+#[test]
+fn sync_wait_returns_2_while_disconnected() {
+    let sandbox = SyncSandbox::new();
+    let local = sandbox.add_checkout("dev-alice", "src");
+    let slave_key = sandbox.slave_root("dev-alice").join("slave.key");
+    let _ = keygen(&slave_key);
+    let slave_cfg = sandbox.write_slave_config(
+        "dev-alice",
+        vec![CheckoutConfig {
+            id: "src".into(),
+            central: "/src".into(),
+            local: local.to_string_lossy().into_owned(),
+        }],
+        vec!["hex:".to_string() + &"11".repeat(32)],
+    );
+    let slave_log = sandbox.path().join("slave-offline.log");
+    let mut slave = KillOnDrop::new(spawn_logged(
+        &["slave", "--config", slave_cfg.to_str().unwrap()],
+        &slave_log,
+    ));
+    wait_log(slave.inner(), &slave_log, "slave dev-alice ready", Duration::from_secs(10));
+
+    let res = bin()
+        .args(["sync", "--wait", "--timeout", "10", "--config"])
+        .arg(&slave_cfg)
+        .output()
+        .unwrap();
+    assert_eq!(res.status.code(), Some(2), "stderr={}", String::from_utf8_lossy(&res.stderr));
+
+    let st = status_json(&slave_cfg);
+    assert!(matches!(st["link"].as_str(), Some("disconnected" | "reconnecting")), "{st}");
+}
+
+#[test]
+fn sync_wait_returns_1_on_timeout_when_master_unreachable_mid_wait() {
+    let mut pair = DaemonPair::start();
+    let slave_cfg = pair._sandbox.slave_root("dev-alice").join("slave.toml");
+    let warm = bin()
+        .args(["sync", "--wait", "--timeout", "15", "--config"])
+        .arg(&slave_cfg)
+        .output()
+        .unwrap();
+    assert_eq!(warm.status.code(), Some(0));
+
+    signal_child(&pair.master, SIGSTOP);
+    fs::write(pair.local.join("stalled.txt"), b"cannot-commit-while-paused").unwrap();
+    let started = Instant::now();
+    let res = bin()
+        .args(["sync", "--wait", "--timeout", "2", "--config"])
+        .arg(&slave_cfg)
+        .output()
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(res.status.code(), Some(1), "stderr={}\n{}", String::from_utf8_lossy(&res.stderr), pair.log_tails());
+    assert!(elapsed >= Duration::from_millis(1500) && elapsed < Duration::from_secs(10), "elapsed={elapsed:?}");
+
+    pair.kill_both();
+}
+
+#[test]
+fn sync_wait_returns_3_when_held_by_drifted_safe_plan() {
+    let mut pair = DaemonPair::start();
+    let master_cfg = pair._sandbox.master_config_path();
+    let slave_cfg = pair._sandbox.slave_root("dev-alice").join("slave.toml");
+
+    // Stop slave, mutate central, capture a --safe plan, then drift central before normal start.
+    let _ = pair.slave.kill();
+    let _ = pair.slave.wait();
+
+    let seq0 = status_json(&master_cfg)["master_seq"].as_u64().unwrap();
+    fs::write(pair.central_root.join("src/drift.txt"), b"plan-v1").unwrap();
+    let seq1 = wait_master_seq_gt(&master_cfg, seq0, Duration::from_secs(10));
+
+    let safe_out = bin()
+        .args(["slave", "--safe", "--config"])
+        .arg(&slave_cfg)
+        .output()
+        .unwrap();
+    assert!(safe_out.status.success(), "safe failed: {}", String::from_utf8_lossy(&safe_out.stderr));
+
+    fs::write(pair.central_root.join("src/drift.txt"), b"plan-v2-drifted").unwrap();
+    wait_master_seq_gt(&master_cfg, seq1, Duration::from_secs(10));
+
+    let held_log = pair._sandbox.path().join("slave-held.log");
+    pair.slave = spawn_logged(&["slave", "--config", slave_cfg.to_str().unwrap()], &held_log);
+    wait_log(&mut pair.slave, &held_log, "staying held", Duration::from_secs(10));
+
+    let res = bin()
+        .args(["sync", "--wait", "--timeout", "5", "--config"])
+        .arg(&slave_cfg)
+        .output()
+        .unwrap();
+    assert_eq!(res.status.code(), Some(3), "stderr={}\n{}", String::from_utf8_lossy(&res.stderr), fs::read_to_string(&held_log).unwrap_or_default());
+
+    let st = status_json(&slave_cfg);
+    assert_eq!(st["checkouts"][0]["held"], true);
+    pair.kill_both();
+}
+
+#[test]
+fn sync_wait_returns_4_when_conflict_created_during_wait() {
+    let mut pair = DaemonPair::start();
+    let slave_cfg = pair._sandbox.slave_root("dev-alice").join("slave.toml");
+
+    fs::write(pair.local.join("contested.txt"), b"base-v1").unwrap();
+    let base = bin()
+        .args(["sync", "--wait", "--timeout", "15", "--config"])
+        .arg(&slave_cfg)
+        .output()
+        .unwrap();
+    assert_eq!(base.status.code(), Some(0));
+
+    // Pause master while both sides diverge (master gets 0-byte content so apply needs no NeedBlob).
+    signal_child(&pair.master, SIGSTOP);
+    fs::write(pair.local.join("contested.txt"), b"slave-conflict-v2").unwrap();
+    fs::write(pair.central_root.join("src/contested.txt"), b"").unwrap();
+
+    let wait_child = bin()
+        .args(["sync", "--wait", "--timeout", "15", "--config"])
+        .arg(&slave_cfg)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn sync --wait");
+
+    // Let `sync --wait` record `conflicts_before = 0` and push Commit into the paused master's socket.
+    sleep(Duration::from_millis(500));
+    signal_child(&pair.master, SIGCONT);
+
+    let out = wait_child.wait_with_output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(4),
+        "stderr={}\n{}",
+        String::from_utf8_lossy(&out.stderr),
+        pair.log_tails()
+    );
+
+    let st = status_json(&slave_cfg);
+    assert_eq!(st["conflicts"], 1, "{st}");
+    assert_eq!(st["checkouts"][0]["conflicts"], 1, "{st}");
+    pair.kill_both();
+}

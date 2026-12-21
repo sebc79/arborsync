@@ -27,7 +27,7 @@ impl Slave {
         self.rescan_queue.front().map(String::as_str)
     }
 
-    fn rescanning(&self, checkout_id: &str) -> bool {
+    pub fn is_rescanning(&self, checkout_id: &str) -> bool {
         self.checkouts
             .get(checkout_id)
             .is_some_and(|ck| ck.observer.is_rescanning())
@@ -125,7 +125,7 @@ impl Slave {
     pub fn rescan(&mut self, checkout_id: &str) -> Result<Vec<ProtocolMessage>, SlaveError> {
         self.start_rescan(checkout_id)?;
         let mut out = Vec::new();
-        while self.rescanning(checkout_id) {
+        while self.is_rescanning(checkout_id) {
             let plan = self.step_crawl(usize::MAX)?;
             out.extend(plan.send);
             out.extend(self.drain_hash_jobs(plan.hash)?);
@@ -206,7 +206,14 @@ impl Slave {
 
         for (id, force_snapshot) in &live_ids {
             let req = if *force_snapshot { self.pull_changes(id, true) } else { self.maybe_request_changes(id, true) };
-            if let Some(req) = req { out.push(req); } else { self.start_rescan(id)?; }
+            if let Some(req) = req {
+                out.push(req);
+            } else {
+                if let Some(ck) = self.checkouts.get_mut(id) {
+                    ck.last_catchup_at = Some(crate::storage::now_wall_secs());
+                }
+                self.start_rescan(id)?;
+            }
         }
         let plan = self.step_crawl(STEP_BUDGET)?;
         self.pending_hash.extend(plan.hash);
@@ -239,6 +246,14 @@ impl Slave {
         ck.known_master_seq = ck.known_master_seq.max(target_seq);
         ck.catchup = Catchup::Snapshot { start_seq: None, cursor: None, rescan };
         ck.catchup.request(checkout_id)
+    }
+
+    pub fn probe_master_seq(&mut self, checkout_id: &str) -> Option<(u64, ProtocolMessage)> {
+        let ck = self.checkouts.get(checkout_id)?;
+        let completions = (ck.plan_gate.is_live() && matches!(ck.catchup, Catchup::Idle)).then_some(ck.catchup_completions)?;
+        let msg = self.pull_changes(checkout_id, false)?;
+        self.status.outbound(None, &msg);
+        Some((completions, msg))
     }
 
     pub(super) fn maybe_request_changes(
@@ -324,9 +339,9 @@ impl Slave {
         Ok(self.start_snapshot(checkout_id, seq, false).into_iter().collect())
     }
 
-    pub(super) fn is_checkout_busy(&self, checkout_id: &str) -> bool {
+    pub fn is_checkout_busy(&self, checkout_id: &str) -> bool {
         self.checkouts.get(checkout_id).is_some_and(Checkout::is_active)
-            || self.rescanning(checkout_id)
+            || self.is_rescanning(checkout_id)
             || self.pending_downloads.values().any(|dl| dl.waiters.iter().any(|w| w.checkout_id == checkout_id))
             || self.pending_uploads.values().any(|ups| ups.iter().any(|u| u.checkout_id == checkout_id))
             || self.pending_hash.iter().any(|n| matches!(&n.key, HashKey::Checkout { id, .. } if id == checkout_id))
@@ -631,6 +646,8 @@ impl Slave {
         }
         if let Some(ck) = self.checkouts.get_mut(checkout_id) {
             ck.reclaim_catchup_trash();
+            ck.last_catchup_at = Some(crate::storage::now_wall_secs());
+            ck.catchup_completions = ck.catchup_completions.wrapping_add(1);
         }
         if rescan {
             self.start_rescan(checkout_id)?;
@@ -771,6 +788,7 @@ impl Slave {
         let ck_id = self.checkout(checkout_id)?.id.clone();
         let mut updates: Vec<(CanonicalPath, Option<FileMetadata>, Option<StatFingerprint>)> =
             Vec::new();
+        let mut absents = Vec::new();
         for obs in tail {
             if self.has_structural_cover(checkout_id, &obs.path) {
                 continue;
@@ -779,7 +797,10 @@ impl Slave {
                 ObservationOutcome::Present { meta, stat, .. } => {
                     updates.push((obs.path, Some(meta), Some(stat)));
                 }
-                ObservationOutcome::Absent => updates.push((obs.path, None, None)),
+                ObservationOutcome::Absent => {
+                    absents.push(obs.path.clone());
+                    updates.push((obs.path, None, None));
+                }
                 ObservationOutcome::Unreadable => {}
             }
         }
@@ -798,6 +819,13 @@ impl Slave {
                 .collect();
             self.write_indexes_with_stats(&ck_id, changes, |p| stats.get(p).copied())?;
         }
+        let mut out = Vec::new();
+        if self.subscribed && self.checkouts.get(checkout_id).is_some_and(|ck| !ck.is_catching_up()) {
+            for path in absents {
+                if self.last_synced_row(checkout_id, &path)?.is_some() { self.mark_dirty(checkout_id, path, DirtyMode::CHANGED); }
+            }
+            out.extend(self.advance_cycles_to_pending()?);
+        }
         let (central, seq) = {
             let ck = self.checkouts.get_mut(checkout_id).unwrap();
             let (conflicts, recent) = super::scan_conflicts_dir(&ck.local);
@@ -806,7 +834,7 @@ impl Slave {
             }
             if ck.is_catching_up() || ck.known_master_seq > ck.synced_seq {
                 ck.verify = Verify::Pending(None);
-                return Ok(Vec::new());
+                return Ok(out);
             }
             ck.verify = match ck.verify {
                 Verify::Pending(_) => Verify::Pending(None),
@@ -814,6 +842,7 @@ impl Slave {
             };
             (ck.central.clone(), ck.synced_seq)
         };
-        Ok(vec![self.root_report(checkout_id, &ck_id, &central, seq)?])
+        out.push(self.root_report(checkout_id, &ck_id, &central, seq)?);
+        Ok(out)
     }
 }

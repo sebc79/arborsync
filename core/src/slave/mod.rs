@@ -18,15 +18,16 @@ use crate::merkle::file_node;
 use crate::meta::{self, EntryKind, FileMetadata, Observation};
 use crate::observe::{ObserveError, Observer};
 use crate::path::{
-    CanonicalPath, HostPath, PathError, RESERVED_CONFLICTS, conflict_sidecar_path,
-    find_on_disk_case_collision, is_case_insensitive_path, local_paths_overlap, strip_central,
+    CanonicalPath, HostPath, PathError, RESERVED_CONFLICTS, RESERVED_TMP, conflict_sidecar_path,
+    find_on_disk_case_collision, is_case_insensitive_path, local_paths_overlap,
+    local_to_canonical, normalize_host_path, strip_central,
 };
 use crate::plan::{PlanAction, PlanEntry, SavedSyncPlan, SyncPlan};
 use crate::protocol::{
     CHANGES_PAGE_MAX_BYTES, ChangeEntry, ChangeKind, CheckoutRef, ProtocolMessage, TransferFailure,
     TransferId, TransferOutcome, TransferResult,
 };
-use crate::status::{Queues, SlaveStatus, StatusLedger};
+use crate::status::{CheckoutStatus, Queues, SlaveStatus, StatusLedger};
 use crate::storage::{CheckoutId, LastSyncedRow, RedbStorage, RedbStoreError};
 use crate::transfer::BulkTransfer;
 use crate::tune::Tune;
@@ -168,6 +169,10 @@ pub(super) enum Catchup {
 }
 
 impl Catchup {
+    pub(super) fn as_str(&self) -> &'static str {
+        match self { Self::Idle => "idle", Self::Pulling { .. } => "pulling", Self::Snapshot { .. } => "snapshot" }
+    }
+
     pub(super) fn request(&self, checkout_id: &str) -> Option<ProtocolMessage> {
         let (since_seq, after_path) = match self {
             Self::Idle => return None,
@@ -232,6 +237,8 @@ pub(super) struct Checkout {
     catchup_trash: HashMap<ContentHash, Vec<(u64, PathBuf)>>,
     conflict_count: u64,
     recent_conflicts: Vec<(SystemTime, String)>,
+    last_catchup_at: Option<u64>,
+    catchup_completions: u64,
 }
 
 impl Checkout {
@@ -255,6 +262,8 @@ impl Checkout {
             catchup_trash: HashMap::new(),
             conflict_count,
             recent_conflicts,
+            last_catchup_at: None,
+            catchup_completions: 0,
         }
     }
 
@@ -306,6 +315,11 @@ pub(super) enum SidecarPolicy {
     /// the incoming entry, even if it matches `last_synced_content`. Used for
     /// conflict applies (`SidecarThenApply` and `CasReject`).
     AlwaysIfDiffers,
+}
+
+pub struct SyncTargets {
+    pub checkouts: Vec<String>,
+    pub path: Option<(String, CanonicalPath)>,
 }
 
 /// Queues the slave binary owns and the core cannot see.
@@ -403,20 +417,48 @@ impl Slave {
         Ok(slave)
     }
 
-    pub fn is_safe_mode(&self) -> bool {
-        self.safe_mode
+    pub fn is_safe_mode(&self) -> bool { self.safe_mode }
+    pub fn is_subscribed(&self) -> bool { self.subscribed }
+    pub fn is_held(&self, checkout_id: &str) -> bool { self.checkouts.get(checkout_id).is_some_and(|ck| ck.plan_gate.is_held()) }
+    pub fn is_checkout_live(&self, checkout_id: &str) -> bool { self.checkouts.get(checkout_id).is_some_and(|ck| ck.plan_gate.is_live()) }
+    pub fn checkout_conflicts(&self, checkout_id: &str) -> u64 { self.checkouts.get(checkout_id).map_or(0, |ck| ck.conflict_count) }
+
+    pub fn is_checkout_settled(&self, id: &str, min_completions: Option<u64>) -> bool {
+        self.checkouts.get(id).is_some_and(|ck| {
+            !ck.is_catching_up()
+                && ck.synced_seq >= ck.known_master_seq
+                && min_completions.is_none_or(|min| ck.catchup_completions > min)
+                && !self.is_checkout_busy(id)
+        })
     }
 
-    pub fn is_held(&self, checkout_id: &str) -> bool {
-        self.checkouts
-            .get(checkout_id)
-            .is_some_and(|ck| ck.plan_gate.is_held())
+    pub fn observe_path_for_sync(&mut self, id: &str, path: CanonicalPath) -> Result<Vec<ProtocolMessage>, SlaveError> {
+        let plan = self.plan_local_batch(id, [crate::watch::LocalEvent::Changed(path)])?;
+        self.pending_hash.extend(plan.hash);
+        Ok(plan.send)
     }
 
-    pub fn is_checkout_live(&self, checkout_id: &str) -> bool {
-        self.checkouts
-            .get(checkout_id)
-            .is_some_and(|ck| ck.plan_gate.is_live())
+    pub fn resolve_sync_targets(&self, path: Option<&Path>, cwd: Option<&Path>) -> Result<SyncTargets, String> {
+        let match_host = |host: &Path| {
+            self.checkouts.iter().filter(|(_, ck)| host.starts_with(&ck.local))
+                .max_by_key(|(_, ck)| ck.local.components().count())
+                .and_then(|(id, ck)| local_to_canonical(&ck.local, &ck.central, host).ok().map(|c| (id.clone(), c)))
+        };
+        if let Some(arg) = path {
+            if let Some((id, c)) = normalize_host_path(arg, cwd).ok().and_then(|h| match_host(&h)) {
+                return Ok(SyncTargets { checkouts: vec![id.clone()], path: Some((id, c)) });
+            }
+            if let Some(c) = arg.to_str().and_then(|s| CanonicalPath::parse(s).ok()) {
+                if let Some((id, _)) = self.checkouts.iter().filter(|(_, ck)| ck.central.covers(&c)).max_by_key(|(_, ck)| ck.central.as_str().len()) {
+                    return Ok(SyncTargets { checkouts: vec![id.clone()], path: Some((id.clone(), c)) });
+                }
+            }
+            return Err(format!("{} is not inside any configured checkout", arg.display()));
+        }
+        if let Some((id, _)) = cwd.and_then(|c| normalize_host_path(c, None).ok()).and_then(|h| match_host(&h)) {
+            return Ok(SyncTargets { checkouts: vec![id], path: None });
+        }
+        Ok(SyncTargets { checkouts: self.sorted_checkout_ids(), path: None })
     }
 
     /// True once every checkout has finished computing its `--safe` preview plan.
@@ -758,21 +800,36 @@ impl Slave {
         self.cfg.status_interval_seconds()
     }
 
-    pub fn take_status(&mut self, link: LinkState) -> SlaveStatus {
-        let pending_downloads: usize = self.pending_downloads.values().map(|d| d.waiters.len()).sum();
-        let pending_uploads: usize = self.pending_uploads.values().map(Vec::len).sum();
+    pub fn status_snapshot(&self, link: LinkState) -> SlaveStatus {
+        let pending_dl: usize = self.pending_downloads.values().map(|d| d.waiters.len()).sum();
+        let pending_up: usize = self.pending_uploads.values().map(Vec::len).sum();
         let queues = Queues {
-            pending: pending_downloads + pending_uploads,
-            parked: link.parked,
-            sending: link.sending,
-            work: link.work_depth,
-            ..Queues::default()
+            pending: pending_dl + pending_up, parked: link.parked, sending: link.sending, work: link.work_depth, ..Queues::default()
         };
-        let mut status = self.status.take_slave(link.connected, queues);
+        let link_name = if link.connected { "connected" } else if self.status.has_error() { "reconnecting" } else { "disconnected" };
+        let mut status = self.status.snapshot_slave(link.connected, link_name.into(), queues);
         status.conflicts = self.checkouts.values().map(|c| c.conflict_count).sum();
         let mut recent: Vec<_> = self.checkouts.values().flat_map(|c| c.recent_conflicts.iter()).collect();
         recent.sort_by(|a, b| b.0.cmp(&a.0));
         status.recent_conflicts = recent.into_iter().take(5).map(|(_, p)| p.clone()).collect();
+        status.checkouts = self.sorted_checkout_ids().into_iter().filter_map(|id| {
+            let ck = self.checkouts.get(&id)?;
+            let dl = self.pending_downloads.values().flat_map(|d| &d.waiters).filter(|w| w.checkout_id == id).count();
+            Some(CheckoutStatus {
+                id, catchup: ck.catchup.as_str().into(), known_master_seq: ck.known_master_seq,
+                synced_seq: ck.synced_seq, lag: ck.known_master_seq.saturating_sub(ck.synced_seq),
+                dirty: ck.cycle.dirty_len(), in_flight_commits: ck.cycle.in_flight_len(), pending_downloads: dl,
+                tmp_bytes: dir_size_bytes(&ck.local.join(RESERVED_TMP)), conflicts: ck.conflict_count,
+                recent_conflicts: ck.recent_conflicts.iter().map(|(_, p)| p.clone()).collect(),
+                last_catchup_at: ck.last_catchup_at, held: !ck.plan_gate.is_live(),
+            })
+        }).collect();
+        status
+    }
+
+    pub fn take_status(&mut self, link: LinkState) -> SlaveStatus {
+        let status = self.status_snapshot(link);
+        self.status.advance_slave_mark();
         status
     }
 
@@ -2052,6 +2109,18 @@ fn stat_for_target(
 
 fn is_reserved(central: &CanonicalPath, path: &CanonicalPath) -> bool {
     strip_central(central, path).is_ok_and(|relative| relative.has_reserved_root_name())
+}
+
+fn dir_size_bytes(root: &Path) -> u64 {
+    let (mut total, mut stack) = (0u64, vec![root.to_path_buf()]);
+    while let Some(dir) = stack.pop() {
+        for p in fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.path()) {
+            if let Ok(md) = fs::symlink_metadata(&p) {
+                if md.file_type().is_dir() { stack.push(p); } else { total = total.saturating_add(md.len()); }
+            }
+        }
+    }
+    total
 }
 
 pub(super) fn scan_conflicts_dir(local: &Path) -> (u64, Vec<(SystemTime, String)>) {

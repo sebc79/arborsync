@@ -24,7 +24,7 @@ use crate::meta::{self, FileMetadata};
 use crate::observe::{ObserveError, Observer};
 use crate::path::{CanonicalPath, HostPath, PathError, fold_case_nfc, join_central, strip_central};
 use crate::protocol::{CommitOp, ProtocolMessage, TransferFailure, TransferId};
-use crate::status::{MasterStatus, PeerLive, Queues, StatusLedger};
+use crate::status::{MasterStatus, PeerCheckoutStatus, PeerLive, Queues, StatusLedger};
 use crate::storage::{
     CheckoutId, RedbStorage, RedbStoreError, TOMBSTONE_MAX_AGE_SECS, now_wall_secs,
 };
@@ -470,22 +470,33 @@ impl Master {
         self.cfg.status_interval_seconds()
     }
 
+    pub fn status_snapshot(&self) -> MasterStatus {
+        let master_epoch = self.store.master_epoch().unwrap_or(0);
+        let master_seq = self.store.master_seq().unwrap_or(0);
+        let live = self.roster.by_slave.iter().map(|(id, session)| {
+            let mut checkouts: Vec<_> = session.checkouts.keys().map(|ck| {
+                let synced_seq = self.synced_seqs.get(&(id.as_str().into(), ck.as_str().into())).copied().unwrap_or(0);
+                PeerCheckoutStatus {
+                    id: ck.as_str().into(),
+                    synced_seq,
+                    lag: master_seq.saturating_sub(synced_seq),
+                    conflicts: session.conflicts.get(ck).copied().unwrap_or(0),
+                }
+            }).collect();
+            checkouts.sort_by(|a, b| a.id.cmp(&b.id));
+            PeerLive {
+                slave_id: id.as_str().into(),
+                checkouts,
+                queues: Queues { outbox: usize::from(session.pending_notify_seq.is_some()), ..Queues::default() },
+            }
+        }).collect();
+        self.status.snapshot_master(live, master_epoch, master_seq)
+    }
+
     pub fn take_status(&mut self) -> MasterStatus {
-        let live = self
-            .roster
-            .by_slave
-            .iter()
-            .map(|(id, session)| PeerLive {
-                slave_id: id.as_str().to_string(),
-                checkouts: session.checkouts.len(),
-                queues: Queues {
-                    outbox: usize::from(session.pending_notify_seq.is_some()),
-                    ..Queues::default()
-                },
-                conflicts: session.conflicts.iter().map(|(k, &v)| (k.as_str().to_string(), v)).collect(),
-            })
-            .collect();
-        self.status.take_master(live)
+        let status = self.status_snapshot();
+        self.status.reset_master();
+        status
     }
 
     pub fn note_status_error(&mut self, slave: Option<&str>, reason: impl Into<String>) {

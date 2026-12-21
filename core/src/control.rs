@@ -14,6 +14,7 @@ use crate::hash::{ContentHash, DirNode, FileNode};
 use crate::meta::FileMetadata;
 use crate::path::CanonicalPath;
 use crate::plan::SyncPlan;
+use crate::status::{MasterStatus, SlaveStatus};
 use crate::storage::{CheckoutId, RedbStorage, RedbStoreError};
 
 const CONTROL_MAGIC: &[u8; 4] = b"asc1";
@@ -75,33 +76,34 @@ impl PathIndexSnapshot {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub enum MasterControlReq {
-    PathDump {
-        path: CanonicalPath,
-    },
-}
+pub enum MasterControlReq { PathDump { path: CanonicalPath }, Status }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub enum MasterControlResp {
-    PathDump(PathIndexSnapshot),
-    Error(String),
+pub enum MasterControlResp { PathDump(PathIndexSnapshot), Status(Box<MasterStatus>), Error(String) }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SyncWaitResult { Synced, TimedOut, NotConnected, Held, SyncedWithConflicts { count: u64 } }
+
+impl SyncWaitResult {
+    pub fn exit_code(&self) -> i32 {
+        match self { Self::Synced => 0, Self::TimedOut => 1, Self::NotConnected => 2, Self::Held => 3, Self::SyncedWithConflicts { .. } => 4 }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum SlaveControlReq {
-    PathDump {
-        checkout_id: String,
-        path: CanonicalPath,
-    },
-    GetPlan {
-        checkout_id: Option<String>,
-    },
+    PathDump { checkout_id: String, path: CanonicalPath },
+    GetPlan { checkout_id: Option<String> },
+    Status,
+    SyncWait { path: Option<PathBuf>, cwd: Option<PathBuf>, timeout_secs: u64 },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum SlaveControlResp {
     PathDump(PathIndexSnapshot),
     PlanResp(Vec<SyncPlan>),
+    Status(Box<SlaveStatus>),
+    SyncWait(SyncWaitResult),
     Error(String),
 }
 
@@ -251,35 +253,23 @@ where
     }))
 }
 
-async fn read_req_async<Req: DeserializeOwned>(
-    stream: &mut tokio::net::UnixStream,
-) -> Result<Req, ControlError> {
-    let mut len_buf = [0u8; 4];
-    tokio::time::timeout(SERVER_READ_TIMEOUT, stream.read_exact(&mut len_buf))
+async fn read_exact_async(stream: &mut tokio::net::UnixStream, buf: &mut [u8]) -> Result<(), ControlError> {
+    tokio::time::timeout(SERVER_READ_TIMEOUT, stream.read_exact(buf))
         .await
         .map_err(|_| ControlError::Closed)?
-        .map_err(|err| {
-            if err.kind() == io::ErrorKind::UnexpectedEof {
-                ControlError::Closed
-            } else {
-                ControlError::Io(err)
-            }
-        })?;
+        .map_err(|e| if e.kind() == io::ErrorKind::UnexpectedEof { ControlError::Closed } else { ControlError::Io(e) })?;
+    Ok(())
+}
+
+async fn read_req_async<Req: DeserializeOwned>(stream: &mut tokio::net::UnixStream) -> Result<Req, ControlError> {
+    let mut len_buf = [0u8; 4];
+    read_exact_async(stream, &mut len_buf).await?;
     let len = u32::from_be_bytes(len_buf) as usize;
     if len > MAX_CONTROL_PAYLOAD || len < CONTROL_MAGIC.len() {
         return Err(ControlError::BadFrame);
     }
     let mut payload = vec![0u8; len];
-    tokio::time::timeout(SERVER_READ_TIMEOUT, stream.read_exact(&mut payload))
-        .await
-        .map_err(|_| ControlError::Closed)?
-        .map_err(|err| {
-            if err.kind() == io::ErrorKind::UnexpectedEof {
-                ControlError::Closed
-            } else {
-                ControlError::Io(err)
-            }
-        })?;
+    read_exact_async(stream, &mut payload).await?;
     decode_payload(&payload)
 }
 

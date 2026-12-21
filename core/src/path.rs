@@ -533,6 +533,28 @@ pub fn resolve_existing_ancestor(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
+/// Normalize a host path against `cwd` (defaulting to current dir), collapsing
+/// `.`/`..` and canonicalizing its parent while preserving a leaf symlink name.
+pub fn normalize_host_path(path: &Path, cwd: Option<&Path>) -> io::Result<PathBuf> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        match cwd { Some(d) => d.join(path), None => std::env::current_dir()?.join(path) }
+    };
+    let mut lexical = PathBuf::new();
+    for c in abs.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => { lexical.pop(); }
+            other => lexical.push(other.as_os_str()),
+        }
+    }
+    let (Some(parent), Some(name)) = (lexical.parent(), lexical.file_name()) else {
+        return Ok(lexical);
+    };
+    Ok(resolve_existing_ancestor(parent).unwrap_or_else(|_| parent.to_path_buf()).join(name))
+}
+
 /// Two absolute paths overlap iff they are equal or one is a parent of the
 /// other after canonicalization (`spec.md` §3). `/opt/a` and `/opt/a/b`
 /// overlap; `/opt/a` and `/opt/ab` do not.

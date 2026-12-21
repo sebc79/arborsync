@@ -46,13 +46,25 @@ fn fresh_take_after_subscribe_and_idle_is_idle() {
     assert_eq!(status.connected, 1);
     assert_eq!(status.slaves[0].slave_id, "dev-alice");
     assert!(status.slaves[0].connected);
+    let expected_seq = master.master_seq().unwrap();
+    assert_ne!(status.master_epoch, 0);
+    assert_eq!(status.master_seq, expected_seq);
+    assert_eq!(status.slaves[0].checkouts.len(), 1);
+    assert_eq!(status.slaves[0].checkouts[0].id, "src");
+    assert_eq!(status.slaves[0].checkouts[0].synced_seq, 0);
+    assert_eq!(status.slaves[0].checkouts[0].lag, expected_seq);
+    let epoch = status.master_epoch;
     assert_eq!(
         status.lines(5)[0],
-        "status 5s health=idle connected=1 in=0 out=0 cas_ok=0 cas_rej=0 apply_ok=0 apply_fail=0 bulk_in=0 bulk_out=0 bytes_in=0 bytes_out=0 changes=0 root=0 local=0 rescan=0 flushed=0 pending=0 outbox=0 writable=true fanout_dropped=0 last_error=-"
+        format!("status 5s health=idle connected=1 master_seq={expected_seq} master_epoch={epoch:#x} in=0 out=0 cas_ok=0 cas_rej=0 apply_ok=0 apply_fail=0 bulk_in=0 bulk_out=0 bytes_in=0 bytes_out=0 changes=0 root=0 local=0 rescan=0 flushed=0 pending=0 outbox=0 writable=true fanout_dropped=0 last_error=-")
     );
     assert_eq!(
         status.lines(5)[1],
         "status slave=dev-alice health=idle connected=true checkouts=1 in=0 out=0 cas_ok=0 cas_rej=0 apply_ok=0 apply_fail=0 bulk_in=0 bulk_out=0 bytes_in=0 bytes_out=0 changes=0 root=0 local=0 rescan=0 flushed=0 pending=0 outbox=0 writable=true fanout_dropped=0 last_error=-"
+    );
+    assert_eq!(
+        status.lines(5)[2],
+        format!("status slave=dev-alice checkout=src synced_seq=0 lag={expected_seq}")
     );
 }
 
@@ -90,12 +102,16 @@ fn file_announce_cas_accept_is_busy_then_idle() {
         other => panic!("expected TransferResult(Accepted), got {other:?}"),
     }
 
+    let snap = master.status_snapshot();
+    assert_eq!(snap.health, Health::Busy);
     let status = master.take_status();
+    assert_eq!(status, snap, "status_snapshot must not reset periodic counters");
     assert_eq!(status.health, Health::Busy);
     assert!(status.flow.cas_accept >= 1);
+    let (seq, epoch) = (status.master_seq, status.master_epoch);
     assert_eq!(
         status.lines(5)[0],
-        "status 5s health=busy connected=1 in=2 out=3 cas_ok=1 cas_rej=0 apply_ok=1 apply_fail=0 bulk_in=1 bulk_out=0 bytes_in=41 bytes_out=0 changes=0 root=0 local=0 rescan=0 flushed=0 pending=0 outbox=0 writable=true fanout_dropped=0 last_error=-"
+        format!("status 5s health=busy connected=1 master_seq={seq} master_epoch={epoch:#x} in=2 out=3 cas_ok=1 cas_rej=0 apply_ok=1 apply_fail=0 bulk_in=1 bulk_out=0 bytes_in=41 bytes_out=0 changes=0 root=0 local=0 rescan=0 flushed=0 pending=0 outbox=0 writable=true fanout_dropped=0 last_error=-")
     );
 
     let idle = master.take_status();
@@ -159,9 +175,10 @@ fn stale_basis_file_announce_records_cas_reject() {
     assert_eq!(status.health, Health::Failed);
     let error = status.last_error.as_ref().expect("last_error");
     assert!(error.reason.starts_with("cas_reject:"), "{}", error.reason);
+    let (seq, epoch) = (status.master_seq, status.master_epoch);
     assert_eq!(
         status.lines(5)[0],
-        "status 5s health=failed connected=1 in=1 out=1 cas_ok=0 cas_rej=1 apply_ok=0 apply_fail=0 bulk_in=0 bulk_out=0 bytes_in=0 bytes_out=0 changes=0 root=0 local=0 rescan=0 flushed=0 pending=0 outbox=0 writable=true fanout_dropped=0 last_error=cas_reject:/src/hello.txt"
+        format!("status 5s health=failed connected=1 master_seq={seq} master_epoch={epoch:#x} in=1 out=1 cas_ok=0 cas_rej=1 apply_ok=0 apply_fail=0 bulk_in=0 bulk_out=0 bytes_in=0 bytes_out=0 changes=0 root=0 local=0 rescan=0 flushed=0 pending=0 outbox=0 writable=true fanout_dropped=0 last_error=cas_reject:/src/hello.txt")
     );
 }
 
@@ -184,9 +201,10 @@ fn unflushed_fanout_is_stuck() {
     let status = master.take_status();
     assert_eq!(status.health, Health::Stuck);
     assert!(status.queues.outbox > 0);
+    let (seq, epoch) = (status.master_seq, status.master_epoch);
     assert_eq!(
         status.lines(5)[0],
-        "status 5s health=stuck connected=1 in=0 out=0 cas_ok=0 cas_rej=0 apply_ok=0 apply_fail=0 bulk_in=0 bulk_out=0 bytes_in=0 bytes_out=0 changes=0 root=0 local=1 rescan=0 flushed=0 pending=0 outbox=1 writable=true fanout_dropped=0 last_error=-"
+        format!("status 5s health=stuck connected=1 master_seq={seq} master_epoch={epoch:#x} in=0 out=0 cas_ok=0 cas_rej=0 apply_ok=0 apply_fail=0 bulk_in=0 bulk_out=0 bytes_in=0 bytes_out=0 changes=0 root=0 local=1 rescan=0 flushed=0 pending=0 outbox=1 writable=true fanout_dropped=0 last_error=-")
     );
 }
 
@@ -249,12 +267,14 @@ fn slave_changes_and_root_report_increment_counters() {
         })
         .unwrap();
 
+    let snap = slave.status_snapshot(online());
     let status = slave.take_status(online());
+    assert_eq!(status, snap, "slave status_snapshot must not reset periodic counters");
     assert!(status.flow.root >= 1);
     assert!(status.flow.changes >= 2);
     assert_eq!(
         status.line(5),
-        "status 5s health=busy connected=true in=2 out=2 cas_ok=0 cas_rej=0 apply_ok=0 apply_fail=0 bulk_in=0 bulk_out=0 bytes_in=0 bytes_out=0 changes=2 root=2 local=0 rescan=0 flushed=0 pending=0 parked=0 sending=0 work=0 last_error=-"
+        "status 5s health=busy link=connected in=2 out=2 cas_ok=0 cas_rej=0 apply_ok=0 apply_fail=0 bulk_in=0 bulk_out=0 bytes_in=0 bytes_out=0 changes=2 root=2 local=0 rescan=0 flushed=0 pending=0 parked=0 sending=0 work=0 last_error=-"
     );
 }
 
@@ -282,7 +302,7 @@ fn slave_waiting_on_master_bytes_reports_pending_and_stuck() {
     let status = slave.take_status(online());
     assert_eq!(
         status.line(5),
-        "status 5s health=stuck connected=true in=1 out=1 cas_ok=0 cas_rej=0 apply_ok=0 apply_fail=0 bulk_in=0 bulk_out=0 bytes_in=0 bytes_out=0 changes=1 root=0 local=0 rescan=0 flushed=0 pending=1 parked=0 sending=0 work=0 last_error=-"
+        "status 5s health=stuck link=connected in=1 out=1 cas_ok=0 cas_rej=0 apply_ok=0 apply_fail=0 bulk_in=0 bulk_out=0 bytes_in=0 bytes_out=0 changes=1 root=0 local=0 rescan=0 flushed=0 pending=1 parked=0 sending=0 work=0 last_error=-"
     );
 }
 
@@ -305,7 +325,7 @@ fn conflicts_reported_in_subscribe_and_root_report_surface_in_status() {
         )
         .unwrap();
     let st = master.take_status();
-    assert_eq!(st.slaves[0].conflicts.get("src"), Some(&2));
+    assert_eq!(st.slaves[0].checkouts.iter().find(|c| c.id == "src").unwrap().conflicts, 2);
     assert!(st.lines(5)[0].contains("conflicts=2"), "{}", st.lines(5)[0]);
     assert!(st.lines(5)[1].contains("conflicts=2 checkout_conflicts=src:2"), "{}", st.lines(5)[1]);
 
@@ -324,7 +344,7 @@ fn conflicts_reported_in_subscribe_and_root_report_surface_in_status() {
         )
         .unwrap();
     let st = master.take_status();
-    assert_eq!(st.slaves[0].conflicts.get("src"), Some(&3));
+    assert_eq!(st.slaves[0].checkouts.iter().find(|c| c.id == "src").unwrap().conflicts, 3);
     assert!(st.lines(5)[1].contains("conflicts=3 checkout_conflicts=src:3"), "{}", st.lines(5)[1]);
 
     master
@@ -340,7 +360,7 @@ fn conflicts_reported_in_subscribe_and_root_report_surface_in_status() {
         )
         .unwrap();
     let st = master.take_status();
-    assert!(st.slaves[0].conflicts.is_empty());
+    assert_eq!(st.slaves[0].checkouts.iter().find(|c| c.id == "src").unwrap().conflicts, 0);
     assert!(!st.lines(5)[0].contains("conflicts="));
     assert!(!st.lines(5)[1].contains("conflicts="));
 

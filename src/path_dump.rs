@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -11,7 +11,8 @@ use arborsync_core::keys::format_hex_key;
 use arborsync_core::merkle::file_node;
 use arborsync_core::meta::{self, EntryKind, FileMetadata};
 use arborsync_core::path::{
-    CanonicalPath, HostPath, host_to_canonical, local_to_canonical, resolve_existing_ancestor,
+    CanonicalPath, HostPath, host_to_canonical, local_to_canonical, normalize_host_path,
+    resolve_existing_ancestor,
 };
 use arborsync_core::storage::{CheckoutId, RedbStorage};
 use arborsync_core::{LoadedMaster, LoadedSlave};
@@ -19,7 +20,7 @@ use arborsync_core::{LoadedMaster, LoadedSlave};
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ConfigRole {
+pub(crate) enum ConfigRole {
     Master,
     Slave,
 }
@@ -36,61 +37,44 @@ fn detect_config_role(text: &str) -> anyhow::Result<ConfigRole> {
     }
 }
 
-pub fn run(config: Option<PathBuf>, path: PathBuf) -> anyhow::Result<()> {
-    let config_path = config.unwrap_or_else(|| PathBuf::from(crate::DEFAULT_MASTER_CONFIG));
+pub(crate) fn resolve_config_role(
+    config: Option<PathBuf>,
+    prefer_slave_default: bool,
+) -> anyhow::Result<(PathBuf, ConfigRole)> {
+    let config_path = config.unwrap_or_else(|| {
+        if prefer_slave_default {
+            let slave_default = crate::daemon::default_slave_config_path();
+            if slave_default.exists() {
+                return slave_default;
+            }
+        }
+        PathBuf::from(crate::DEFAULT_MASTER_CONFIG)
+    });
     let text = fs::read_to_string(&config_path)
         .with_context(|| format!("read {}", config_path.display()))?;
-    let role_kind = detect_config_role(&text)
+    let role = detect_config_role(&text)
         .with_context(|| format!("inspect {}", config_path.display()))?;
-    let (role, root_key, root_val, db_path, control_socket, checkout_label, checkout, central, host) =
-        match role_kind {
-            ConfigRole::Master => {
-                let cfg = LoadedMaster::load(&config_path)
-                    .with_context(|| format!("load {}", config_path.display()))?;
-                let root = existing_root(cfg.central_root());
-                let (central, host) = master_path(&root, &path)?;
-                (
-                    "master",
-                    "central_root",
-                    root,
-                    cfg.db_path().to_path_buf(),
-                    cfg.control_socket().to_path_buf(),
-                    "-".to_string(),
-                    CheckoutId::master(),
-                    central,
-                    host,
-                )
-            }
-            ConfigRole::Slave => {
-                let cfg = LoadedSlave::load(&config_path)
-                    .with_context(|| format!("load {}", config_path.display()))?;
-                let (checkout, central, host, local) = slave_path(&cfg, &path)?;
-                let label = checkout.as_str().to_string();
-                (
-                    "slave",
-                    "local",
-                    local,
-                    cfg.db_path().to_path_buf(),
-                    cfg.control_socket().to_path_buf(),
-                    label,
-                    checkout,
-                    central,
-                    host,
-                )
-            }
-        };
-    let (snapshot_label, snap) = fetch_snapshot(
-        role_kind,
-        &control_socket,
-        &db_path,
-        &checkout,
-        &central,
-    )?;
-    println!("role={role}");
-    println!("{root_key}={}", root_val.display());
-    println!("db={}", db_path.display());
-    println!("snapshot={snapshot_label}");
-    println!("checkout={checkout_label}");
+    Ok((config_path, role))
+}
+
+pub fn run(config: Option<PathBuf>, path: PathBuf) -> anyhow::Result<()> {
+    let (config_path, role_kind) = resolve_config_role(config, false)?;
+    let (role, root_key, root_val, db_path, control_socket, checkout_label, checkout, central, host) = match role_kind {
+        ConfigRole::Master => {
+            let cfg = LoadedMaster::load(&config_path).with_context(|| format!("load {}", config_path.display()))?;
+            let root = existing_root(cfg.central_root());
+            let (central, host) = master_path(&root, &path)?;
+            ("master", "central_root", root, cfg.db_path().to_path_buf(), cfg.control_socket().to_path_buf(), "-".to_string(), CheckoutId::master(), central, host)
+        }
+        ConfigRole::Slave => {
+            let cfg = LoadedSlave::load(&config_path).with_context(|| format!("load {}", config_path.display()))?;
+            let (checkout, central, host, local) = slave_path(&cfg, &path)?;
+            let label = checkout.as_str().to_string();
+            ("slave", "local", local, cfg.db_path().to_path_buf(), cfg.control_socket().to_path_buf(), label, checkout, central, host)
+        }
+    };
+    let (snapshot_label, snap) = fetch_snapshot(role_kind, &control_socket, &db_path, &checkout, &central)?;
+    println!("role={role}\n{root_key}={}\ndb={}\nsnapshot={snapshot_label}\ncheckout={checkout_label}", root_val.display(), db_path.display());
     print_record(&snap, &central, host.as_ref())
 }
 
@@ -109,6 +93,7 @@ fn fetch_snapshot(
             match send_master_control(control_socket, &req, CONTROL_TIMEOUT) {
                 Ok(MasterControlResp::PathDump(snap)) => Some(snap),
                 Ok(MasterControlResp::Error(msg)) => anyhow::bail!("{msg}"),
+                Ok(other) => anyhow::bail!("unexpected master control response: {other:?}"),
                 Err(err) if err.is_offline() => None,
                 Err(err) => {
                     return Err(err).with_context(|| {
@@ -337,29 +322,7 @@ fn existing_root(path: &Path) -> PathBuf {
 }
 
 fn normalize_host(path: &Path) -> anyhow::Result<PathBuf> {
-    let abs = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .context("current directory")?
-            .join(path)
-    };
-    let mut lexical = PathBuf::new();
-    for component in abs.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                lexical.pop();
-            }
-            other => lexical.push(other.as_os_str()),
-        }
-    }
-    let (Some(parent), Some(name)) = (lexical.parent(), lexical.file_name()) else {
-        return Ok(lexical);
-    };
-    let resolved_parent =
-        resolve_existing_ancestor(parent).unwrap_or_else(|_| parent.to_path_buf());
-    Ok(resolved_parent.join(name))
+    normalize_host_path(path, None).context("normalize path")
 }
 
 #[cfg(test)]
@@ -503,6 +466,7 @@ listen_addr = "0.0.0.0:4433"
                                 Err(err) => MasterControlResp::Error(err.to_string()),
                             }
                         }
+                        MasterControlReq::Status => MasterControlResp::Error("unused".into()),
                     }
                 }
             },

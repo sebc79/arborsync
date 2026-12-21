@@ -265,6 +265,9 @@ async fn handle_master_control(master: MasterHandle, req: MasterControlReq) -> M
                 Err(err) => MasterControlResp::Error(err.to_string()),
             }
         }
+        MasterControlReq::Status => {
+            MasterControlResp::Status(Box::new(master.call(|m| m.status_snapshot()).await))
+        }
     }
 }
 

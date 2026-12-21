@@ -6,14 +6,13 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Context;
 use arborsync_core::LocalEvent;
-use arborsync_core::control::{SlaveControlReq, SlaveControlResp};
+use arborsync_core::control::{SlaveControlReq, SlaveControlResp, SyncWaitResult};
 use arborsync_core::hash::ContentHash;
 use arborsync_core::path::local_to_canonical;
 use arborsync_core::protocol::ProtocolMessage;
 use arborsync_core::slave::{
     FulfillJob, LinkState, Reply, RescanStat, RescanStated, Slave, SlaveError, SlaveStep,
 };
-use arborsync_core::status::SlaveStatus;
 use arborsync_core::transport::{
     self, ClientEndpoint, Connection, ControlReader, SendStream, client_endpoint_with, connect,
 };
@@ -232,8 +231,11 @@ impl WorkSender {
         self.send(Work::LocalBatch { checkout: checkout.into(), events })
     }
 
-    fn is_closed(&self) -> bool {
-        self.buf.lock().expect("work buffer").receiver_dropped
+    fn is_closed(&self) -> bool { self.buf.lock().expect("work buffer").receiver_dropped }
+    fn len(&self) -> usize { let b = self.buf.lock().expect("work buffer"); b.locals.len() + b.rescans.len() }
+    fn has_pending_for(&self, ck: &str) -> bool {
+        let b = self.buf.lock().expect("work buffer");
+        b.rescans.contains(ck) || b.locals.iter().any(|(c, _)| c == ck)
     }
 }
 
@@ -364,6 +366,15 @@ struct StatBatchDone {
     result: Result<Vec<RescanStated>, String>,
 }
 
+#[derive(Clone)]
+struct SlaveControlCtx {
+    slave: SlaveHandle,
+    control_out: ControlOutboundSlot,
+    work_tx: WorkSender,
+    link: Arc<Mutex<LinkState>>,
+    progress: Arc<Notify>,
+}
+
 pub fn run(config: Option<PathBuf>, safe_mode: bool) -> anyhow::Result<()> {
     daemon::run_tokio(run_async(config, safe_mode))
 }
@@ -382,6 +393,9 @@ async fn run_async(config: Option<PathBuf>, safe_mode: bool) -> anyhow::Result<(
         Slave::open_with_mode(cfg, store, safe_mode)?,
     );
     let control_out: ControlOutboundSlot = Arc::new(Mutex::new(None));
+    let (work_tx, mut work_rx) = work_channel(MAX_QUEUED_LOCAL_EVENTS);
+    let live_link = Arc::new(Mutex::new(LinkState::offline(0)));
+    let progress = Arc::new(Notify::new());
     let (socket, mode, workers, workers_spec, transport, slave_id, watched) = slave
         .call(|s| {
             (
@@ -396,15 +410,20 @@ async fn run_async(config: Option<PathBuf>, safe_mode: bool) -> anyhow::Result<(
         })
         .await;
 
-    let (ctrl_slave, ctrl_out) = (slave.clone(), Arc::clone(&control_out));
+    let ctrl_ctx = SlaveControlCtx {
+        slave: slave.clone(),
+        control_out: Arc::clone(&control_out),
+        work_tx: work_tx.clone(),
+        link: Arc::clone(&live_link),
+        progress: Arc::clone(&progress),
+    };
     let _control_socket = daemon::spawn_control_socket(socket, mode, move |req| {
-        handle_slave_control(ctrl_slave.clone(), Arc::clone(&ctrl_out), req)
+        handle_slave_control(ctrl_ctx.clone(), req)
     });
     log::info!("tune hashing.workers={workers} from={workers_spec}");
     log::info!("slave transport {transport}");
     log::info!("slave {slave_id} ready");
 
-    let (work_tx, mut work_rx) = work_channel(MAX_QUEUED_LOCAL_EVENTS);
     let mut watchers = CheckoutWatchers::default();
     watchers.spawn_many(watched.into_iter().map(|(id, _, _)| id), &slave, &work_tx).await;
     let mut reload = ReloadTrigger::new(config_path.clone())?;
@@ -414,7 +433,7 @@ async fn run_async(config: Option<PathBuf>, safe_mode: bool) -> anyhow::Result<(
     'outer: loop {
         if shutdown.is_triggered() { break; }
         let err_text = match session(
-            &secret, &slave, &control_out, &mut work_rx, &mut reload,
+            &secret, &slave, &control_out, &live_link, &progress, &mut work_rx, &mut reload,
             &config_path, &work_tx, &mut watchers, &mut backoff, &mut wake, &mut shutdown,
         ).await {
             Ok(SessionExit::Shutdown) => break,
@@ -422,12 +441,14 @@ async fn run_async(config: Option<PathBuf>, safe_mode: bool) -> anyhow::Result<(
             Err(err) => { let t = format!("{err:#}"); log::warn!("{t}"); Some(t) }
         };
         work_rx.set_offline(true);
+        *live_link.lock().expect("live_link") = LinkState::offline(work_rx.len());
         let mut woke = err_text.is_none() || wake.check();
         let status_every = slave.call(move |s| {
             s.reset_session_state();
             if let Some(t) = err_text { s.note_status_error(None, t); }
             s.status_interval_seconds()
         }).await;
+        progress.notify_waiters();
         if !woke {
             let reconnect_sleep = tokio::time::sleep(backoff.next_delay());
             tokio::pin!(reconnect_sleep);
@@ -438,7 +459,7 @@ async fn run_async(config: Option<PathBuf>, safe_mode: bool) -> anyhow::Result<(
                     _ = &mut reconnect_sleep => break,
                     _ = wake.wait() => { woke = true; break; }
                     _ = status_clock.tick() => {
-                        let _ = emit_slave_status(&slave, LinkState::offline(work_rx.len())).await;
+                        emit_slave_status(&slave, LinkState::offline(work_rx.len())).await;
                     }
                     _ = reload.next() => {
                         if let Some(plan) = reload_slave_from_disk(&config_path, &slave, &work_tx, &mut watchers).await {
@@ -460,32 +481,110 @@ async fn run_async(config: Option<PathBuf>, safe_mode: bool) -> anyhow::Result<(
     Ok(())
 }
 
-async fn handle_slave_control(
-    slave: SlaveHandle,
-    control_out: ControlOutboundSlot,
-    req: SlaveControlReq,
+fn send_to_control_out(control_out: &ControlOutboundSlot, msgs: Vec<ProtocolMessage>) -> bool {
+    control_out.lock().ok().and_then(|s| s.as_ref().map(|tx| tx.send(msgs).is_ok())).unwrap_or(false)
+}
+
+async fn handle_slave_control(ctx: SlaveControlCtx, req: SlaveControlReq) -> SlaveControlResp {
+    match req {
+        SlaveControlReq::PathDump { checkout_id, path } => match ctx.slave.call(move |s| s.path_snapshot(&checkout_id, &path)).await {
+            Ok(snap) => SlaveControlResp::PathDump(snap),
+            Err(err) => SlaveControlResp::Error(err.to_string()),
+        },
+        SlaveControlReq::GetPlan { checkout_id } => {
+            SlaveControlResp::PlanResp(ctx.slave.call(move |s| s.plans(checkout_id.as_deref())).await)
+        }
+        SlaveControlReq::Status => {
+            let mut link = ctx.link.lock().expect("live_link").clone();
+            link.work_depth = ctx.work_tx.len();
+            SlaveControlResp::Status(Box::new(ctx.slave.call(move |s| s.status_snapshot(link)).await))
+        }
+        SlaveControlReq::SyncWait { path, cwd, timeout_secs } => handle_sync_wait(ctx, path, cwd, timeout_secs).await,
+    }
+}
+
+async fn handle_sync_wait(
+    ctx: SlaveControlCtx,
+    path: Option<PathBuf>,
+    cwd: Option<PathBuf>,
+    timeout_secs: u64,
 ) -> SlaveControlResp {
-    let (resp, msgs) = slave
-        .call(move |s| match req {
-            SlaveControlReq::PathDump { checkout_id, path } => {
-                match s.path_snapshot(&checkout_id, &path) {
-                    Ok(snap) => (SlaveControlResp::PathDump(snap), Vec::new()),
-                    Err(err) => (SlaveControlResp::Error(err.to_string()), Vec::new()),
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+    let init = ctx.slave.call(move |s| {
+        let resolved = s.resolve_sync_targets(path.as_deref(), cwd.as_deref())?;
+        if !s.is_subscribed() { return Ok(Err(SyncWaitResult::NotConnected)); }
+        if resolved.checkouts.iter().any(|id| !s.is_checkout_live(id)) { return Ok(Err(SyncWaitResult::Held)); }
+        let conflicts = resolved.checkouts.iter().map(|id| s.checkout_conflicts(id)).sum::<u64>();
+        Ok::<_, String>(Ok((resolved.checkouts, resolved.path, conflicts)))
+    }).await;
+    let (targets, mut target_path, conflicts_before) = match init {
+        Err(msg) => return SlaveControlResp::Error(msg),
+        Ok(Err(res)) => return SlaveControlResp::SyncWait(res),
+        Ok(Ok(ok)) => ok,
+    };
+    if targets.is_empty() { return SlaveControlResp::SyncWait(SyncWaitResult::Synced); }
+
+    enum Step { Wait, Reset, Send(Vec<ProtocolMessage>, Option<Vec<(String, u64)>>), Reply(SlaveControlResp) }
+    let (mut observed, mut probes): (bool, Option<Vec<(String, u64)>>) = (false, None);
+    loop {
+        let notified = ctx.progress.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let has_work = targets.iter().any(|id| ctx.work_tx.has_pending_for(id));
+        let (t, cur, tp) = (targets.clone(), probes.clone(), target_path.take());
+        let step = ctx.slave.call(move |s| {
+            if !observed {
+                if let Some((ck, canon)) = tp {
+                    return match s.observe_path_for_sync(&ck, canon) {
+                        Ok(msgs) => Step::Send(msgs, None),
+                        Err(e) => Step::Reply(SlaveControlResp::Error(e.to_string())),
+                    };
+                }
+                if !s.is_subscribed() || has_work || t.iter().any(|id| s.is_rescanning(id)) { return Step::Wait; }
+                if t.iter().any(|id| !s.is_checkout_live(id)) { return Step::Reply(SlaveControlResp::SyncWait(SyncWaitResult::Held)); }
+                for id in &t {
+                    if let Err(e) = s.request_rescan(id) { return Step::Reply(SlaveControlResp::Error(e.to_string())); }
+                }
+                return Step::Send(Vec::new(), None);
+            }
+            if !s.is_subscribed() { return Step::Reset; }
+            if t.iter().any(|id| !s.is_checkout_live(id)) { return Step::Reply(SlaveControlResp::SyncWait(SyncWaitResult::Held)); }
+            match cur {
+                None => {
+                    if has_work || t.iter().any(|id| !s.is_checkout_settled(id, None)) { return Step::Wait; }
+                    let (mut launched, mut msgs) = (Vec::with_capacity(t.len()), Vec::with_capacity(t.len()));
+                    for id in &t {
+                        let Some((before, msg)) = s.probe_master_seq(id) else { return Step::Wait; };
+                        launched.push((id.clone(), before));
+                        msgs.push(msg);
+                    }
+                    Step::Send(msgs, Some(launched))
+                }
+                Some(ref expected) => {
+                    if has_work || expected.iter().any(|(id, min)| !s.is_checkout_settled(id, Some(*min))) { return Step::Wait; }
+                    let after: u64 = t.iter().map(|id| s.checkout_conflicts(id)).sum();
+                    let res = if after > conflicts_before {
+                        SyncWaitResult::SyncedWithConflicts { count: after - conflicts_before }
+                    } else {
+                        SyncWaitResult::Synced
+                    };
+                    Step::Reply(SlaveControlResp::SyncWait(res))
                 }
             }
-            SlaveControlReq::GetPlan { checkout_id } => {
-                (SlaveControlResp::PlanResp(s.plans(checkout_id.as_deref())), Vec::new())
+        }).await;
+        match step {
+            Step::Reply(resp) => return resp,
+            Step::Reset => probes = None,
+            Step::Send(msgs, launched) => {
+                let ok = send_to_control_out(&ctx.control_out, msgs);
+                if launched.is_none() { observed = true; } else { probes = ok.then_some(launched).flatten(); }
             }
-        })
-        .await;
-    if !msgs.is_empty() {
-        if let Ok(slot) = control_out.lock() {
-            if let Some(tx) = slot.as_ref() {
-                let _ = tx.send(msgs);
-            }
+            Step::Wait => {}
+        }
+        if tokio::time::timeout_at(deadline, notified).await.is_err() {
+            return SlaveControlResp::SyncWait(SyncWaitResult::TimedOut);
         }
     }
-    resp
 }
 
 async fn reload_slave_from_disk(
@@ -585,6 +684,8 @@ async fn session(
     secret: &[u8; 32],
     slave: &SlaveHandle,
     control_out: &ControlOutboundSlot,
+    live_link: &Mutex<LinkState>,
+    progress: &Notify,
     work: &mut WorkReceiver,
     reload: &mut ReloadTrigger,
     config_path: &Path,
@@ -650,6 +751,13 @@ async fn session(
     let mut bulk_in: JoinSet<anyhow::Result<Reply>> = JoinSet::new();
     loop {
         let work_depth = work.len();
+        *live_link.lock().expect("live_link") = LinkState {
+            connected: true,
+            parked: outbound.parked.len(),
+            sending: outbound.sending.len(),
+            work_depth,
+        };
+        progress.notify_waiters();
         let stat_busy = crawl.is_stat_busy();
         let (crawl_ready, hash_needs, hash_cap) = slave
             .call(move |s| {
@@ -738,7 +846,7 @@ async fn session(
                     sending: outbound.sending.len(),
                     work_depth,
                 };
-                let _ = emit_slave_status(slave, link).await;
+                emit_slave_status(slave, link).await;
             }
         }
     }
@@ -923,15 +1031,16 @@ async fn next_outbound(
     }
 }
 
-async fn emit_slave_status(slave: &SlaveHandle, link: LinkState) -> Option<SlaveStatus> {
-    let (period, status) = slave
+async fn emit_slave_status(slave: &SlaveHandle, link: LinkState) {
+    let lines = slave
         .call(move |s| match s.status_interval_seconds() {
-            0 => None,
-            period => Some((period, s.take_status(link))),
+            0 => Vec::new(),
+            period => s.take_status(link).lines(period),
         })
-        .await?;
-    log::info!("{}", status.line(period));
-    Some(status)
+        .await;
+    for line in lines {
+        log::info!("{line}");
+    }
 }
 
 async fn apply_live_slave_reload(

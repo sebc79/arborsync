@@ -92,10 +92,16 @@ impl Shutdown {
     }
 }
 
-fn main() -> anyhow::Result<()> {
+fn main() -> std::process::ExitCode {
     let cli = Cli::parse();
     init_logger();
-    cli.run()
+    match cli.run() {
+        Ok(code) => std::process::ExitCode::from(code as u8),
+        Err(err) => {
+            eprintln!("Error: {err:?}");
+            std::process::ExitCode::FAILURE
+        }
+    }
 }
 
 pub(crate) fn has_env_log_override() -> bool {

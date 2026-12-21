@@ -61,6 +61,8 @@ fn help_lists_master_slave_and_keygen() {
     assert!(stdout.contains("slave"));
     assert!(stdout.contains("keygen"));
     assert!(stdout.contains("path"));
+    assert!(stdout.contains("status"));
+    assert!(stdout.contains("sync"));
 }
 
 #[test]

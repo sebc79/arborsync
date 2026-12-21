@@ -1931,8 +1931,8 @@ fn slice_s8_delete_wins_conflict_visible_in_slave_and_master_status() {
     let master_status = c.master_mut().take_status();
     let bob_peer = master_status.slaves.iter().find(|s| s.slave_id == "bob").unwrap();
     let alice_peer = master_status.slaves.iter().find(|s| s.slave_id == "alice").unwrap();
-    assert_eq!(bob_peer.conflicts.get("src"), Some(&1));
-    assert!(alice_peer.conflicts.is_empty());
+    assert_eq!(bob_peer.checkouts.iter().find(|c| c.id == "src").unwrap().conflicts, 1);
+    assert_eq!(alice_peer.checkouts.iter().find(|c| c.id == "src").unwrap().conflicts, 0);
     let master_lines = master_status.lines(5);
     assert!(master_lines[0].contains("conflicts=1"), "{}", master_lines[0]);
     let bob_master_line = master_lines.iter().find(|l| l.contains("slave=bob")).unwrap();
@@ -1956,7 +1956,7 @@ fn slice_s8_delete_wins_conflict_visible_in_slave_and_master_status() {
     assert!(bob_cleared.recent_conflicts.is_empty());
     assert!(!bob_cleared.line(5).contains("conflicts="));
     let master_cleared = c.master_mut().take_status();
-    assert!(master_cleared.slaves.iter().all(|s| s.conflicts.is_empty()));
+    assert!(master_cleared.slaves.iter().all(|s| s.checkouts.iter().all(|c| c.conflicts == 0)));
     assert!(master_cleared.lines(5).iter().all(|l| !l.contains("conflicts=")));
 }
 
@@ -2007,7 +2007,7 @@ fn slice_s8_restart_derives_conflicts_and_newest_five_from_disk() {
     c.quiesce_and_assert_converged(40);
     let master_status = c.master_mut().take_status();
     let bob_peer = master_status.slaves.iter().find(|s| s.slave_id == "bob").unwrap();
-    assert_eq!(bob_peer.conflicts.get("src"), Some(&7));
+    assert_eq!(bob_peer.checkouts.iter().find(|c| c.id == "src").unwrap().conflicts, 7);
     let master_lines = master_status.lines(5);
     assert!(master_lines[0].contains("conflicts=7"), "{}", master_lines[0]);
     let bob_master_line = master_lines.iter().find(|l| l.contains("slave=bob")).unwrap();

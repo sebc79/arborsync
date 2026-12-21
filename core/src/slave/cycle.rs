@@ -70,9 +70,9 @@ pub(super) struct CheckoutCycle {
 }
 
 impl CheckoutCycle {
-    pub(super) fn has_pending_work(&self) -> bool {
-        !self.dirty.is_empty()
-    }
+    pub(super) fn dirty_len(&self) -> usize { self.dirty.len() }
+    pub(super) fn in_flight_len(&self) -> usize { self.in_flight.len() }
+    pub(super) fn has_pending_work(&self) -> bool { !self.dirty.is_empty() }
 
     pub(super) fn is_active(&self) -> bool {
         self.has_pending_work() || !self.in_flight.is_empty()
